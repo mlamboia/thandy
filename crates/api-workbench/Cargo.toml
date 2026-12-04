@@ -1,0 +1,17 @@
+[package]
+name = "thandy-api-workbench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+age = { version = "0.13.0", default-features = false }
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+thandy-action-core = { path = "../action-core" }
+thandy-action-engine = { path = "../action-engine" }
+uuid.workspace = true
+

@@ -1,0 +1,7748 @@
+mod clipboard_monitor;
+mod curl_import;
+mod desktop_integration;
+mod hotkeys;
+mod ipc;
+mod startup;
+mod tunnel;
+mod webhook;
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    error::Error,
+    fs,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use directories::ProjectDirs;
+use iced::futures::sink::SinkExt;
+use iced::widget::{
+    button as iced_button, checkbox, column, container, mouse_area, row, rule, scrollable, text,
+    text_editor, text_input,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Task, Theme};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use thandy_action_core::{ActionDefinition, ProviderConfig};
+use thandy_action_engine::{ActionEngine, ExecutionResult};
+use thandy_api_workbench::{
+    ApiBody, ApiCollection, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace, AuthConfig,
+    CollectionEntry, ExportContent, ExportPackage, KeyValue, MultipartField, PreparedRequest,
+    Variable, decrypt_export, effective_variables, encrypt_export,
+};
+use thandy_storage::Storage;
+use tokio::runtime::{Builder, Runtime};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use webhook::{WebhookEndpoint, WebhookRequest, WebhookService};
+
+const WORKSPACE_SETTING: &str = "api.workspace";
+const WORKSPACES_SETTING: &str = "api.workspaces";
+const ACTIVE_WORKSPACE_SETTING: &str = "api.active_workspace";
+const AUTOSTART_PROMPTED_SETTING: &str = "desktop.autostart_prompted";
+const CLIPBOARD_HISTORY_SETTING: &str = "clipboard.history";
+const WEBHOOKS_SETTING: &str = "webhooks.endpoints";
+const WEBHOOK_REQUESTS_SETTING: &str = "webhooks.requests";
+const WEBHOOK_RETENTION_SETTING: &str = "webhooks.retention";
+const CLIPBOARD_HISTORY_LIMIT: usize = 50;
+const WEBHOOK_REQUEST_LIMIT: usize = 20;
+const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let project_dirs = ProjectDirs::from("com", "Thandy", "Thandy")
+        .ok_or("could not determine the operating-system data directory")?;
+    fs::create_dir_all(project_dirs.data_dir())?;
+    let storage = Rc::new(RefCell::new(Storage::open(
+        project_dirs.data_dir().join("thandy.sqlite3"),
+    )?));
+    let (workspaces, active_workspace_id) = {
+        let database = storage.borrow();
+        let mut workspaces = match database.get_setting::<Vec<ApiWorkspace>>(WORKSPACES_SETTING)? {
+            Some(workspaces) => workspaces,
+            None => database
+                .get_setting::<ApiWorkspace>(WORKSPACE_SETTING)?
+                .map(|workspace| vec![workspace])
+                .unwrap_or_default(),
+        };
+        if workspaces.is_empty() {
+            let mut workspace = ApiWorkspace::new("Default workspace");
+            workspace.add_collection("My APIs");
+            workspaces.push(workspace);
+        }
+        for workspace in &mut workspaces {
+            if workspace.collections.is_empty() {
+                workspace.add_collection("My APIs");
+            }
+        }
+        let preferred = database.get_setting::<Uuid>(ACTIVE_WORKSPACE_SETTING)?;
+        let active_id = preferred
+            .filter(|id| workspaces.iter().any(|workspace| workspace.id == *id))
+            .unwrap_or(workspaces[0].id);
+        (workspaces, active_id)
+    };
+    let app_storage = Rc::clone(&storage);
+    let actions = storage.borrow().list_actions()?;
+
+    let socket_path = ipc::socket_path(project_dirs.data_dir());
+    let mut launch_in_background = false;
+    let mut initial_command = None;
+    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        let command = match argument.as_str() {
+            "--background" => {
+                launch_in_background = true;
+                None
+            }
+            "--run-action" => arguments
+                .next()
+                .and_then(|id| Uuid::parse_str(&id).ok())
+                .map(ipc::Command::RunAction),
+            "--toggle-clipboard-history" => Some(ipc::Command::ToggleClipboardHistory),
+            "--favorite-clipboard-history" => Some(ipc::Command::FavoriteClipboardHistory),
+            "--toggle-main-window" => Some(ipc::Command::ToggleMainWindow),
+            "--show-main-window" => Some(ipc::Command::ShowMainWindow),
+            _ => None,
+        };
+        if command.is_some() {
+            initial_command = command;
+            break;
+        }
+    }
+    let command_for_existing_instance = initial_command
+        .clone()
+        .or_else(|| (!launch_in_background).then_some(ipc::Command::ShowMainWindow));
+    if let Some(command) = command_for_existing_instance
+        && ipc::forward_existing(&socket_path, command, activation_token.as_deref()).is_ok()
+    {
+        return Ok(());
+    }
+    match ipc::start_server(&socket_path) {
+        Ok(()) => {}
+        Err(error) if error == "Another Thandy instance is already running." => return Ok(()),
+        Err(error) => return Err(std::io::Error::other(error).into()),
+    }
+    let _ = desktop_integration::install();
+    for action in &actions {
+        if action.trigger.kind != "global_shortcut" {
+            continue;
+        }
+        let Some(hotkey) = action
+            .trigger
+            .config
+            .get("hotkey")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if let Err(error) = desktop_integration::install_action_launcher(action.id)
+            .and_then(|_| hotkeys::configure_gnome_action_shortcut(action.id, &action.name, hotkey))
+        {
+            eprintln!("Could not restore shortcut '{}': {error}", action.name);
+        }
+    }
+    if let Some(command) = &initial_command {
+        launch_in_background = matches!(
+            command,
+            ipc::Command::ToggleClipboardHistory | ipc::Command::FavoriteClipboardHistory
+        );
+    }
+    iced::daemon(
+        move || {
+            let app = App::new(
+                Rc::clone(&app_storage),
+                workspaces.clone(),
+                active_workspace_id,
+                actions.clone(),
+                initial_command.clone(),
+                launch_in_background,
+                activation_token.clone(),
+            );
+            (app, Task::none())
+        },
+        App::update,
+        App::view,
+    )
+    .title(App::window_title)
+    .theme(|_app: &App, _window| app_theme())
+    .subscription(App::subscription)
+    .run()?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Workspace,
+    Collection(Uuid),
+    Folder(Uuid),
+    Request(Uuid),
+    Shortcut(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorTab {
+    Params,
+    Headers,
+    Auth,
+    Body,
+    Variables,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortcutInputKind {
+    Screenshot,
+    AudioRecording,
+    TextFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenshotBackground {
+    Aurora,
+    Midnight,
+    Light,
+    Transparent,
+}
+
+impl ScreenshotBackground {
+    const ALL: &'static [Self] = &[Self::Aurora, Self::Midnight, Self::Light, Self::Transparent];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Aurora => "Aurora",
+            Self::Midnight => "Midnight",
+            Self::Light => "Light",
+            Self::Transparent => "Transparent",
+        }
+    }
+}
+
+impl std::fmt::Display for ScreenshotBackground {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+impl ShortcutInputKind {
+    const ALL: &'static [Self] = &[Self::Screenshot, Self::AudioRecording, Self::TextFile];
+
+    fn provider_kind(self) -> &'static str {
+        match self {
+            Self::Screenshot => "screenshot",
+            Self::AudioRecording => "audio_recording",
+            Self::TextFile => "text_file",
+        }
+    }
+
+    fn from_provider_kind(kind: &str) -> Self {
+        match kind {
+            "screenshot" => Self::Screenshot,
+            "audio_recording" | "audio" => Self::AudioRecording,
+            _ => Self::TextFile,
+        }
+    }
+}
+
+impl std::fmt::Display for ShortcutInputKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Screenshot => "Screenshot",
+            Self::AudioRecording => "Audio recording",
+            Self::TextFile => "Text / file",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EditableRows {
+    Query,
+    Headers,
+    Form,
+    Variables,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InputTarget {
+    ExportPassword,
+    ImportPassword,
+    WebhookRetention,
+    ShortcutRequestFilter,
+    ShortcutName,
+    WebhookName,
+    WebhookDuration,
+    WebhookStatus,
+    WebhookContentType,
+    ClipboardSearch,
+    TreeFilter,
+    Method,
+    Url,
+    RequestName,
+    RequestDescription,
+    WorkspaceName,
+    RowName(EditableRows, usize),
+    RowValue(EditableRows, usize),
+    MultipartName(usize),
+    MultipartValue(usize),
+    BodyContentType,
+    BinaryPath,
+    BinaryContentType,
+    RenameBuffer,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MultipartFileTarget {
+    Append,
+    Replace(usize),
+}
+
+impl InputTarget {
+    fn widget_id(self) -> iced::widget::Id {
+        iced::widget::Id::from(format!("thandy.input.{self:?}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EditableTarget {
+    Input(InputTarget),
+    RequestBody,
+    RequestAuth,
+    WebhookResponseBody,
+}
+
+impl EditableTarget {
+    fn widget_id(self) -> iced::widget::Id {
+        match self {
+            Self::Input(target) => target.widget_id(),
+            Self::RequestBody => iced::widget::Id::new("thandy.editor.request-body"),
+            Self::RequestAuth => iced::widget::Id::new("thandy.editor.request-auth"),
+            Self::WebhookResponseBody => {
+                iced::widget::Id::new("thandy.editor.webhook-response-body")
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+
+impl EditHistory {
+    fn record(&mut self, before: String, after: &str) {
+        if before == after {
+            return;
+        }
+        self.undo.push(before);
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseTab {
+    Body,
+    Headers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    Main,
+    ClipboardHistory,
+    ShortcutInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppSection {
+    Api,
+    Shortcuts,
+    Webhooks,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextAction {
+    Export,
+    NewFolder,
+    NewRequest,
+    CreateShortcut,
+    Duplicate,
+    Rename,
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClipboardItem {
+    text: String,
+    copied_at: u64,
+    favorite: bool,
+}
+
+struct App {
+    storage: Rc<RefCell<Storage>>,
+    actions: Vec<ActionDefinition>,
+    workspaces: Vec<ApiWorkspace>,
+    workspace: ApiWorkspace,
+    selection: Selection,
+    tab: EditorTab,
+    response_tab: ResponseTab,
+    tree_filter: String,
+    workspace_menu_open: bool,
+    body_editor: text_editor::Content,
+    auth_editor: text_editor::Content,
+    request_name: String,
+    request_description: String,
+    method: String,
+    url: String,
+    binary_content_type: String,
+    body_content_type: String,
+    export_password: String,
+    import_password: String,
+    status: String,
+    response: String,
+    response_headers: String,
+    response_status: String,
+    runtime: Option<Arc<Runtime>>,
+    engine: Option<ActionEngine>,
+    active_cancellation: Option<CancellationToken>,
+    confirm_delete: bool,
+    export_busy: bool,
+    import_busy: bool,
+    windows: HashMap<iced::window::Id, WindowKind>,
+    main_window_id: Option<iced::window::Id>,
+    clipboard_window_id: Option<iced::window::Id>,
+    shortcut_input_window_id: Option<iced::window::Id>,
+    shortcut_input_action_id: Option<Uuid>,
+    shortcut_input_editor: text_editor::Content,
+    shortcut_input_files: Vec<PathBuf>,
+    shortcut_screenshot_original: Option<PathBuf>,
+    shortcut_screenshot_preview: Option<PathBuf>,
+    shortcut_screenshot_background: ScreenshotBackground,
+    shortcut_screenshot_square: bool,
+    temporary_upload_files: Vec<PathBuf>,
+    startup_prompt_pending: bool,
+    clipboard_items: Vec<ClipboardItem>,
+    clipboard_search: String,
+    clipboard_feedback: String,
+    clipboard_scroll_id: iced::widget::Id,
+    selected_clipboard_text: Option<String>,
+    last_used_clipboard_text: Option<String>,
+    clipboard_window_focused: bool,
+    initial_command: Option<ipc::Command>,
+    launch_in_background: bool,
+    pending_activation_token: Option<String>,
+    boot_processed: bool,
+    section: AppSection,
+    context_menu_target: Option<Selection>,
+    window_width: f32,
+    startup_enabled: bool,
+    shortcut_form_open: bool,
+    shortcut_name: String,
+    shortcut_input_kind: ShortcutInputKind,
+    shortcut_file_path: String,
+    shortcut_upload_files: Vec<PathBuf>,
+    shortcut_upload_text: Option<String>,
+    shortcut_hotkey: String,
+    shortcut_capture_active: bool,
+    shortcut_request_id: Option<Uuid>,
+    shortcut_editing_id: Option<Uuid>,
+    shortcut_picker_open: bool,
+    shortcut_request_filter: String,
+    renaming: Option<Selection>,
+    rename_buffer: String,
+    dragging_request: Option<Uuid>,
+    webhooks: Vec<WebhookEndpoint>,
+    selected_webhook_id: Option<Uuid>,
+    webhook_name: String,
+    webhook_duration: String,
+    webhook_status: String,
+    webhook_content_type: String,
+    webhook_body_editor: text_editor::Content,
+    webhook_requests: Vec<WebhookRequest>,
+    selected_webhook_request: Option<Uuid>,
+    webhook_retention: usize,
+    webhook_retention_input: String,
+    webhook_service: Option<WebhookService>,
+    tunnel_process: Option<std::process::Child>,
+    tunnel_events: Arc<std::sync::Mutex<std::collections::VecDeque<tunnel::Event>>>,
+    tunnel_url: Option<String>,
+    tunnel_installing: bool,
+    edit_histories: HashMap<EditableTarget, EditHistory>,
+}
+
+impl App {
+    fn new(
+        storage: Rc<RefCell<Storage>>,
+        mut workspaces: Vec<ApiWorkspace>,
+        active_workspace_id: Uuid,
+        actions: Vec<ActionDefinition>,
+        initial_command: Option<ipc::Command>,
+        launch_in_background: bool,
+        pending_activation_token: Option<String>,
+    ) -> Self {
+        let workspace = workspaces
+            .iter()
+            .find(|workspace| workspace.id == active_workspace_id)
+            .or_else(|| workspaces.first())
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut workspace = ApiWorkspace::new("Default workspace");
+                workspace.add_collection("My APIs");
+                workspace
+            });
+        if workspaces.is_empty() {
+            workspaces.push(workspace.clone());
+        }
+        let startup_prompt_dismissed = storage
+            .borrow()
+            .get_setting::<bool>(AUTOSTART_PROMPTED_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        let startup_enabled = startup::is_enabled().unwrap_or(false);
+        let webhooks = storage
+            .borrow()
+            .get_setting::<Vec<WebhookEndpoint>>(WEBHOOKS_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let webhook_requests = storage
+            .borrow()
+            .get_setting::<Vec<WebhookRequest>>(WEBHOOK_REQUESTS_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let webhook_retention = storage
+            .borrow()
+            .get_setting::<usize>(WEBHOOK_RETENTION_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or(WEBHOOK_REQUEST_LIMIT)
+            .clamp(1, 1_000);
+        let clipboard_items = storage
+            .borrow()
+            .get_setting::<Vec<ClipboardItem>>(CLIPBOARD_HISTORY_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let last_used_clipboard_text = clipboard_items
+            .iter()
+            .max_by_key(|item| item.copied_at)
+            .map(|item| item.text.clone());
+        let selection = Selection::Workspace;
+        let mut app = Self {
+            storage,
+            actions,
+            workspaces,
+            workspace,
+            selection,
+            tab: EditorTab::Params,
+            response_tab: ResponseTab::Body,
+            tree_filter: String::new(),
+            workspace_menu_open: false,
+            body_editor: text_editor::Content::new(),
+            auth_editor: text_editor::Content::new(),
+            request_name: String::new(),
+            request_description: String::new(),
+            method: "GET".to_owned(),
+            url: String::new(),
+            binary_content_type: String::new(),
+            body_content_type: "text/plain".to_owned(),
+            export_password: String::new(),
+            import_password: String::new(),
+            status: "Workspace ready · saved on this device".to_owned(),
+            response: String::new(),
+            response_headers: String::new(),
+            response_status: String::new(),
+            runtime: None,
+            engine: None,
+            active_cancellation: None,
+            confirm_delete: false,
+            export_busy: false,
+            import_busy: false,
+            windows: HashMap::new(),
+            main_window_id: None,
+            clipboard_window_id: None,
+            shortcut_input_window_id: None,
+            shortcut_input_action_id: None,
+            shortcut_input_editor: text_editor::Content::new(),
+            shortcut_input_files: Vec::new(),
+            shortcut_screenshot_original: None,
+            shortcut_screenshot_preview: None,
+            shortcut_screenshot_background: ScreenshotBackground::Aurora,
+            shortcut_screenshot_square: false,
+            temporary_upload_files: Vec::new(),
+            startup_prompt_pending: !startup_prompt_dismissed && !startup_enabled,
+            clipboard_items,
+            clipboard_search: String::new(),
+            clipboard_feedback: String::new(),
+            clipboard_scroll_id: iced::widget::Id::unique(),
+            selected_clipboard_text: None,
+            last_used_clipboard_text,
+            clipboard_window_focused: false,
+            initial_command,
+            launch_in_background,
+            pending_activation_token,
+            boot_processed: false,
+            section: AppSection::Api,
+            context_menu_target: None,
+            window_width: 1200.0,
+            startup_enabled,
+            shortcut_form_open: false,
+            shortcut_name: String::new(),
+            shortcut_input_kind: ShortcutInputKind::TextFile,
+            shortcut_file_path: String::new(),
+            shortcut_upload_files: Vec::new(),
+            shortcut_upload_text: None,
+            shortcut_hotkey: String::new(),
+            shortcut_capture_active: false,
+            shortcut_request_id: None,
+            shortcut_editing_id: None,
+            shortcut_picker_open: false,
+            shortcut_request_filter: String::new(),
+            renaming: None,
+            rename_buffer: String::new(),
+            dragging_request: None,
+            selected_webhook_id: webhooks.first().map(|webhook| webhook.id),
+            webhooks,
+            webhook_name: String::new(),
+            webhook_duration: "4".to_owned(),
+            webhook_status: "200".to_owned(),
+            webhook_content_type: "application/json".to_owned(),
+            webhook_body_editor: text_editor::Content::new(),
+            webhook_requests,
+            selected_webhook_request: None,
+            webhook_retention,
+            webhook_retention_input: webhook_retention.to_string(),
+            webhook_service: None,
+            tunnel_process: None,
+            tunnel_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            tunnel_url: None,
+            tunnel_installing: false,
+            edit_histories: HashMap::new(),
+        };
+        app.select(Selection::Workspace);
+        if app.selected_webhook_id.is_some() {
+            app.load_selected_webhook();
+        }
+        app.resume_active_webhooks();
+        app.persist_workspace("Workspace ready · saved on this device");
+        app
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::BootFinished => {
+                if self.boot_processed {
+                    return Task::none();
+                }
+                self.boot_processed = true;
+                match self.initial_command.clone() {
+                    Some(ipc::Command::ToggleClipboardHistory) => {
+                        return self.toggle_clipboard_window();
+                    }
+                    Some(ipc::Command::FavoriteClipboardHistory) => {
+                        self.pending_activation_token = None;
+                        self.favorite_last_clipboard_item();
+                    }
+                    Some(ipc::Command::ToggleMainWindow | ipc::Command::ShowMainWindow) => {
+                        return self.open_main_window();
+                    }
+                    Some(ipc::Command::RunAction(id)) => {
+                        let show = self.open_main_window();
+                        let run = self.run_request_shortcut(id);
+                        return Task::batch([show, run]);
+                    }
+                    None if self.launch_in_background => {}
+                    None => return self.open_main_window(),
+                }
+            }
+            Message::Select(selection) => {
+                self.confirm_delete = false;
+                self.context_menu_target = None;
+                self.select(selection);
+                if self.section == AppSection::Shortcuts
+                    && let Selection::Shortcut(id) = selection
+                {
+                    self.load_request_shortcut(id);
+                }
+            }
+            Message::SectionChanged(section) => {
+                self.section = section;
+                self.context_menu_target = None;
+                self.confirm_delete = false;
+            }
+            Message::WindowResized(id, size) => {
+                if self.main_window_id == Some(id) {
+                    self.window_width = size.width;
+                }
+            }
+            Message::WindowEvent(id, event) => {
+                if self.clipboard_window_id == Some(id) {
+                    match event {
+                        iced::window::Event::Focused => self.clipboard_window_focused = true,
+                        iced::window::Event::Unfocused => {
+                            self.clipboard_window_focused = false;
+                            return Task::perform(
+                                async move {
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                },
+                                move |_| Message::CloseHistoryIfUnfocused(id),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Message::CloseHistoryIfUnfocused(id) => {
+                if self.clipboard_window_id == Some(id) && !self.clipboard_window_focused {
+                    return self.close_window(id);
+                }
+            }
+            Message::HistoryKeyPressed {
+                window_id,
+                key,
+                physical_key,
+                text,
+                modifiers,
+                captured,
+            } => {
+                if self.clipboard_window_id == Some(window_id) && self.clipboard_window_focused {
+                    return self.handle_history_key(key, physical_key, text, modifiers, captured);
+                }
+            }
+            Message::UndoRedoRequested { window_id, redo } => {
+                if self.main_window_id == Some(window_id) {
+                    return Task::batch(self.editable_targets().into_iter().map(|target| {
+                        iced::widget::operation::is_focused(target.widget_id()).map(
+                            move |focused| Message::FocusedWidgetForUndo {
+                                target,
+                                focused,
+                                redo,
+                            },
+                        )
+                    }));
+                }
+            }
+            Message::FocusedWidgetForUndo {
+                target,
+                focused,
+                redo,
+            } => {
+                if focused && let Some(value) = self.step_edit_history(target, redo) {
+                    return self.apply_edit_value(target, value);
+                }
+            }
+            Message::InputChanged(target, value) => {
+                let target = EditableTarget::Input(target);
+                if let Some(previous) = self.editable_value(target) {
+                    self.edit_histories
+                        .entry(target)
+                        .or_default()
+                        .record(previous, &value);
+                }
+                return self.apply_edit_value(target, value);
+            }
+            Message::PasteRequestUrl(value) => match curl_import::parse(&value) {
+                Ok(Some(curl)) => self.import_curl_request(curl),
+                Ok(None) => {
+                    return self.update(Message::InputChanged(InputTarget::Url, value));
+                }
+                Err(error) => {
+                    self.status = format!("Could not import cURL: {error}");
+                }
+            },
+            Message::OpenContextMenu(selection) => {
+                self.context_menu_target = Some(selection);
+                self.confirm_delete = false;
+                self.renaming = None;
+            }
+            Message::ContextAction(selection, action) => {
+                return self.context_action(selection, action);
+            }
+            Message::StartRequestDrag(id) => {
+                self.dragging_request = Some(id);
+                self.status = "Drag the request onto a collection or folder.".to_owned();
+            }
+            Message::DropRequestOn(target) => self.move_dragged_request(target),
+            Message::RenameInputChanged(value) => self.rename_buffer = value,
+            Message::CommitRename => self.commit_rename(),
+            Message::CreateRequestShortcut => self.begin_request_shortcut(),
+            Message::CreateRequestShortcutWithInput(kind) => {
+                self.begin_request_shortcut_with_input(kind)
+            }
+            Message::CancelShortcutEdit => {
+                self.shortcut_editing_id = None;
+                self.shortcut_form_open = false;
+                self.shortcut_name.clear();
+                self.shortcut_file_path.clear();
+                self.shortcut_hotkey.clear();
+                self.shortcut_capture_active = false;
+                self.shortcut_request_id = None;
+                self.shortcut_picker_open = false;
+            }
+            Message::ShortcutNameChanged(value) => self.shortcut_name = value,
+            Message::ShortcutInputKindChanged(value) => self.shortcut_input_kind = value,
+            Message::ScreenshotCaptured(action_id, result) => match result {
+                Ok(path) => {
+                    self.shortcut_screenshot_original = Some(path);
+                    self.shortcut_screenshot_background = ScreenshotBackground::Aurora;
+                    self.shortcut_screenshot_square = false;
+                    if let Err(error) = self.refresh_screenshot_preview() {
+                        self.status = format!("Could not prepare screenshot editor: {error}");
+                    } else {
+                        self.status = "Screenshot captured. Add a square or choose a background, then send it with the API request.".to_owned();
+                        return self.open_shortcut_input_window(action_id);
+                    }
+                }
+                Err(error) => self.status = format!("Screenshot capture failed: {error}"),
+            },
+            Message::ScreenshotBackgroundChanged(background) => {
+                self.shortcut_screenshot_background = background;
+                if let Err(error) = self.refresh_screenshot_preview() {
+                    self.status = format!("Could not update screenshot preview: {error}");
+                }
+            }
+            Message::ScreenshotSquareToggled => {
+                self.shortcut_screenshot_square = !self.shortcut_screenshot_square;
+                if let Err(error) = self.refresh_screenshot_preview() {
+                    self.status = format!("Could not update screenshot preview: {error}");
+                }
+            }
+            Message::PickShortcutFile => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose a file to send with this shortcut")
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_path_buf())
+                    },
+                    Message::ShortcutFilePicked,
+                );
+            }
+            Message::ShortcutFilePicked(path) => {
+                if let Some(path) = path {
+                    self.shortcut_file_path = path.to_string_lossy().into_owned();
+                }
+            }
+            Message::ClearShortcutFile => self.shortcut_file_path.clear(),
+            Message::ShortcutInputBodyAction(action) => {
+                self.shortcut_input_editor.perform(action);
+            }
+            Message::ShortcutInputPickFiles => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Attach files to this API request")
+                            .pick_files()
+                            .await
+                            .map(|files| {
+                                files
+                                    .into_iter()
+                                    .map(|file| file.path().to_path_buf())
+                                    .collect::<Vec<_>>()
+                            })
+                    },
+                    Message::ShortcutInputFilesPicked,
+                );
+            }
+            Message::ShortcutInputFilesPicked(paths) => {
+                if let Some(paths) = paths {
+                    for path in paths {
+                        if !self.shortcut_input_files.contains(&path) {
+                            self.shortcut_input_files.push(path);
+                        }
+                    }
+                }
+            }
+            Message::ShortcutInputFileRemoved(index) => {
+                if index < self.shortcut_input_files.len() {
+                    self.shortcut_input_files.remove(index);
+                }
+            }
+            Message::ShortcutInputSubmit => return self.submit_shortcut_input(),
+            Message::ShortcutInputCancel => {
+                if let Some(id) = self.shortcut_input_window_id {
+                    return self.close_window(id);
+                }
+            }
+            Message::StartShortcutKeyCapture => self.shortcut_capture_active = true,
+            Message::CancelShortcutKeyCapture => self.shortcut_capture_active = false,
+            Message::ShortcutKeyCaptured(value) if self.shortcut_capture_active => {
+                self.shortcut_hotkey = value;
+                self.shortcut_capture_active = false;
+            }
+            Message::ShortcutKeyCaptured(_) => {}
+            Message::ClearShortcutKey => {
+                self.shortcut_hotkey.clear();
+                self.shortcut_capture_active = false;
+            }
+            Message::ShortcutRequestFilterChanged(value) => self.shortcut_request_filter = value,
+            Message::ToggleShortcutRequestPicker => {
+                self.shortcut_picker_open = !self.shortcut_picker_open
+            }
+            Message::ShortcutRequestSelected(id) => {
+                self.shortcut_request_id = Some(id);
+                self.shortcut_picker_open = false;
+                self.shortcut_request_filter.clear();
+            }
+            Message::SaveRequestShortcut => self.save_request_shortcut(),
+            Message::RunRequestShortcut(id) => return self.run_request_shortcut(id),
+            Message::RequestShortcutDeleteClicked(id) => {
+                self.context_menu_target = Some(Selection::Shortcut(id));
+                self.confirm_delete = true;
+            }
+            Message::CreateWebhook => self.create_webhook(),
+            Message::SelectWebhook(id) => self.select_webhook(id),
+            Message::WebhookNameChanged(value) => {
+                self.webhook_name = value.clone();
+                if let Some(webhook) = self.selected_webhook_mut() {
+                    webhook.name = value;
+                    self.persist_webhooks("Webhook saved.");
+                }
+            }
+            Message::WebhookDurationChanged(value) => {
+                self.webhook_duration = value.clone();
+                if let Ok(duration) = value.parse::<u16>()
+                    && (1..=168).contains(&duration)
+                    && let Some(webhook) = self.selected_webhook_mut()
+                {
+                    webhook.duration_hours = duration;
+                    self.persist_webhooks("Webhook duration saved.");
+                }
+            }
+            Message::WebhookStatusChanged(value) => {
+                self.webhook_status = value.clone();
+                if let Ok(status) = value.parse::<u16>()
+                    && (200..=599).contains(&status)
+                    && !matches!(status, 204 | 304)
+                    && let Some(webhook) = self.selected_webhook_mut()
+                {
+                    webhook.response_status = status;
+                    self.persist_webhooks("Webhook response saved.");
+                }
+            }
+            Message::WebhookContentTypeChanged(value) => {
+                self.webhook_content_type = value.clone();
+                if let Some(webhook) = self.selected_webhook_mut() {
+                    webhook.response_content_type = value;
+                    self.persist_webhooks("Webhook response saved.");
+                }
+            }
+            Message::WebhookBodyAction(action) => {
+                let previous = self.webhook_body_editor.text();
+                self.webhook_body_editor.perform(action);
+                let body = self.webhook_body_editor.text();
+                self.record_edit(EditableTarget::WebhookResponseBody, previous, &body);
+                if let Some(webhook) = self.selected_webhook_mut() {
+                    webhook.response_body = body;
+                    self.persist_webhooks("Webhook response saved.");
+                }
+            }
+            Message::StartWebhook => self.start_selected_webhook(),
+            Message::StopWebhook => self.stop_selected_webhook(),
+            Message::DeleteWebhook => self.delete_selected_webhook(),
+            Message::InstallTunnelTool => {
+                if self.tunnel_installing {
+                    return Task::none();
+                }
+                self.tunnel_installing = true;
+                self.status = "Downloading and verifying cloudflared…".to_owned();
+                return Task::perform(tunnel::download_cloudflared(), Message::TunnelToolInstalled);
+            }
+            Message::TunnelToolInstalled(result) => {
+                self.tunnel_installing = false;
+                match result {
+                    Ok(path) => {
+                        self.status = "Free public tunnel is ready.".to_owned();
+                        if self
+                            .webhooks
+                            .iter()
+                            .any(|webhook| webhook.is_active(current_epoch_seconds()))
+                        {
+                            self.start_tunnel(path);
+                        }
+                    }
+                    Err(error) => self.status = format!("Could not install tunnel helper: {error}"),
+                }
+            }
+            Message::WebhookTick => self.refresh_webhook_state(),
+            Message::WebhookRetentionChanged(value) => {
+                self.webhook_retention_input = value.clone();
+                if let Ok(limit) = value.parse::<usize>()
+                    && (1..=1_000).contains(&limit)
+                {
+                    self.webhook_retention = limit;
+                    if let Some(service) = &self.webhook_service {
+                        service.set_request_limit(limit);
+                    }
+                    self.trim_webhook_requests();
+                    self.persist_webhook_requests();
+                    if let Err(error) = self
+                        .storage
+                        .borrow_mut()
+                        .set_setting(WEBHOOK_RETENTION_SETTING, &limit)
+                    {
+                        self.status = format!("Could not save webhook history limit: {error}");
+                    } else {
+                        self.status = format!("Keep the latest {limit} webhook requests.");
+                    }
+                }
+            }
+            Message::CopyWebhookUrl => self.copy_selected_webhook_url(),
+            Message::SelectWebhookRequest(id) => self.selected_webhook_request = Some(id),
+            Message::ToggleWorkspaceMenu => {
+                self.workspace_menu_open = !self.workspace_menu_open;
+            }
+            Message::WindowOpened(id) => {
+                return iced::window::gain_focus(id);
+            }
+            Message::WindowClosed(id) => self.forget_window(id),
+            Message::WindowCloseRequested(id) => return self.close_window(id),
+            Message::CloseWindow(id) => return self.close_window(id),
+            Message::DragWindow(id) => return iced::window::drag(id),
+            Message::MinimizeWindow(id) => return iced::window::minimize(id, true),
+            Message::ToggleMaximizeWindow(id) => {
+                return iced::window::toggle_maximize(id);
+            }
+            Message::Hotkey(event) => match event {
+                hotkeys::Event::ToggleClipboardHistory => {
+                    return self.toggle_clipboard_window();
+                }
+                hotkeys::Event::FavoriteClipboardHistory => {
+                    self.favorite_last_clipboard_item();
+                }
+                hotkeys::Event::ToggleMainWindow => return self.toggle_main_window(),
+                hotkeys::Event::Unavailable(error) => {
+                    self.status = error;
+                    if self.main_window_id.is_none() {
+                        return self.open_main_window();
+                    }
+                }
+            },
+            Message::LocalCommand(invocation) => {
+                let activation_token = invocation.activation_token;
+                match invocation.command {
+                    ipc::Command::ToggleClipboardHistory => {
+                        self.pending_activation_token = activation_token;
+                        return self.toggle_clipboard_window();
+                    }
+                    ipc::Command::FavoriteClipboardHistory => {
+                        self.pending_activation_token = None;
+                        self.favorite_last_clipboard_item();
+                    }
+                    ipc::Command::ToggleMainWindow => {
+                        self.pending_activation_token = activation_token;
+                        return self.toggle_main_window();
+                    }
+                    ipc::Command::ShowMainWindow => {
+                        self.pending_activation_token = activation_token;
+                        return self.open_main_window();
+                    }
+                    ipc::Command::RunAction(id) => {
+                        self.pending_activation_token = activation_token;
+                        let show = self.open_main_window();
+                        let run = self.run_request_shortcut(id);
+                        return Task::batch([show, run]);
+                    }
+                }
+            }
+            Message::ClipboardEvent(event) => match event {
+                clipboard_monitor::Event::Text(value) => self.record_clipboard_text(value),
+                clipboard_monitor::Event::Unavailable(error) => {
+                    self.status = format!("Clipboard history unavailable: {error}");
+                }
+            },
+            Message::StartupPermission(enable) => {
+                self.answer_startup_permission(enable);
+            }
+            Message::StartupSettingChanged(enable) => {
+                self.answer_startup_permission(enable);
+            }
+            Message::RefreshShortcuts => {
+                self.status = match hotkeys::configure_gnome_shortcuts() {
+                    Ok(()) => "Global shortcuts registered in GNOME settings.".to_owned(),
+                    Err(error) => format!("Could not register shortcuts: {error}"),
+                };
+            }
+            Message::ClipboardSearchChanged(value) => self.set_clipboard_search(value),
+            Message::ClipboardItemSelected(index) => {
+                return self.select_clipboard_item(index);
+            }
+            Message::ClipboardFavoriteToggled(index) => {
+                self.toggle_clipboard_favorite(index);
+            }
+            Message::ClearClipboardHistory => {
+                self.clipboard_items.retain(|item| item.favorite);
+                if self
+                    .last_used_clipboard_text
+                    .as_ref()
+                    .is_some_and(|text| !self.clipboard_items.iter().any(|item| &item.text == text))
+                {
+                    self.last_used_clipboard_text = None;
+                }
+                self.set_clipboard_search(String::new());
+                self.persist_clipboard_history();
+            }
+            Message::TreeFilterChanged(value) => self.tree_filter = value,
+            Message::ResponseTab(tab) => self.response_tab = tab,
+            Message::NewWorkspace => {
+                let name = unique_name(
+                    "New workspace",
+                    self.workspaces
+                        .iter()
+                        .map(|workspace| workspace.name.as_str()),
+                );
+                let mut workspace = ApiWorkspace::new(name);
+                workspace.add_collection("My APIs");
+                self.workspace = workspace.clone();
+                self.workspaces.push(workspace);
+                self.workspace_menu_open = false;
+                self.select(Selection::Workspace);
+                self.persist_workspace("Workspace created.");
+            }
+            Message::SwitchWorkspace(id) => {
+                if let Some(workspace) = self
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == id)
+                    .cloned()
+                {
+                    self.workspace = workspace;
+                    self.workspace_menu_open = false;
+                    self.select(Selection::Workspace);
+                    self.persist_workspace("Workspace switched.");
+                }
+            }
+            Message::CreateCollection => {
+                let id = self.workspace.add_collection(unique_name(
+                    "New collection",
+                    self.workspace
+                        .collections
+                        .iter()
+                        .map(|item| item.name.as_str()),
+                ));
+                self.select(Selection::Collection(id));
+                self.persist_workspace("Collection created.");
+            }
+            Message::CreateFolder => {
+                let (collection_id, parent) = self.folder_target();
+                if let Some(collection) = self.workspace.find_collection_mut(collection_id) {
+                    let folder_id = collection.add_folder(parent, "New folder");
+                    if let Some(folder_id) = folder_id {
+                        self.select(Selection::Folder(folder_id));
+                        self.persist_workspace("Folder created.");
+                    }
+                }
+            }
+            Message::CreateRequest => {
+                let (collection_id, parent) = self.folder_target();
+                if let Some(collection) = self.workspace.find_collection_mut(collection_id)
+                    && let Some(request_id) = collection.add_request(parent, "New request")
+                {
+                    self.select(Selection::Request(request_id));
+                    self.tab = EditorTab::Params;
+                    self.persist_workspace("Request created.");
+                }
+            }
+            Message::CancelDelete => {
+                self.confirm_delete = false;
+                self.context_menu_target = None;
+                self.renaming = None;
+            }
+            Message::ConfirmDelete => {
+                self.confirm_delete = false;
+                let target = self.context_menu_target.take().unwrap_or(self.selection);
+                match target {
+                    Selection::Workspace => {
+                        if self.workspaces.len() > 1 {
+                            self.workspaces
+                                .retain(|workspace| workspace.id != self.workspace.id);
+                            self.workspace = self.workspaces[0].clone();
+                            self.select(Selection::Workspace);
+                            self.persist_workspace("Workspace deleted.");
+                        } else {
+                            self.status = "Keep at least one workspace.".to_owned();
+                        }
+                    }
+                    Selection::Collection(id) | Selection::Folder(id) | Selection::Request(id) => {
+                        if self.workspace.remove_entry(id) {
+                            self.selection = Selection::Workspace;
+                            self.select(Selection::Workspace);
+                            self.persist_workspace("Item deleted.");
+                        }
+                    }
+                    Selection::Shortcut(id) => {
+                        self.shortcut_editing_id = None;
+                        self.shortcut_form_open = false;
+                        self.shortcut_name.clear();
+                        self.shortcut_request_id = None;
+                        let delete_result =
+                            { self.storage.borrow_mut().delete_action(&id.to_string()) };
+                        match delete_result {
+                            Ok(true) => {
+                                self.actions.retain(|action| action.id != id);
+                                let hotkey_cleanup = hotkeys::remove_gnome_action_shortcut(id)
+                                    .and_then(|_| desktop_integration::remove_action_launcher(id));
+                                self.select(Selection::Workspace);
+                                self.status = hotkey_cleanup.map_or_else(
+                                    |error| format!("Shortcut deleted; could not clear its key binding: {error}"),
+                                    |_| "Shortcut deleted.".to_owned(),
+                                );
+                            }
+                            Ok(false) => self.status = "Shortcut was already removed.".to_owned(),
+                            Err(error) => {
+                                self.status = format!("Could not delete shortcut: {error}")
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Tab(tab) => self.tab = tab,
+            Message::WorkspaceNameChanged(value) => {
+                self.workspace.name = value;
+                self.persist_workspace("Workspace saved.");
+            }
+            Message::SelectedNameChanged(value) => {
+                self.request_name = value.clone();
+                match self.selection {
+                    Selection::Collection(id) => {
+                        if let Some(item) = self.workspace.find_collection_mut(id) {
+                            item.name = value;
+                        }
+                    }
+                    Selection::Folder(id) => {
+                        if let Some(item) = self.workspace.find_folder_mut(id) {
+                            item.name = value;
+                        }
+                    }
+                    Selection::Request(id) => {
+                        if let Some(item) = self.workspace.find_request_mut(id) {
+                            item.name = value;
+                        }
+                    }
+                    Selection::Workspace => {}
+                    Selection::Shortcut(_) => {}
+                }
+                self.persist_workspace("Changes saved.");
+            }
+            Message::RequestDescriptionChanged(value) => {
+                self.request_description = value.clone();
+                if let Some(request) = self.selected_request_mut() {
+                    request.description = value;
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::MethodChanged(value) => {
+                self.method = value.clone();
+                if let Some(request) = self.selected_request_mut() {
+                    request.method = value;
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::UrlChanged(value) => {
+                self.url = value.clone();
+                if let Some(request) = self.selected_request_mut() {
+                    request.url = value;
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::RowNameChanged(target, index, value) => {
+                self.edit_row_name(target, index, value);
+                self.persist_workspace("Changes saved.");
+            }
+            Message::RowValueChanged(target, index, value) => {
+                self.edit_row_value(target, index, value);
+                self.persist_workspace("Changes saved.");
+            }
+            Message::RowEnabledChanged(target, index, enabled) => {
+                self.edit_row_enabled(target, index, enabled);
+                self.persist_workspace("Changes saved.");
+            }
+            Message::AddRow(target) => {
+                self.edit_histories.clear();
+                self.add_row(target);
+                self.persist_workspace("Row added.");
+            }
+            Message::RemoveRow(target, index) => {
+                self.edit_histories.clear();
+                self.remove_row(target, index);
+                self.persist_workspace("Row removed.");
+            }
+            Message::BodyAction(action) => {
+                let previous = self.body_editor.text();
+                self.body_editor.perform(action);
+                let value = self.body_editor.text();
+                self.record_edit(EditableTarget::RequestBody, previous, &value);
+                if let Some(request) = self.selected_request_mut() {
+                    match &mut request.body {
+                        ApiBody::Json { raw } | ApiBody::Text { raw, .. } => *raw = value,
+                        ApiBody::FormUrlEncoded { fields } => *fields = parse_key_values(&value),
+                        ApiBody::Multipart { fields } => *fields = parse_multipart(&value),
+                        ApiBody::None | ApiBody::Binary { .. } => {}
+                    }
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::FormatRequestBody(pretty) => {
+                let original = self.body_editor.text();
+                match serde_json::from_str::<serde_json::Value>(&original) {
+                    Ok(value) => {
+                        let formatted = if pretty {
+                            serde_json::to_string_pretty(&value)
+                        } else {
+                            serde_json::to_string(&value)
+                        };
+                        match formatted {
+                            Ok(formatted) => {
+                                self.record_edit(EditableTarget::RequestBody, original, &formatted);
+                                self.set_request_body_editor_text(formatted);
+                                self.status = if pretty {
+                                    "JSON formatted with 2-space indentation.".to_owned()
+                                } else {
+                                    "JSON compacted.".to_owned()
+                                };
+                            }
+                            Err(error) => {
+                                self.status = format!("Could not format JSON: {error}");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.status = format!("Invalid JSON: {error}");
+                    }
+                }
+            }
+            Message::ValidateRequestBody => {
+                self.status =
+                    match serde_json::from_str::<serde_json::Value>(&self.body_editor.text()) {
+                        Ok(_) => "Valid JSON body.".to_owned(),
+                        Err(error) => format!("Invalid JSON: {error}"),
+                    };
+            }
+            Message::CopyRequestBody => {
+                let body = self.body_editor.text();
+                self.status = match arboard::Clipboard::new()
+                    .and_then(|mut clipboard| clipboard.set_text(body))
+                {
+                    Ok(()) => "Request body copied.".to_owned(),
+                    Err(error) => format!("Could not copy request body: {error}"),
+                };
+            }
+            Message::BodyBinaryPathChanged(value) => {
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Binary { path, .. } = &mut request.body
+                {
+                    *path = value;
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::AuthAction(action) => {
+                let previous = self.auth_editor.text();
+                self.auth_editor.perform(action);
+                let auth_text = self.auth_editor.text();
+                self.record_edit(EditableTarget::RequestAuth, previous, &auth_text);
+                let auth_pair = parse_auth_pair(&auth_text);
+                if let Some(request) = self.selected_request_mut() {
+                    match &mut request.auth {
+                        AuthConfig::Bearer { token } => *token = auth_text,
+                        AuthConfig::Basic { username, password } => {
+                            *username = auth_pair.0;
+                            *password = auth_pair.1;
+                        }
+                        AuthConfig::ApiKey { name, value, .. } => {
+                            *name = auth_pair.0;
+                            *value = auth_pair.1;
+                        }
+                        AuthConfig::None => {}
+                    }
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::AuthKind(kind) => {
+                self.edit_histories.remove(&EditableTarget::RequestAuth);
+                if let Some(request) = self.selected_request_mut() {
+                    request.auth = match kind.as_str() {
+                        "Bearer" => AuthConfig::Bearer {
+                            token: String::new(),
+                        },
+                        "Basic" => AuthConfig::Basic {
+                            username: String::new(),
+                            password: String::new(),
+                        },
+                        "API key · header" => AuthConfig::ApiKey {
+                            name: String::new(),
+                            value: String::new(),
+                            location: ApiKeyLocation::Header,
+                        },
+                        "API key · query" => AuthConfig::ApiKey {
+                            name: String::new(),
+                            value: String::new(),
+                            location: ApiKeyLocation::Query,
+                        },
+                        _ => AuthConfig::None,
+                    };
+                }
+                self.refresh_selection_editors();
+                self.persist_workspace("Request saved.");
+            }
+            Message::BodyKind(kind) => {
+                self.edit_histories.remove(&EditableTarget::RequestBody);
+                let existing = self.body_editor.text();
+                if let Some(request) = self.selected_request_mut() {
+                    let previous_body = request.body.clone();
+                    request.body = match kind.as_str() {
+                        "JSON" => ApiBody::Json { raw: existing },
+                        "Text" => ApiBody::Text {
+                            raw: existing,
+                            content_type: "text/plain".to_owned(),
+                        },
+                        "Form" | "URL encoded" => ApiBody::FormUrlEncoded {
+                            fields: match previous_body {
+                                ApiBody::FormUrlEncoded { fields } => fields,
+                                _ => parse_key_values(&existing),
+                            },
+                        },
+                        "Multipart" => ApiBody::Multipart {
+                            fields: match previous_body {
+                                ApiBody::Multipart { fields } => fields,
+                                _ => parse_multipart(&existing),
+                            },
+                        },
+                        "Binary" | "Raw file" => match previous_body {
+                            binary @ ApiBody::Binary { .. } => binary,
+                            _ => ApiBody::Binary {
+                                path: String::new(),
+                                content_type: None,
+                            },
+                        },
+                        _ => ApiBody::None,
+                    };
+                }
+                self.refresh_selection_editors();
+                self.persist_workspace("Request saved.");
+            }
+            Message::AddMultipartField => {
+                self.edit_histories.clear();
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Multipart { fields } = &mut request.body
+                {
+                    fields.push(MultipartField {
+                        name: String::new(),
+                        kind: "text".to_owned(),
+                        value: String::new(),
+                        enabled: true,
+                        filename: None,
+                        content_type: None,
+                    });
+                }
+                self.refresh_selection_editors();
+                self.persist_workspace("Multipart field added.");
+            }
+            Message::MultipartNameChanged(index, value) => {
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Multipart { fields } = &mut request.body
+                    && let Some(field) = fields.get_mut(index)
+                {
+                    field.name = value;
+                }
+                self.refresh_selection_editors();
+                self.persist_workspace("Multipart field saved.");
+            }
+            Message::MultipartValueChanged(index, value) => {
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Multipart { fields } = &mut request.body
+                    && let Some(field) = fields.get_mut(index)
+                {
+                    if field.kind == "file" {
+                        field.filename = PathBuf::from(&value)
+                            .file_name()
+                            .and_then(|filename| filename.to_str())
+                            .map(str::to_owned);
+                    }
+                    field.value = value;
+                }
+                self.refresh_selection_editors();
+                self.persist_workspace("Multipart field saved.");
+            }
+            Message::MultipartEnabledChanged(index, enabled) => {
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Multipart { fields } = &mut request.body
+                    && let Some(field) = fields.get_mut(index)
+                {
+                    field.enabled = enabled;
+                }
+                self.persist_workspace("Multipart field saved.");
+            }
+            Message::RemoveMultipartField(index) => {
+                self.edit_histories.clear();
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Multipart { fields } = &mut request.body
+                    && index < fields.len()
+                {
+                    fields.remove(index);
+                }
+                self.refresh_selection_editors();
+                self.persist_workspace("Multipart field removed.");
+            }
+            Message::PickMultipartFiles(target) => {
+                return Task::perform(
+                    async move {
+                        match target {
+                            MultipartFileTarget::Append => rfd::AsyncFileDialog::new()
+                                .set_title("Import files into multipart body")
+                                .pick_files()
+                                .await
+                                .map(|files| {
+                                    files
+                                        .into_iter()
+                                        .map(|file| file.path().to_path_buf())
+                                        .collect::<Vec<_>>()
+                                }),
+                            MultipartFileTarget::Replace(_) => rfd::AsyncFileDialog::new()
+                                .set_title("Choose multipart file")
+                                .pick_file()
+                                .await
+                                .map(|file| vec![file.path().to_path_buf()]),
+                        }
+                    },
+                    move |paths| Message::MultipartFilesPicked(target, paths),
+                );
+            }
+            Message::MultipartFilesPicked(target, paths) => {
+                let Some(paths) = paths else {
+                    return Task::none();
+                };
+                let mut changed = false;
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Multipart { fields } = &mut request.body
+                {
+                    match target {
+                        MultipartFileTarget::Append => {
+                            for path in paths {
+                                fields.push(multipart_file_field(path));
+                                changed = true;
+                            }
+                        }
+                        MultipartFileTarget::Replace(index) => {
+                            if let (Some(path), Some(field)) =
+                                (paths.into_iter().next(), fields.get_mut(index))
+                            {
+                                let imported = multipart_file_field(path);
+                                field.kind = "file".to_owned();
+                                field.value = imported.value;
+                                field.filename = imported.filename;
+                                field.content_type = imported.content_type;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.edit_histories.clear();
+                    self.refresh_selection_editors();
+                    self.persist_workspace("Multipart files imported.");
+                }
+            }
+            Message::PickBinaryFile => {
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose raw request body file")
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_path_buf())
+                    },
+                    Message::BinaryFilePicked,
+                );
+            }
+            Message::BinaryFilePicked(path) => {
+                if let Some(path) = path
+                    && let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Binary {
+                        path: request_path, ..
+                    } = &mut request.body
+                {
+                    *request_path = path.to_string_lossy().into_owned();
+                    self.refresh_selection_editors();
+                    self.persist_workspace("Raw request file selected.");
+                }
+            }
+            Message::BinaryContentTypeChanged(value) => {
+                self.binary_content_type = value.clone();
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Binary { content_type, .. } = &mut request.body
+                {
+                    *content_type = (!value.trim().is_empty()).then_some(value);
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::BodyContentTypeChanged(value) => {
+                self.body_content_type = value.clone();
+                if let Some(request) = self.selected_request_mut()
+                    && let ApiBody::Text { content_type, .. } = &mut request.body
+                {
+                    *content_type = value;
+                }
+                self.persist_workspace("Request saved.");
+            }
+            Message::ExportPasswordChanged(value) => self.export_password = value,
+            Message::ImportPasswordChanged(value) => self.import_password = value,
+            Message::Export => return self.begin_export(),
+            Message::ExportAllShortcuts => {
+                let shortcuts = self
+                    .actions
+                    .iter()
+                    .filter(|action| action.trigger.kind == "global_shortcut")
+                    .filter_map(|action| self.shortcut_with_current_request(action.id))
+                    .collect::<Vec<_>>();
+                if shortcuts.is_empty() {
+                    self.status = "There are no saved shortcuts to export.".to_owned();
+                    return Task::none();
+                }
+                return self
+                    .begin_export_package(ExportPackage::new(ExportContent::Shortcuts(shortcuts)));
+            }
+            Message::ExportPathSelected(package, path) => {
+                if let Some(path) = path {
+                    if self.export_password.is_empty() {
+                        self.export_busy = false;
+                        self.status = "Enter an export passphrase first.".to_owned();
+                        return Task::none();
+                    }
+                    let password = self.export_password.clone();
+                    self.status = "Encrypting export…".to_owned();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let bytes = encrypt_export(&package, &password)
+                                    .map_err(|error| error.to_string())?;
+                                fs::write(&path, bytes).map_err(|error| error.to_string())
+                            })
+                            .await
+                            .map_err(|error| error.to_string())?
+                        },
+                        Message::ExportFinished,
+                    );
+                } else {
+                    self.export_busy = false;
+                    self.status = "Export canceled.".to_owned();
+                }
+            }
+            Message::ExportFinished(result) => {
+                self.export_busy = false;
+                self.status = match result {
+                    Ok(()) => {
+                        self.export_password.clear();
+                        "Encrypted Thandy export saved.".to_owned()
+                    }
+                    Err(error) => format!("Export failed: {error}"),
+                };
+            }
+            Message::Import => return self.begin_import(),
+            Message::ImportFileSelected(result) => match result {
+                Ok(Some(bytes)) => {
+                    if self.import_password.is_empty() {
+                        self.import_busy = false;
+                        self.status = "Enter the import passphrase first.".to_owned();
+                        return Task::none();
+                    }
+                    self.import_busy = true;
+                    self.status = "Decrypting Thandy export…".to_owned();
+                    let password = self.import_password.clone();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                decrypt_export(&bytes, &password).map_err(|error| error.to_string())
+                            })
+                            .await
+                            .map_err(|error| error.to_string())?
+                        },
+                        Message::ImportFinished,
+                    );
+                }
+                Ok(None) => {
+                    self.import_busy = false;
+                    self.status = "Import canceled.".to_owned();
+                }
+                Err(error) => {
+                    self.import_busy = false;
+                    self.status = format!("Could not read export: {error}");
+                }
+            },
+            Message::ImportFinished(result) => {
+                self.import_busy = false;
+                match result {
+                    Ok(package) => {
+                        self.import_password.clear();
+                        match self.import_package(package.content) {
+                            Ok(()) => self.persist_workspace("Import added to this workspace."),
+                            Err(error) => self.status = error,
+                        }
+                    }
+                    Err(error) => self.status = format!("Import failed: {error}"),
+                }
+            }
+            Message::RunRequest => return self.run_request(),
+            Message::CancelRun => {
+                if let Some(cancellation) = &self.active_cancellation {
+                    cancellation.cancel();
+                    self.status = "Cancellation requested.".to_owned();
+                }
+            }
+            Message::RequestFinished(result) => {
+                self.active_cancellation = None;
+                for path in self.temporary_upload_files.drain(..) {
+                    let _ = fs::remove_file(path);
+                }
+                match result {
+                    Ok(result) => self.show_result(result),
+                    Err(error) => {
+                        self.response_status = "Request failed".to_owned();
+                        self.response = error.clone();
+                        self.status = format!("Request failed: {error}");
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn subscription(&self) -> iced::Subscription<Message> {
+        iced::Subscription::batch([
+            iced::window::close_events().map(Message::WindowClosed),
+            iced::window::close_requests().map(Message::WindowCloseRequested),
+            hotkeys::subscription().map(Message::Hotkey),
+            ipc::subscription().map(Message::LocalCommand),
+            clipboard_monitor::subscription().map(Message::ClipboardEvent),
+            iced::event::listen_with(history_keyboard_event),
+            iced::event::listen_with(shortcut_capture_event),
+            iced::window::events().map(|(id, event)| Message::WindowEvent(id, event)),
+            iced::Subscription::run(boot_stream).map(|()| Message::BootFinished),
+            iced::window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
+            iced::time::every(Duration::from_secs(1)).map(|_| Message::WebhookTick),
+        ])
+    }
+
+    fn window_title(&self, id: iced::window::Id) -> String {
+        match self.windows.get(&id) {
+            Some(WindowKind::ClipboardHistory) => "Thandy · Clipboard History".to_owned(),
+            Some(WindowKind::ShortcutInput) => "Thandy · Shortcut input".to_owned(),
+            Some(WindowKind::Main) | None => "Thandy · API Studio".to_owned(),
+        }
+    }
+
+    fn main_window_settings(activation_token: Option<String>) -> iced::window::Settings {
+        let mut settings = iced::window::Settings {
+            size: (1180.0, 760.0).into(),
+            min_size: Some((850.0, 540.0).into()),
+            position: iced::window::Position::Centered,
+            maximized: true,
+            decorations: false,
+            transparent: true,
+            icon: Some(app_window_icon()),
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "thandy".to_owned(),
+                ..iced::window::settings::PlatformSpecific::default()
+            },
+            ..iced::window::Settings::default()
+        };
+        apply_activation_token(&mut settings, activation_token);
+        settings
+    }
+
+    fn clipboard_window_settings(activation_token: Option<String>) -> iced::window::Settings {
+        let mut settings = iced::window::Settings {
+            size: (620.0, 600.0).into(),
+            min_size: Some((460.0, 360.0).into()),
+            position: iced::window::Position::Centered,
+            resizable: false,
+            decorations: false,
+            transparent: true,
+            level: iced::window::Level::AlwaysOnTop,
+            icon: Some(app_window_icon()),
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "thandy-history".to_owned(),
+                ..iced::window::settings::PlatformSpecific::default()
+            },
+            ..iced::window::Settings::default()
+        };
+        apply_activation_token(&mut settings, activation_token);
+        settings
+    }
+
+    fn shortcut_input_window_settings(
+        activation_token: Option<String>,
+        input_kind: &str,
+    ) -> iced::window::Settings {
+        let (size, min_size) = match input_kind {
+            "screenshot" => ((820.0, 660.0), (620.0, 520.0)),
+            "audio_recording" | "audio" => ((620.0, 430.0), (460.0, 360.0)),
+            _ => ((620.0, 520.0), (460.0, 360.0)),
+        };
+        let mut settings = iced::window::Settings {
+            size: size.into(),
+            min_size: Some(min_size.into()),
+            position: iced::window::Position::Centered,
+            decorations: false,
+            transparent: true,
+            level: iced::window::Level::AlwaysOnTop,
+            icon: Some(app_window_icon()),
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "thandy-input".to_owned(),
+                ..iced::window::settings::PlatformSpecific::default()
+            },
+            ..iced::window::Settings::default()
+        };
+        apply_activation_token(&mut settings, activation_token);
+        settings
+    }
+
+    fn open_main_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.main_window_id {
+            self.pending_activation_token = None;
+            return iced::window::gain_focus(id);
+        }
+        let (id, task) = iced::window::open(Self::main_window_settings(
+            self.pending_activation_token.take(),
+        ));
+        self.main_window_id = Some(id);
+        self.windows.insert(id, WindowKind::Main);
+        task.map(move |_| Message::WindowOpened(id))
+    }
+
+    fn toggle_main_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.main_window_id {
+            self.pending_activation_token = None;
+            self.close_window(id)
+        } else {
+            self.open_main_window()
+        }
+    }
+
+    fn toggle_clipboard_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.clipboard_window_id {
+            self.pending_activation_token = None;
+            return self.close_window(id);
+        }
+        self.set_clipboard_search(String::new());
+        self.selected_clipboard_text = None;
+        self.clipboard_window_focused = true;
+        let (id, task) = iced::window::open(Self::clipboard_window_settings(
+            self.pending_activation_token.take(),
+        ));
+        self.clipboard_window_id = Some(id);
+        self.windows.insert(id, WindowKind::ClipboardHistory);
+        task.map(move |_| Message::WindowOpened(id))
+    }
+
+    fn open_shortcut_input_window(&mut self, action_id: Uuid) -> Task<Message> {
+        self.shortcut_input_action_id = Some(action_id);
+        self.shortcut_input_editor = text_editor::Content::new();
+        self.shortcut_input_files.clear();
+        if let Some(id) = self.shortcut_input_window_id {
+            return iced::window::gain_focus(id);
+        }
+        let input_kind = self
+            .actions
+            .iter()
+            .find(|action| action.id == action_id)
+            .map(|action| action.input.kind.as_str())
+            .unwrap_or("text_file");
+        let (id, task) = iced::window::open(Self::shortcut_input_window_settings(
+            self.pending_activation_token.take(),
+            input_kind,
+        ));
+        self.shortcut_input_window_id = Some(id);
+        self.windows.insert(id, WindowKind::ShortcutInput);
+        task.map(move |_| Message::WindowOpened(id))
+    }
+
+    fn close_window(&mut self, id: iced::window::Id) -> Task<Message> {
+        self.forget_window(id);
+        iced::window::close(id)
+    }
+
+    fn forget_window(&mut self, id: iced::window::Id) {
+        self.windows.remove(&id);
+        if self.main_window_id == Some(id) {
+            self.main_window_id = None;
+        }
+        if self.clipboard_window_id == Some(id) {
+            self.clipboard_window_id = None;
+            self.clipboard_window_focused = false;
+        }
+        if self.shortcut_input_window_id == Some(id) {
+            self.shortcut_input_window_id = None;
+            self.shortcut_input_action_id = None;
+            self.shortcut_input_files.clear();
+            self.shortcut_input_editor = text_editor::Content::new();
+            self.shortcut_screenshot_original = None;
+            if let Some(path) = self.shortcut_screenshot_preview.take() {
+                let _ = fs::remove_file(path);
+            }
+            self.shortcut_screenshot_square = false;
+            self.shortcut_screenshot_background = ScreenshotBackground::Aurora;
+        }
+    }
+
+    fn answer_startup_permission(&mut self, enable: bool) {
+        if (enable || self.startup_enabled)
+            && let Err(error) = startup::set_enabled(enable)
+        {
+            self.status = format!("Could not update startup setting: {error}");
+            return;
+        }
+        let result = self
+            .storage
+            .borrow_mut()
+            .set_setting(AUTOSTART_PROMPTED_SETTING, &true);
+        self.startup_prompt_pending = false;
+        self.startup_enabled = enable;
+        self.status = match result {
+            Ok(()) if enable => "Thandy will start with your computer.".to_owned(),
+            Ok(()) => "Startup preference saved.".to_owned(),
+            Err(error) => format!("Could not save startup preference: {error}"),
+        };
+    }
+
+    fn context_action(&mut self, selection: Selection, action: ContextAction) -> Task<Message> {
+        match action {
+            ContextAction::Delete => {
+                self.context_menu_target = Some(selection);
+                self.confirm_delete = true;
+            }
+            ContextAction::Export => {
+                self.select(selection);
+                self.section = AppSection::Settings;
+                self.context_menu_target = None;
+            }
+            ContextAction::NewFolder => {
+                self.select(selection);
+                self.context_menu_target = None;
+                return self.update(Message::CreateFolder);
+            }
+            ContextAction::NewRequest => {
+                self.select(selection);
+                self.context_menu_target = None;
+                return self.update(Message::CreateRequest);
+            }
+            ContextAction::CreateShortcut => {
+                self.select(selection);
+                self.context_menu_target = None;
+                self.begin_request_shortcut();
+            }
+            ContextAction::Duplicate => self.duplicate_selection(selection),
+            ContextAction::Rename => {
+                self.renaming = Some(selection);
+                self.rename_buffer = self.selection_name(selection).unwrap_or_default();
+            }
+        }
+        Task::none()
+    }
+
+    fn selection_name(&self, selection: Selection) -> Option<String> {
+        match selection {
+            Selection::Collection(id) => self
+                .workspace
+                .find_collection(id)
+                .map(|item| item.name.clone()),
+            Selection::Folder(id) => self.workspace.find_folder(id).map(|item| item.name.clone()),
+            Selection::Request(id) => self
+                .workspace
+                .find_request(id)
+                .map(|item| item.name.clone()),
+            Selection::Shortcut(id) => self
+                .actions
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.name.clone()),
+            Selection::Workspace => Some(self.workspace.name.clone()),
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(selection) = self.renaming.take() else {
+            return;
+        };
+        let name = self.rename_buffer.trim().to_owned();
+        if name.is_empty() {
+            self.status = "Enter a name before saving.".to_owned();
+            return;
+        }
+        match selection {
+            Selection::Workspace => self.workspace.name = name,
+            Selection::Collection(id) => {
+                if let Some(item) = self.workspace.find_collection_mut(id) {
+                    item.name = name;
+                }
+            }
+            Selection::Folder(id) => {
+                if let Some(item) = self.workspace.find_folder_mut(id) {
+                    item.name = name;
+                }
+            }
+            Selection::Request(id) => {
+                if let Some(item) = self.workspace.find_request_mut(id) {
+                    item.name = name;
+                }
+            }
+            Selection::Shortcut(id) => {
+                if let Some(action) = self.actions.iter_mut().find(|item| item.id == id) {
+                    action.name = name;
+                    match self.storage.borrow_mut().save_action(action) {
+                        Ok(()) => self.status = "Shortcut renamed.".to_owned(),
+                        Err(error) => self.status = format!("Could not rename shortcut: {error}"),
+                    }
+                }
+                return;
+            }
+        }
+        self.context_menu_target = None;
+        self.persist_workspace("Item renamed.");
+    }
+
+    fn duplicate_selection(&mut self, selection: Selection) {
+        match selection {
+            Selection::Request(id) => {
+                let Some(mut request) = self.workspace.find_request(id).cloned() else {
+                    return;
+                };
+                let Some((collection_id, parent_id)) = find_request_parent(&self.workspace, id)
+                else {
+                    return;
+                };
+                regenerate_request_id(&mut request);
+                let siblings = sibling_names(&self.workspace, collection_id, parent_id);
+                request.name = unique_name(
+                    &format!("{} copy", request.name),
+                    siblings.iter().map(String::as_str),
+                );
+                let new_id = request.id;
+                if append_entry(
+                    &mut self.workspace,
+                    collection_id,
+                    parent_id,
+                    CollectionEntry::Request(Box::new(request)),
+                ) {
+                    self.select(Selection::Request(new_id));
+                    self.persist_workspace("Request duplicated.");
+                }
+            }
+            Selection::Folder(id) => {
+                let Some(mut folder) = self.workspace.find_folder(id).cloned() else {
+                    return;
+                };
+                let Some((collection_id, parent_id)) = find_folder_location(&self.workspace, id)
+                else {
+                    return;
+                };
+                regenerate_folder_ids(&mut folder);
+                let siblings = folder_names_by_parent(&self.workspace, collection_id, parent_id);
+                folder.name = unique_name(
+                    &format!("{} copy", folder.name),
+                    siblings.iter().map(String::as_str),
+                );
+                let new_id = folder.id;
+                if append_entry(
+                    &mut self.workspace,
+                    collection_id,
+                    parent_id,
+                    CollectionEntry::Folder(folder),
+                ) {
+                    self.select(Selection::Folder(new_id));
+                    self.persist_workspace("Folder duplicated.");
+                }
+            }
+            Selection::Collection(id) => {
+                let Some(mut collection) = self.workspace.find_collection(id).cloned() else {
+                    return;
+                };
+                regenerate_collection_ids(&mut collection);
+                collection.name = unique_name(
+                    &format!("{} copy", collection.name),
+                    self.workspace
+                        .collections
+                        .iter()
+                        .map(|item| item.name.as_str()),
+                );
+                let new_id = collection.id;
+                self.workspace.collections.push(collection);
+                self.select(Selection::Collection(new_id));
+                self.persist_workspace("Collection duplicated.");
+            }
+            Selection::Shortcut(id) => {
+                let Some(mut action) = self.actions.iter().find(|item| item.id == id).cloned()
+                else {
+                    return;
+                };
+                action.id = Uuid::new_v4();
+                action.name = unique_name(
+                    &format!("{} copy", action.name),
+                    self.actions.iter().map(|item| item.name.as_str()),
+                );
+                if let Some(config) = action.trigger.config.as_object_mut() {
+                    config.remove("hotkey");
+                }
+                let save_result = { self.storage.borrow_mut().save_action(&action) };
+                match save_result {
+                    Ok(()) => {
+                        let new_id = action.id;
+                        self.actions.push(action);
+                        self.actions.sort_by_key(|item| item.name.to_lowercase());
+                        self.select(Selection::Shortcut(new_id));
+                        self.status =
+                            "Shortcut duplicated. Assign a different key combination to run it."
+                                .to_owned();
+                    }
+                    Err(error) => self.status = format!("Could not duplicate shortcut: {error}"),
+                }
+            }
+            Selection::Workspace => {
+                self.status = "Duplicate a collection or an item inside it.".to_owned()
+            }
+        }
+        self.context_menu_target = None;
+    }
+
+    fn move_dragged_request(&mut self, target: Selection) {
+        let Some(request_id) = self.dragging_request.take() else {
+            return;
+        };
+        let destination = match target {
+            Selection::Collection(collection_id) => Some((collection_id, None)),
+            Selection::Folder(folder_id) => find_folder_location(&self.workspace, folder_id)
+                .map(|(collection_id, _)| (collection_id, Some(folder_id))),
+            _ => None,
+        };
+        let Some((collection_id, folder_id)) = destination else {
+            self.status = "Drop a request on a collection or folder.".to_owned();
+            return;
+        };
+        if self
+            .workspace
+            .move_request(request_id, collection_id, folder_id)
+        {
+            self.select(Selection::Request(request_id));
+            self.persist_workspace("Request moved.");
+        } else {
+            self.status = "Could not move the request to that location.".to_owned();
+        }
+    }
+
+    fn begin_request_shortcut(&mut self) {
+        self.begin_request_shortcut_with_input(ShortcutInputKind::TextFile);
+    }
+
+    fn begin_request_shortcut_with_input(&mut self, input_kind: ShortcutInputKind) {
+        self.shortcut_editing_id = None;
+        self.shortcut_form_open = true;
+        self.shortcut_input_kind = input_kind;
+        self.shortcut_file_path.clear();
+        self.shortcut_capture_active = false;
+        self.shortcut_hotkey.clear();
+        self.shortcut_request_id = match self.selection {
+            Selection::Request(id) => Some(id),
+            _ => None,
+        };
+        self.shortcut_name = self
+            .shortcut_request_id
+            .and_then(|id| self.workspace.find_request(id))
+            .map(|request| format!("{} shortcut", request.name))
+            .unwrap_or_else(|| "New shortcut".to_owned());
+        self.shortcut_picker_open = false;
+        self.section = AppSection::Shortcuts;
+        self.status = "Choose an input type and the API request that will receive it.".to_owned();
+    }
+
+    fn load_request_shortcut(&mut self, id: Uuid) {
+        let Some(action) = self.actions.iter().find(|action| action.id == id) else {
+            return;
+        };
+        let request_id = request_id_from_shortcut(action);
+        self.shortcut_editing_id = request_id.map(|_| id);
+        self.shortcut_form_open = request_id.is_some();
+        self.shortcut_name = action.name.clone();
+        self.shortcut_input_kind = ShortcutInputKind::from_provider_kind(&action.input.kind);
+        self.shortcut_file_path = action
+            .input
+            .config
+            .get("file_path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.shortcut_hotkey = action
+            .trigger
+            .config
+            .get("hotkey")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.shortcut_capture_active = false;
+        self.shortcut_request_id = request_id;
+        self.shortcut_picker_open = false;
+    }
+
+    fn save_request_shortcut(&mut self) {
+        let name = self.shortcut_name.trim().to_owned();
+        let hotkey = self.shortcut_hotkey.trim().to_owned();
+        let Some(request_id) = self.shortcut_request_id else {
+            self.status = "Choose a request before saving this shortcut.".to_owned();
+            return;
+        };
+        let Some(request) = self.workspace.find_request(request_id).cloned() else {
+            self.status = "The selected request no longer exists.".to_owned();
+            return;
+        };
+        if name.is_empty() {
+            self.status = "Enter a name for this shortcut.".to_owned();
+            return;
+        }
+        if hotkey.is_empty() {
+            self.status = "Record a keyboard shortcut before saving.".to_owned();
+            return;
+        }
+        if let Err(error) = hotkeys::gnome_binding(&hotkey) {
+            self.status = format!("That keyboard shortcut is not supported: {error}");
+            return;
+        }
+        let editing_id = self.shortcut_editing_id;
+        let reserved = ["Ctrl+Alt+H", "Ctrl+Alt+F", "Ctrl+Alt+K"];
+        if reserved
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(&hotkey))
+            || self.actions.iter().any(|action| {
+                Some(action.id) != editing_id
+                    && action
+                        .trigger
+                        .config
+                        .get("hotkey")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(&hotkey))
+            })
+        {
+            self.status =
+                "That key combination is already assigned. Choose another one.".to_owned();
+            return;
+        }
+        let mut action = self
+            .shortcut_editing_id
+            .and_then(|id| self.actions.iter().find(|action| action.id == id).cloned())
+            .unwrap_or_else(|| ActionDefinition::new(&name));
+        action.name = name;
+        action.description = request.description.clone();
+        action.category = "Shortcut".to_owned();
+        action.enabled = true;
+        action.trigger = ProviderConfig {
+            kind: "global_shortcut".to_owned(),
+            config: json!({"hotkey": hotkey.clone()}),
+        };
+        action.input = ProviderConfig {
+            kind: self.shortcut_input_kind.provider_kind().to_owned(),
+            config: json!({"file_path": self.shortcut_file_path.clone()}),
+        };
+        action.execution = ProviderConfig::new("http_request");
+        action.platform.insert(
+            "request_snapshot".to_owned(),
+            match serde_json::to_value(&request) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.status = format!("Could not save the shortcut request: {error}");
+                    return;
+                }
+            },
+        );
+        action
+            .platform
+            .insert("request_id".to_owned(), json!(request.id.to_string()));
+        let save_result = { self.storage.borrow_mut().save_action(&action) };
+        match save_result {
+            Ok(()) => {
+                let id = action.id;
+                let shortcut_setup =
+                    desktop_integration::install_action_launcher(id).and_then(|_| {
+                        hotkeys::configure_gnome_action_shortcut(id, &action.name, &hotkey)
+                    });
+                if let Some(existing) = self.actions.iter_mut().find(|item| item.id == id) {
+                    *existing = action;
+                } else {
+                    self.actions.push(action);
+                }
+                self.actions.sort_by_key(|item| item.name.to_lowercase());
+                self.shortcut_editing_id = Some(id);
+                self.select(Selection::Shortcut(id));
+                self.status = match shortcut_setup {
+                    Ok(()) => format!("Shortcut saved. Press {hotkey} to run it."),
+                    Err(error) => {
+                        format!("Shortcut saved, but Thandy could not register {hotkey}: {error}")
+                    }
+                };
+            }
+            Err(error) => self.status = format!("Could not save shortcut: {error}"),
+        }
+    }
+
+    fn run_request_shortcut(&mut self, id: Uuid) -> Task<Message> {
+        let Some(action) = self.actions.iter().find(|action| action.id == id).cloned() else {
+            self.status = "This shortcut no longer exists.".to_owned();
+            return Task::none();
+        };
+        let Some(request_id) = request_id_from_shortcut(&action) else {
+            self.status = "This shortcut is not linked to a saved request.".to_owned();
+            return Task::none();
+        };
+        if self.workspace.find_request(request_id).is_none() {
+            self.status = "The linked API request is missing from this workspace.".to_owned();
+            return Task::none();
+        }
+        let file_path = action
+            .input
+            .config
+            .get("file_path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.trim().is_empty());
+        let Some(file_path) = file_path else {
+            return match action.input.kind.as_str() {
+                "text_file" | "api_request" => self.open_shortcut_input_window(id),
+                "screenshot" => Task::perform(
+                    async {
+                        let response = ashpd::desktop::screenshot::Screenshot::request()
+                            .interactive(true)
+                            .modal(true)
+                            .send()
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .response()
+                            .map_err(|error| error.to_string())?;
+                        response.uri().to_file_path().map_err(|_| {
+                            "The screenshot portal returned a non-file URI.".to_owned()
+                        })
+                    },
+                    move |result| Message::ScreenshotCaptured(id, result),
+                ),
+                "audio_recording" | "audio" => self.open_shortcut_input_window(id),
+                _ => {
+                    self.status = format!(
+                        "{} input is not supported by this shortcut yet.",
+                        shortcut_input_label(&action.input.kind)
+                    );
+                    Task::none()
+                }
+            };
+        };
+        self.shortcut_upload_files = vec![PathBuf::from(file_path)];
+        self.section = AppSection::Api;
+        self.select(Selection::Request(request_id));
+        self.run_request()
+    }
+
+    fn submit_shortcut_input(&mut self) -> Task<Message> {
+        let Some(action_id) = self.shortcut_input_action_id else {
+            self.status = "This shortcut input window is no longer active.".to_owned();
+            return Task::none();
+        };
+        let Some(request_id) = self
+            .actions
+            .iter()
+            .find(|action| action.id == action_id)
+            .and_then(request_id_from_shortcut)
+        else {
+            self.status = "This shortcut is not linked to a saved API request.".to_owned();
+            return Task::none();
+        };
+        let text = self.shortcut_input_editor.text();
+        let action_kind = self
+            .actions
+            .iter()
+            .find(|action| action.id == action_id)
+            .map(|action| action.input.kind.as_str())
+            .unwrap_or("text_file");
+        let mut input_files = self.shortcut_input_files.clone();
+        if action_kind == "screenshot"
+            && let Some(path) = self.shortcut_screenshot_preview.clone()
+        {
+            input_files.insert(0, path);
+        }
+        let text_is_relevant = action_kind == "text_file" || action_kind == "api_request";
+        if input_files.is_empty() && (!text_is_relevant || text.trim().is_empty()) {
+            self.status = "Enter text or attach at least one file.".to_owned();
+            return Task::none();
+        }
+
+        self.shortcut_upload_files = input_files;
+        self.shortcut_upload_text = (text_is_relevant && !text.trim().is_empty()).then_some(text);
+        self.section = AppSection::Api;
+        self.select(Selection::Request(request_id));
+        let request_was_running = self.active_cancellation.is_some();
+        let run = self.run_request();
+        if !request_was_running
+            && self.active_cancellation.is_some()
+            && let Some(path) = self.shortcut_screenshot_preview.take()
+        {
+            self.temporary_upload_files.push(path);
+        }
+        let close = self
+            .shortcut_input_window_id
+            .map(|id| self.close_window(id))
+            .unwrap_or_else(Task::none);
+        Task::batch([run, close])
+    }
+
+    fn refresh_screenshot_preview(&mut self) -> Result<(), String> {
+        let original = self
+            .shortcut_screenshot_original
+            .as_ref()
+            .ok_or_else(|| "No screenshot is open in the editor.".to_owned())?;
+        let preview = render_screenshot_preview(
+            original,
+            self.shortcut_screenshot_background,
+            self.shortcut_screenshot_square,
+        )?;
+        if let Some(previous) = self.shortcut_screenshot_preview.replace(preview)
+            && previous != *original
+        {
+            let _ = fs::remove_file(previous);
+        }
+        Ok(())
+    }
+
+    fn create_webhook(&mut self) {
+        self.edit_histories
+            .remove(&EditableTarget::WebhookResponseBody);
+        let name = unique_name(
+            "Webhook",
+            self.webhooks.iter().map(|webhook| webhook.name.as_str()),
+        );
+        let endpoint = WebhookEndpoint::new(name);
+        let id = endpoint.id;
+        self.webhooks.push(endpoint);
+        self.selected_webhook_id = Some(id);
+        self.selected_webhook_request = None;
+        self.load_selected_webhook();
+        self.persist_webhooks("Webhook created. Set the response and start its 4-hour URL.");
+    }
+
+    fn select_webhook(&mut self, id: Uuid) {
+        if self.webhooks.iter().any(|webhook| webhook.id == id) {
+            self.edit_histories
+                .remove(&EditableTarget::WebhookResponseBody);
+            self.selected_webhook_id = Some(id);
+            self.selected_webhook_request = None;
+            self.load_selected_webhook();
+        }
+    }
+
+    fn load_selected_webhook(&mut self) {
+        let Some(webhook) = self.selected_webhook().cloned() else {
+            return;
+        };
+        self.webhook_name = webhook.name.clone();
+        self.webhook_duration = webhook.duration_hours.to_string();
+        self.webhook_status = webhook.response_status.to_string();
+        self.webhook_content_type = webhook.response_content_type.clone();
+        self.webhook_body_editor = text_editor::Content::with_text(&webhook.response_body);
+    }
+
+    fn selected_webhook(&self) -> Option<&WebhookEndpoint> {
+        let id = self.selected_webhook_id?;
+        self.webhooks.iter().find(|webhook| webhook.id == id)
+    }
+
+    fn selected_webhook_mut(&mut self) -> Option<&mut WebhookEndpoint> {
+        let id = self.selected_webhook_id?;
+        self.webhooks.iter_mut().find(|webhook| webhook.id == id)
+    }
+
+    fn persist_webhooks(&mut self, message: &str) {
+        if let Some(service) = &self.webhook_service {
+            service.update_endpoints(&self.webhooks);
+        }
+        self.status = match self
+            .storage
+            .borrow_mut()
+            .set_setting(WEBHOOKS_SETTING, &self.webhooks)
+        {
+            Ok(()) => message.to_owned(),
+            Err(error) => format!("Could not save webhooks: {error}"),
+        };
+    }
+
+    fn ensure_webhook_service(&mut self) -> Result<(), String> {
+        if self.webhook_service.is_none() {
+            self.webhook_service = Some(WebhookService::start(
+                self.webhook_retention,
+                self.webhook_requests.clone(),
+            )?);
+        }
+        if let Some(service) = &self.webhook_service {
+            service.update_endpoints(&self.webhooks);
+        }
+        Ok(())
+    }
+
+    fn start_tunnel(&mut self, executable: PathBuf) {
+        if self.tunnel_process.is_some() {
+            return;
+        }
+        if let Err(error) = self.ensure_webhook_service() {
+            self.status = error;
+            return;
+        }
+        let Some(service) = &self.webhook_service else {
+            return;
+        };
+        self.tunnel_url = None;
+        match tunnel::spawn_tunnel(
+            &executable,
+            service.address(),
+            Arc::clone(&self.tunnel_events),
+        ) {
+            Ok(process) => {
+                self.tunnel_process = Some(process);
+                self.status = "Starting the public webhook tunnel…".to_owned();
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn start_selected_webhook(&mut self) {
+        let Some(id) = self.selected_webhook_id else {
+            self.status = "Create a webhook before starting it.".to_owned();
+            return;
+        };
+        let Ok(duration) = self.webhook_duration.trim().parse::<u16>() else {
+            self.status = "Duration must be a whole number from 1 to 168 hours.".to_owned();
+            return;
+        };
+        if !(1..=168).contains(&duration) {
+            self.status = "Duration must be between 1 and 168 hours.".to_owned();
+            return;
+        }
+        let now = current_epoch_seconds();
+        if let Some(webhook) = self.webhooks.iter_mut().find(|webhook| webhook.id == id) {
+            webhook.duration_hours = duration;
+            webhook.active_until = Some(now.saturating_add(u64::from(duration) * 3_600));
+        }
+        if let Err(error) = self.ensure_webhook_service() {
+            self.status = error;
+            return;
+        }
+        self.persist_webhooks("Webhook activated. Starting its public URL…");
+        if let Some(path) = tunnel::find_cloudflared() {
+            self.start_tunnel(path);
+        } else {
+            self.status =
+                "Webhook is active locally. Install the free tunnel helper to make it public."
+                    .to_owned();
+        }
+    }
+
+    fn stop_selected_webhook(&mut self) {
+        if let Some(webhook) = self.selected_webhook_mut() {
+            webhook.active_until = None;
+        }
+        self.persist_webhooks("Webhook stopped.");
+        self.refresh_webhook_state();
+    }
+
+    fn delete_selected_webhook(&mut self) {
+        let Some(id) = self.selected_webhook_id.take() else {
+            return;
+        };
+        self.webhooks.retain(|webhook| webhook.id != id);
+        self.webhook_requests
+            .retain(|request| request.webhook_id != id);
+        self.selected_webhook_request = None;
+        self.selected_webhook_id = self.webhooks.first().map(|webhook| webhook.id);
+        self.load_selected_webhook();
+        self.persist_webhook_requests();
+        self.persist_webhooks("Webhook deleted.");
+        self.refresh_webhook_state();
+    }
+
+    fn resume_active_webhooks(&mut self) {
+        let now = current_epoch_seconds();
+        let mut expired = false;
+        for webhook in &mut self.webhooks {
+            if webhook.active_until.is_some_and(|until| until <= now) {
+                webhook.active_until = None;
+                expired = true;
+            }
+        }
+        if expired {
+            self.persist_webhooks("Expired webhooks were stopped.");
+        }
+        if self.webhooks.iter().any(|webhook| webhook.is_active(now)) {
+            match self.ensure_webhook_service() {
+                Ok(()) => {
+                    if let Some(path) = tunnel::find_cloudflared() {
+                        self.start_tunnel(path);
+                    }
+                }
+                Err(error) => self.status = error,
+            }
+        }
+    }
+
+    fn refresh_webhook_state(&mut self) {
+        let now = current_epoch_seconds();
+        let mut expired = false;
+        for webhook in &mut self.webhooks {
+            if webhook.active_until.is_some_and(|until| until <= now) {
+                webhook.active_until = None;
+                expired = true;
+            }
+        }
+        if expired {
+            self.persist_webhooks("Webhook duration ended.");
+        }
+
+        if let Ok(mut events) = self.tunnel_events.lock() {
+            while let Some(event) = events.pop_front() {
+                match event {
+                    tunnel::Event::PublicUrl(url) => {
+                        self.tunnel_url = Some(url);
+                        self.status = "Public webhook URL is ready.".to_owned();
+                    }
+                }
+            }
+        }
+        if let Some(process) = &mut self.tunnel_process {
+            if matches!(process.try_wait(), Ok(Some(_))) {
+                self.tunnel_process = None;
+                self.tunnel_url = None;
+                if self.webhooks.iter().any(|webhook| webhook.is_active(now)) {
+                    self.status =
+                        "The public tunnel stopped. Reapply the webhook to start a new URL."
+                            .to_owned();
+                }
+            }
+        }
+        if let Some(service) = &self.webhook_service {
+            service.update_endpoints(&self.webhooks);
+            let requests = service.requests();
+            if requests != self.webhook_requests {
+                self.webhook_requests = requests;
+                self.trim_webhook_requests();
+                self.persist_webhook_requests();
+            }
+        }
+        if !self.webhooks.iter().any(|webhook| webhook.is_active(now)) {
+            self.stop_tunnel_process();
+            self.webhook_service = None;
+            self.tunnel_url = None;
+        }
+    }
+
+    fn stop_tunnel_process(&mut self) {
+        if let Some(mut process) = self.tunnel_process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+
+    fn trim_webhook_requests(&mut self) {
+        if self.webhook_requests.len() > self.webhook_retention {
+            let remove_count = self.webhook_requests.len() - self.webhook_retention;
+            self.webhook_requests.drain(0..remove_count);
+        }
+    }
+
+    fn persist_webhook_requests(&mut self) {
+        if let Err(error) = self
+            .storage
+            .borrow_mut()
+            .set_setting(WEBHOOK_REQUESTS_SETTING, &self.webhook_requests)
+        {
+            self.status = format!("Could not save webhook history: {error}");
+        }
+    }
+
+    fn copy_selected_webhook_url(&mut self) {
+        let Some(webhook) = self.selected_webhook() else {
+            return;
+        };
+        let Some(base) = &self.tunnel_url else {
+            self.status = "Start the public tunnel before copying the URL.".to_owned();
+            return;
+        };
+        let url = format!("{base}/hooks/{}", webhook.id);
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(url)) {
+            Ok(()) => self.status = "Webhook URL copied.".to_owned(),
+            Err(error) => self.status = format!("Could not copy webhook URL: {error}"),
+        }
+    }
+
+    fn record_clipboard_text(&mut self, value: String) {
+        let favorite = self
+            .clipboard_items
+            .iter()
+            .find(|item| item.text == value)
+            .is_some_and(|item| item.favorite);
+        self.last_used_clipboard_text = Some(value.clone());
+        self.clipboard_items.retain(|item| item.text != value);
+        self.clipboard_items.push(ClipboardItem {
+            text: value,
+            copied_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            favorite,
+        });
+        self.clipboard_items.sort_by(|left, right| {
+            right
+                .favorite
+                .cmp(&left.favorite)
+                .then_with(|| right.copied_at.cmp(&left.copied_at))
+        });
+        self.trim_clipboard_history();
+        self.set_clipboard_search(self.clipboard_search.clone());
+        self.persist_clipboard_history();
+    }
+
+    fn toggle_clipboard_favorite(&mut self, index: usize) {
+        if let Some(item) = self.clipboard_items.get_mut(index) {
+            item.favorite = !item.favorite;
+        }
+        self.sort_and_trim_clipboard_history();
+        self.persist_clipboard_history();
+    }
+
+    fn favorite_last_clipboard_item(&mut self) {
+        let latest = self
+            .last_used_clipboard_text
+            .as_ref()
+            .and_then(|text| {
+                self.clipboard_items
+                    .iter()
+                    .position(|item| &item.text == text)
+            })
+            .or_else(|| {
+                self.clipboard_items
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, item)| item.copied_at)
+                    .map(|(index, _)| index)
+            });
+        let Some(index) = latest else {
+            self.status = "Copy or select an item before favoriting it.".to_owned();
+            self.clipboard_feedback = self.status.clone();
+            return;
+        };
+        let item = &mut self.clipboard_items[index];
+        let already_favorite = item.favorite;
+        item.favorite = true;
+        self.last_used_clipboard_text = Some(item.text.clone());
+        let name = if item.text.chars().count() > 40 {
+            format!("{}…", item.text.chars().take(40).collect::<String>())
+        } else {
+            item.text.clone()
+        };
+        self.sort_and_trim_clipboard_history();
+        self.set_clipboard_search(self.clipboard_search.clone());
+        self.persist_clipboard_history();
+        if already_favorite {
+            self.status = format!("Already a favorite: {name}");
+        } else {
+            self.status = format!("Added to favorites: {name}");
+        }
+        self.clipboard_feedback = self.status.clone();
+    }
+
+    fn sort_and_trim_clipboard_history(&mut self) {
+        self.clipboard_items.sort_by(|left, right| {
+            right
+                .favorite
+                .cmp(&left.favorite)
+                .then_with(|| right.copied_at.cmp(&left.copied_at))
+        });
+        self.trim_clipboard_history();
+    }
+
+    fn trim_clipboard_history(&mut self) {
+        let mut recent_count = 0;
+        self.clipboard_items.retain(|item| {
+            if item.favorite {
+                true
+            } else {
+                recent_count += 1;
+                recent_count <= CLIPBOARD_HISTORY_LIMIT
+            }
+        });
+    }
+
+    fn set_clipboard_search(&mut self, value: String) {
+        self.clipboard_search = value;
+        let matching = self.matching_clipboard_indices();
+        if !self
+            .selected_clipboard_text
+            .as_ref()
+            .is_some_and(|selected| {
+                matching
+                    .iter()
+                    .any(|index| self.clipboard_items[*index].text == *selected)
+            })
+        {
+            self.selected_clipboard_text = matching
+                .first()
+                .map(|index| self.clipboard_items[*index].text.clone());
+        }
+    }
+
+    fn matching_clipboard_indices(&self) -> Vec<usize> {
+        let search = self.clipboard_search.trim().to_lowercase();
+        self.clipboard_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| search.is_empty() || item.text.to_lowercase().contains(&search))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn move_clipboard_selection(&mut self, direction: isize) {
+        let matching = self.matching_clipboard_indices();
+        if matching.is_empty() {
+            self.selected_clipboard_text = None;
+            return;
+        }
+        let current = self.selected_clipboard_text.as_ref().and_then(|selected| {
+            matching
+                .iter()
+                .position(|index| self.clipboard_items[*index].text == *selected)
+        });
+        let position = match current {
+            Some(position) => position
+                .saturating_add_signed(direction)
+                .min(matching.len() - 1),
+            None if direction < 0 => matching.len() - 1,
+            None => 0,
+        };
+        self.selected_clipboard_text = Some(self.clipboard_items[matching[position]].text.clone());
+    }
+
+    fn scroll_to_clipboard_selection(&self) -> Task<Message> {
+        let matching = self.matching_clipboard_indices();
+        let position = self.selected_clipboard_text.as_ref().and_then(|selected| {
+            matching
+                .iter()
+                .position(|index| self.clipboard_items[*index].text == *selected)
+        });
+        let y = match (position, matching.len()) {
+            (Some(_), 1) => 0.0,
+            (Some(position), count) if count > 1 => position as f32 / (count - 1) as f32,
+            _ => return Task::none(),
+        };
+        iced::widget::operation::snap_to(
+            self.clipboard_scroll_id.clone(),
+            iced::widget::scrollable::RelativeOffset { x: 0.0, y },
+        )
+    }
+
+    fn handle_history_key(
+        &mut self,
+        key: iced::keyboard::Key,
+        physical_key: iced::keyboard::key::Physical,
+        text: Option<String>,
+        modifiers: iced::keyboard::Modifiers,
+        captured: bool,
+    ) -> Task<Message> {
+        if modifiers.control()
+            && modifiers.alt()
+            && physical_key == iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyF)
+        {
+            self.favorite_last_clipboard_item();
+            return Task::none();
+        }
+
+        match key.as_ref() {
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => {
+                self.move_clipboard_selection(1);
+                return self.scroll_to_clipboard_selection();
+            }
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => {
+                self.move_clipboard_selection(-1);
+                return self.scroll_to_clipboard_selection();
+            }
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => {
+                if let Some(selected) = &self.selected_clipboard_text
+                    && let Some(index) = self
+                        .clipboard_items
+                        .iter()
+                        .position(|item| &item.text == selected)
+                {
+                    return self.select_clipboard_item(index);
+                }
+            }
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
+                if self.clipboard_search.is_empty() {
+                    if let Some(id) = self.clipboard_window_id {
+                        return self.close_window(id);
+                    }
+                } else {
+                    self.set_clipboard_search(String::new());
+                }
+            }
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace) if !captured => {
+                let mut search = self.clipboard_search.clone();
+                search.pop();
+                self.set_clipboard_search(search);
+            }
+            iced::keyboard::Key::Character(_)
+                if !captured && !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+            {
+                if let Some(text) = text {
+                    let typed = text
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .collect::<String>();
+                    if !typed.is_empty() {
+                        let mut search = self.clipboard_search.clone();
+                        search.push_str(&typed);
+                        self.set_clipboard_search(search);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn persist_clipboard_history(&mut self) {
+        if let Err(error) = self
+            .storage
+            .borrow_mut()
+            .set_setting(CLIPBOARD_HISTORY_SETTING, &self.clipboard_items)
+        {
+            self.status = format!("Could not save clipboard history: {error}");
+        }
+    }
+
+    fn select_clipboard_item(&mut self, index: usize) -> Task<Message> {
+        let Some(value) = self
+            .clipboard_items
+            .get(index)
+            .map(|item| item.text.clone())
+        else {
+            return Task::none();
+        };
+        self.last_used_clipboard_text = Some(value.clone());
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(value)) {
+            Ok(()) => {
+                self.status = "Clipboard item restored.".to_owned();
+                if let Some(id) = self.clipboard_window_id {
+                    return self.close_window(id);
+                }
+            }
+            Err(error) => self.status = format!("Could not restore clipboard item: {error}"),
+        }
+        Task::none()
+    }
+
+    fn select(&mut self, selection: Selection) {
+        self.edit_histories.clear();
+        self.selection = selection;
+        self.refresh_selection_editors();
+    }
+
+    fn refresh_selection_editors(&mut self) {
+        match self.selection {
+            Selection::Workspace => {
+                self.request_name.clear();
+                self.url.clear();
+            }
+            Selection::Collection(id) => {
+                if let Some(collection) = self.workspace.find_collection(id) {
+                    self.request_name = collection.name.clone();
+                }
+            }
+            Selection::Folder(id) => {
+                if let Some(folder) = self.workspace.find_folder(id) {
+                    self.request_name = folder.name.clone();
+                }
+            }
+            Selection::Request(id) => {
+                if let Some(request) = self.workspace.find_request(id) {
+                    self.request_name = request.name.clone();
+                    self.request_description = request.description.clone();
+                    self.method = request.method.clone();
+                    self.url = request.url.clone();
+                    self.body_editor = text_editor::Content::with_text(&format_body(&request.body));
+                    self.auth_editor = text_editor::Content::with_text(&format_auth(&request.auth));
+                    self.binary_content_type = match &request.body {
+                        ApiBody::Binary { content_type, .. } => {
+                            content_type.clone().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    self.body_content_type = match &request.body {
+                        ApiBody::Text { content_type, .. } => content_type.clone(),
+                        _ => "text/plain".to_owned(),
+                    };
+                }
+            }
+            Selection::Shortcut(id) => {
+                if let Some(action) = self.actions.iter().find(|action| action.id == id) {
+                    self.request_name = action.name.clone();
+                }
+            }
+        }
+    }
+
+    fn editable_targets(&self) -> Vec<EditableTarget> {
+        let mut targets = vec![
+            InputTarget::ExportPassword,
+            InputTarget::ImportPassword,
+            InputTarget::WebhookRetention,
+            InputTarget::ShortcutRequestFilter,
+            InputTarget::ShortcutName,
+            InputTarget::WebhookName,
+            InputTarget::WebhookDuration,
+            InputTarget::WebhookStatus,
+            InputTarget::WebhookContentType,
+            InputTarget::ClipboardSearch,
+            InputTarget::TreeFilter,
+            InputTarget::Method,
+            InputTarget::Url,
+            InputTarget::RequestName,
+            InputTarget::RequestDescription,
+            InputTarget::WorkspaceName,
+            InputTarget::BodyContentType,
+            InputTarget::BinaryPath,
+            InputTarget::BinaryContentType,
+            InputTarget::RenameBuffer,
+        ]
+        .into_iter()
+        .map(EditableTarget::Input)
+        .collect::<Vec<_>>();
+
+        if let Some(request) = self.selected_request() {
+            for (kind, count) in [
+                (EditableRows::Query, request.query.len()),
+                (EditableRows::Headers, request.headers.len()),
+                (
+                    EditableRows::Form,
+                    match &request.body {
+                        ApiBody::FormUrlEncoded { fields } => fields.len(),
+                        _ => 0,
+                    },
+                ),
+            ] {
+                for index in 0..count {
+                    targets.push(EditableTarget::Input(InputTarget::RowName(kind, index)));
+                    targets.push(EditableTarget::Input(InputTarget::RowValue(kind, index)));
+                }
+            }
+            if let ApiBody::Multipart { fields } = &request.body {
+                for index in 0..fields.len() {
+                    targets.push(EditableTarget::Input(InputTarget::MultipartName(index)));
+                    targets.push(EditableTarget::Input(InputTarget::MultipartValue(index)));
+                }
+            }
+        }
+
+        for index in 0..self.selected_variables().len() {
+            targets.push(EditableTarget::Input(InputTarget::RowName(
+                EditableRows::Variables,
+                index,
+            )));
+            targets.push(EditableTarget::Input(InputTarget::RowValue(
+                EditableRows::Variables,
+                index,
+            )));
+        }
+        targets.extend([
+            EditableTarget::RequestBody,
+            EditableTarget::RequestAuth,
+            EditableTarget::WebhookResponseBody,
+        ]);
+        targets
+    }
+
+    fn selected_request(&self) -> Option<&ApiRequest> {
+        match self.selection {
+            Selection::Request(id) => self.workspace.find_request(id),
+            _ => None,
+        }
+    }
+
+    fn editable_value(&self, target: EditableTarget) -> Option<String> {
+        match target {
+            EditableTarget::Input(target) => match target {
+                InputTarget::ExportPassword => Some(self.export_password.clone()),
+                InputTarget::ImportPassword => Some(self.import_password.clone()),
+                InputTarget::WebhookRetention => Some(self.webhook_retention_input.clone()),
+                InputTarget::ShortcutRequestFilter => Some(self.shortcut_request_filter.clone()),
+                InputTarget::ShortcutName => Some(self.shortcut_name.clone()),
+                InputTarget::WebhookName => Some(self.webhook_name.clone()),
+                InputTarget::WebhookDuration => Some(self.webhook_duration.clone()),
+                InputTarget::WebhookStatus => Some(self.webhook_status.clone()),
+                InputTarget::WebhookContentType => Some(self.webhook_content_type.clone()),
+                InputTarget::ClipboardSearch => Some(self.clipboard_search.clone()),
+                InputTarget::TreeFilter => Some(self.tree_filter.clone()),
+                InputTarget::Method => Some(self.method.clone()),
+                InputTarget::Url => Some(self.url.clone()),
+                InputTarget::RequestName => Some(self.request_name.clone()),
+                InputTarget::RequestDescription => Some(self.request_description.clone()),
+                InputTarget::WorkspaceName => Some(self.workspace.name.clone()),
+                InputTarget::RowName(kind, index) => self.row_input_value(kind, index, true),
+                InputTarget::RowValue(kind, index) => self.row_input_value(kind, index, false),
+                InputTarget::MultipartName(index) => {
+                    self.selected_request()
+                        .and_then(|request| match &request.body {
+                            ApiBody::Multipart { fields } => {
+                                fields.get(index).map(|field| field.name.clone())
+                            }
+                            _ => None,
+                        })
+                }
+                InputTarget::MultipartValue(index) => {
+                    self.selected_request()
+                        .and_then(|request| match &request.body {
+                            ApiBody::Multipart { fields } => {
+                                fields.get(index).map(|field| field.value.clone())
+                            }
+                            _ => None,
+                        })
+                }
+                InputTarget::BodyContentType => Some(self.body_content_type.clone()),
+                InputTarget::BinaryPath => {
+                    self.selected_request()
+                        .and_then(|request| match &request.body {
+                            ApiBody::Binary { path, .. } => Some(path.clone()),
+                            _ => None,
+                        })
+                }
+                InputTarget::BinaryContentType => Some(self.binary_content_type.clone()),
+                InputTarget::RenameBuffer => Some(self.rename_buffer.clone()),
+            },
+            EditableTarget::RequestBody => self.selected_request().map(|_| self.body_editor.text()),
+            EditableTarget::RequestAuth => self.selected_request().map(|_| self.auth_editor.text()),
+            EditableTarget::WebhookResponseBody => self
+                .selected_webhook_id
+                .map(|_| self.webhook_body_editor.text()),
+        }
+    }
+
+    fn row_input_value(&self, kind: EditableRows, index: usize, name: bool) -> Option<String> {
+        if kind == EditableRows::Variables {
+            return self.selected_variables().get(index).map(|row| {
+                if name {
+                    row.name.clone()
+                } else {
+                    row.value.clone()
+                }
+            });
+        }
+        let request = self.selected_request()?;
+        let row = match kind {
+            EditableRows::Query => request.query.get(index),
+            EditableRows::Headers => request.headers.get(index),
+            EditableRows::Form => match &request.body {
+                ApiBody::FormUrlEncoded { fields } => fields.get(index),
+                _ => None,
+            },
+            EditableRows::Variables => None,
+        }?;
+        Some(if name {
+            row.name.clone()
+        } else {
+            row.value.clone()
+        })
+    }
+
+    fn input_message(target: InputTarget, value: String) -> Message {
+        match target {
+            InputTarget::ExportPassword => Message::ExportPasswordChanged(value),
+            InputTarget::ImportPassword => Message::ImportPasswordChanged(value),
+            InputTarget::WebhookRetention => Message::WebhookRetentionChanged(value),
+            InputTarget::ShortcutRequestFilter => Message::ShortcutRequestFilterChanged(value),
+            InputTarget::ShortcutName => Message::ShortcutNameChanged(value),
+            InputTarget::WebhookName => Message::WebhookNameChanged(value),
+            InputTarget::WebhookDuration => Message::WebhookDurationChanged(value),
+            InputTarget::WebhookStatus => Message::WebhookStatusChanged(value),
+            InputTarget::WebhookContentType => Message::WebhookContentTypeChanged(value),
+            InputTarget::ClipboardSearch => Message::ClipboardSearchChanged(value),
+            InputTarget::TreeFilter => Message::TreeFilterChanged(value),
+            InputTarget::Method => Message::MethodChanged(value),
+            InputTarget::Url => Message::UrlChanged(value),
+            InputTarget::RequestName => Message::SelectedNameChanged(value),
+            InputTarget::RequestDescription => Message::RequestDescriptionChanged(value),
+            InputTarget::WorkspaceName => Message::WorkspaceNameChanged(value),
+            InputTarget::RowName(kind, index) => Message::RowNameChanged(kind, index, value),
+            InputTarget::RowValue(kind, index) => Message::RowValueChanged(kind, index, value),
+            InputTarget::MultipartName(index) => Message::MultipartNameChanged(index, value),
+            InputTarget::MultipartValue(index) => Message::MultipartValueChanged(index, value),
+            InputTarget::BodyContentType => Message::BodyContentTypeChanged(value),
+            InputTarget::BinaryPath => Message::BodyBinaryPathChanged(value),
+            InputTarget::BinaryContentType => Message::BinaryContentTypeChanged(value),
+            InputTarget::RenameBuffer => Message::RenameInputChanged(value),
+        }
+    }
+
+    fn record_edit(&mut self, target: EditableTarget, before: String, after: &str) {
+        self.edit_histories
+            .entry(target)
+            .or_default()
+            .record(before, after);
+    }
+
+    fn import_curl_request(&mut self, curl: curl_import::CurlRequest) {
+        if self.selected_request().is_none() {
+            self.status = "Select an API request before pasting a cURL command.".to_owned();
+            return;
+        }
+
+        let method = curl.method.clone();
+        let url = curl.url.clone();
+        let header_count = curl.headers.len();
+        let body_label = match &curl.body {
+            ApiBody::None => None,
+            ApiBody::Json { .. } => Some("JSON"),
+            ApiBody::Text { .. } => Some("text"),
+            ApiBody::FormUrlEncoded { .. } => Some("URL encoded"),
+            ApiBody::Multipart { .. } => Some("multipart"),
+            ApiBody::Binary { .. } => Some("raw file"),
+        };
+        let next_tab = if body_label.is_some() {
+            EditorTab::Body
+        } else if !matches!(&curl.auth, AuthConfig::None) {
+            EditorTab::Auth
+        } else if !curl.headers.is_empty() {
+            EditorTab::Headers
+        } else {
+            EditorTab::Params
+        };
+        let summary = format!(
+            "Imported cURL: {method} {url} · {header_count} headers{}.",
+            body_label.map_or_else(String::new, |label| format!(" · {label} body")),
+        );
+
+        if let Some(request) = self.selected_request_mut() {
+            request.method = curl.method;
+            request.url = curl.url;
+            request.query = curl.query;
+            request.headers = curl.headers;
+            request.auth = curl.auth;
+            request.body = curl.body;
+            request.timeout_ms = curl.timeout_ms;
+        }
+        self.edit_histories.clear();
+        self.tab = next_tab;
+        self.refresh_selection_editors();
+
+        let status = if curl.warnings.is_empty() {
+            summary
+        } else {
+            format!("{summary} Not imported: {}", curl.warnings.join(" "))
+        };
+        self.persist_workspace(&status);
+    }
+
+    fn step_edit_history(&mut self, target: EditableTarget, redo: bool) -> Option<String> {
+        let current = self.editable_value(target)?;
+        let history = self.edit_histories.get_mut(&target)?;
+        let (source, destination) = if redo {
+            (&mut history.redo, &mut history.undo)
+        } else {
+            (&mut history.undo, &mut history.redo)
+        };
+        let value = source.pop()?;
+        destination.push(current);
+        Some(value)
+    }
+
+    fn apply_edit_value(&mut self, target: EditableTarget, value: String) -> Task<Message> {
+        match target {
+            EditableTarget::Input(target) => self.update(Self::input_message(target, value)),
+            EditableTarget::RequestBody => {
+                self.set_request_body_editor_text(value);
+                Task::none()
+            }
+            EditableTarget::RequestAuth => {
+                self.set_request_auth_editor_text(value);
+                Task::none()
+            }
+            EditableTarget::WebhookResponseBody => {
+                self.set_webhook_body_editor_text(value);
+                Task::none()
+            }
+        }
+    }
+
+    fn set_request_body_editor_text(&mut self, value: String) {
+        self.body_editor = text_editor::Content::with_text(&value);
+        if let Some(request) = self.selected_request_mut() {
+            match &mut request.body {
+                ApiBody::Json { raw } | ApiBody::Text { raw, .. } => *raw = value,
+                ApiBody::FormUrlEncoded { fields } => *fields = parse_key_values(&value),
+                ApiBody::Multipart { fields } => *fields = parse_multipart(&value),
+                ApiBody::None | ApiBody::Binary { .. } => {}
+            }
+        }
+        self.persist_workspace("Request saved.");
+    }
+
+    fn set_request_auth_editor_text(&mut self, value: String) {
+        self.auth_editor = text_editor::Content::with_text(&value);
+        let auth_pair = parse_auth_pair(&value);
+        if let Some(request) = self.selected_request_mut() {
+            match &mut request.auth {
+                AuthConfig::Bearer { token } => *token = value,
+                AuthConfig::Basic { username, password } => {
+                    *username = auth_pair.0;
+                    *password = auth_pair.1;
+                }
+                AuthConfig::ApiKey { name, value, .. } => {
+                    *name = auth_pair.0;
+                    *value = auth_pair.1;
+                }
+                AuthConfig::None => {}
+            }
+        }
+        self.persist_workspace("Request saved.");
+    }
+
+    fn set_webhook_body_editor_text(&mut self, value: String) {
+        self.webhook_body_editor = text_editor::Content::with_text(&value);
+        if let Some(webhook) = self.selected_webhook_mut() {
+            webhook.response_body = value;
+            self.persist_webhooks("Webhook saved.");
+        }
+    }
+
+    fn selected_request_mut(&mut self) -> Option<&mut ApiRequest> {
+        match self.selection {
+            Selection::Request(id) => self.workspace.find_request_mut(id),
+            _ => None,
+        }
+    }
+
+    fn selected_variables_mut(&mut self) -> Option<&mut Vec<Variable>> {
+        match self.selection {
+            Selection::Workspace => Some(&mut self.workspace.variables),
+            Selection::Collection(id) => {
+                Some(&mut self.workspace.find_collection_mut(id)?.variables)
+            }
+            Selection::Folder(id) => Some(&mut self.workspace.find_folder_mut(id)?.variables),
+            Selection::Request(id) => Some(&mut self.workspace.find_request_mut(id)?.variables),
+            Selection::Shortcut(_) => None,
+        }
+    }
+
+    fn edit_row_name(&mut self, target: EditableRows, index: usize, value: String) {
+        match target {
+            EditableRows::Query | EditableRows::Headers | EditableRows::Form => {
+                let Some(request) = self.selected_request_mut() else {
+                    return;
+                };
+                let rows = match target {
+                    EditableRows::Query => Some(&mut request.query),
+                    EditableRows::Headers => Some(&mut request.headers),
+                    EditableRows::Form => match &mut request.body {
+                        ApiBody::FormUrlEncoded { fields } => Some(fields),
+                        _ => None,
+                    },
+                    EditableRows::Variables => None,
+                };
+                if let Some(row) = rows.and_then(|rows| rows.get_mut(index)) {
+                    row.name = value;
+                }
+            }
+            EditableRows::Variables => {
+                if let Some(variable) = self
+                    .selected_variables_mut()
+                    .and_then(|variables| variables.get_mut(index))
+                {
+                    variable.name = value;
+                }
+            }
+        }
+        if target == EditableRows::Form {
+            self.refresh_selection_editors();
+        }
+    }
+
+    fn edit_row_value(&mut self, target: EditableRows, index: usize, value: String) {
+        match target {
+            EditableRows::Query | EditableRows::Headers | EditableRows::Form => {
+                let Some(request) = self.selected_request_mut() else {
+                    return;
+                };
+                let rows = match target {
+                    EditableRows::Query => Some(&mut request.query),
+                    EditableRows::Headers => Some(&mut request.headers),
+                    EditableRows::Form => match &mut request.body {
+                        ApiBody::FormUrlEncoded { fields } => Some(fields),
+                        _ => None,
+                    },
+                    EditableRows::Variables => None,
+                };
+                if let Some(row) = rows.and_then(|rows| rows.get_mut(index)) {
+                    row.value = value;
+                }
+            }
+            EditableRows::Variables => {
+                if let Some(variable) = self
+                    .selected_variables_mut()
+                    .and_then(|variables| variables.get_mut(index))
+                {
+                    variable.value = value;
+                }
+            }
+        }
+        if target == EditableRows::Form {
+            self.refresh_selection_editors();
+        }
+    }
+
+    fn edit_row_enabled(&mut self, target: EditableRows, index: usize, enabled: bool) {
+        match target {
+            EditableRows::Query | EditableRows::Headers | EditableRows::Form => {
+                let Some(request) = self.selected_request_mut() else {
+                    return;
+                };
+                let rows = match target {
+                    EditableRows::Query => Some(&mut request.query),
+                    EditableRows::Headers => Some(&mut request.headers),
+                    EditableRows::Form => match &mut request.body {
+                        ApiBody::FormUrlEncoded { fields } => Some(fields),
+                        _ => None,
+                    },
+                    EditableRows::Variables => None,
+                };
+                if let Some(row) = rows.and_then(|rows| rows.get_mut(index)) {
+                    row.enabled = enabled;
+                }
+            }
+            EditableRows::Variables => {
+                if let Some(variable) = self
+                    .selected_variables_mut()
+                    .and_then(|variables| variables.get_mut(index))
+                {
+                    variable.enabled = enabled;
+                }
+            }
+        }
+        if target == EditableRows::Form {
+            self.refresh_selection_editors();
+        }
+    }
+
+    fn add_row(&mut self, target: EditableRows) {
+        match target {
+            EditableRows::Query | EditableRows::Headers | EditableRows::Form => {
+                if let Some(request) = self.selected_request_mut() {
+                    match target {
+                        EditableRows::Query => request.query.push(KeyValue::new("", "")),
+                        EditableRows::Headers => request.headers.push(KeyValue::new("", "")),
+                        EditableRows::Form => {
+                            if !matches!(&request.body, ApiBody::FormUrlEncoded { .. }) {
+                                request.body = ApiBody::FormUrlEncoded { fields: Vec::new() };
+                            }
+                            if let ApiBody::FormUrlEncoded { fields } = &mut request.body {
+                                fields.push(KeyValue::new("", ""));
+                            }
+                        }
+                        EditableRows::Variables => {}
+                    }
+                }
+            }
+            EditableRows::Variables => {
+                if let Some(variables) = self.selected_variables_mut() {
+                    variables.push(Variable::new("", ""));
+                }
+            }
+        }
+        if target == EditableRows::Form {
+            self.refresh_selection_editors();
+        }
+    }
+
+    fn remove_row(&mut self, target: EditableRows, index: usize) {
+        match target {
+            EditableRows::Query | EditableRows::Headers | EditableRows::Form => {
+                let Some(request) = self.selected_request_mut() else {
+                    return;
+                };
+                let rows = match target {
+                    EditableRows::Query => Some(&mut request.query),
+                    EditableRows::Headers => Some(&mut request.headers),
+                    EditableRows::Form => match &mut request.body {
+                        ApiBody::FormUrlEncoded { fields } => Some(fields),
+                        _ => None,
+                    },
+                    EditableRows::Variables => None,
+                };
+                if let Some(rows) = rows
+                    && index < rows.len()
+                {
+                    rows.remove(index);
+                }
+            }
+            EditableRows::Variables => {
+                if let Some(variables) = self.selected_variables_mut()
+                    && index < variables.len()
+                {
+                    variables.remove(index);
+                }
+            }
+        }
+        if target == EditableRows::Form {
+            self.refresh_selection_editors();
+        }
+    }
+
+    fn folder_target(&self) -> (Uuid, Option<Uuid>) {
+        match self.selection {
+            Selection::Collection(id) => (id, None),
+            Selection::Folder(folder_id) => self
+                .workspace
+                .collections
+                .iter()
+                .find_map(|collection| {
+                    collection
+                        .find_folder(folder_id)
+                        .map(|_| (collection.id, Some(folder_id)))
+                })
+                .unwrap_or((self.default_collection_id(), None)),
+            Selection::Request(request_id) => find_request_parent(&self.workspace, request_id)
+                .unwrap_or((self.default_collection_id(), None)),
+            Selection::Workspace | Selection::Shortcut(_) => (self.default_collection_id(), None),
+        }
+    }
+
+    fn default_collection_id(&self) -> Uuid {
+        self.workspace
+            .collections
+            .first()
+            .map(|item| item.id)
+            .unwrap_or_else(Uuid::new_v4)
+    }
+
+    fn persist_workspace(&mut self, message: &str) {
+        if let Some(saved) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == self.workspace.id)
+        {
+            *saved = self.workspace.clone();
+        } else {
+            self.workspaces.push(self.workspace.clone());
+        }
+        let result = {
+            let mut storage = self.storage.borrow_mut();
+            storage
+                .set_setting(WORKSPACES_SETTING, &self.workspaces)
+                .and_then(|()| storage.set_setting(ACTIVE_WORKSPACE_SETTING, &self.workspace.id))
+                .and_then(|()| storage.set_setting(WORKSPACE_SETTING, &self.workspace))
+        };
+        match result {
+            Ok(()) => self.status = message.to_owned(),
+            Err(error) => self.status = format!("Could not save workspace: {error}"),
+        }
+    }
+
+    fn begin_export(&mut self) -> Task<Message> {
+        let Some(package) = self.export_selection() else {
+            self.status =
+                "Select a workspace, collection, folder, or request to export.".to_owned();
+            return Task::none();
+        };
+        self.begin_export_package(package)
+    }
+
+    fn begin_export_package(&mut self, package: ExportPackage) -> Task<Message> {
+        if self.export_password.is_empty() {
+            self.status = "Enter an export passphrase first.".to_owned();
+            return Task::none();
+        }
+        self.export_busy = true;
+        self.status = "Choose where to save the encrypted export…".to_owned();
+        Task::perform(
+            async move {
+                rfd::AsyncFileDialog::new()
+                    .add_filter("Thandy encrypted export", &["thandy"])
+                    .set_file_name("thandy-export.thandy")
+                    .save_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
+            },
+            move |path| Message::ExportPathSelected(package.clone(), path),
+        )
+    }
+
+    fn begin_import(&mut self) -> Task<Message> {
+        if self.import_password.is_empty() {
+            self.status = "Enter an import passphrase first.".to_owned();
+            return Task::none();
+        }
+        self.import_busy = true;
+        self.status = "Choose a Thandy encrypted export…".to_owned();
+        Task::perform(
+            async move {
+                let Some(handle) = rfd::AsyncFileDialog::new()
+                    .add_filter("Thandy encrypted export", &["thandy"])
+                    .pick_file()
+                    .await
+                else {
+                    return Ok(None);
+                };
+                let metadata = tokio::fs::metadata(handle.path())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if metadata.len() > 64 * 1024 * 1024 {
+                    return Err("Thandy export exceeds the 64 MiB import limit".to_owned());
+                }
+                let bytes = handle.read().await;
+                Ok(Some(bytes))
+            },
+            Message::ImportFileSelected,
+        )
+    }
+
+    fn export_selection(&self) -> Option<ExportPackage> {
+        let content = match self.selection {
+            Selection::Workspace => ExportContent::Workspace(self.workspace.clone()),
+            Selection::Collection(id) => {
+                ExportContent::Collection(self.workspace.find_collection(id)?.clone())
+            }
+            Selection::Folder(id) => ExportContent::Folder(self.workspace.find_folder(id)?.clone()),
+            Selection::Request(id) => {
+                ExportContent::Request(self.workspace.find_request(id)?.clone())
+            }
+            Selection::Shortcut(id) => {
+                ExportContent::Shortcut(self.shortcut_with_current_request(id)?)
+            }
+        };
+        Some(ExportPackage::new(content))
+    }
+
+    fn shortcut_with_current_request(&self, id: Uuid) -> Option<ActionDefinition> {
+        let mut action = self
+            .actions
+            .iter()
+            .find(|action| action.id == id && action.trigger.kind == "global_shortcut")?
+            .clone();
+        if let Some(request_id) = request_id_from_shortcut(&action)
+            && let Some(request) = self.workspace.find_request(request_id)
+            && let Ok(snapshot) = serde_json::to_value(request)
+        {
+            action
+                .platform
+                .insert("request_snapshot".to_owned(), snapshot);
+        }
+        Some(action)
+    }
+
+    fn import_package(&mut self, content: ExportContent) -> Result<(), String> {
+        match content {
+            ExportContent::Workspace(mut imported) => {
+                regenerate_workspace_ids(&mut imported);
+                let imported_globals = imported.variables;
+                if imported.collections.is_empty() && !imported_globals.is_empty() {
+                    let mut collection = ApiCollection::new("Imported workspace variables");
+                    collection.variables = imported_globals.clone();
+                    collection.name = unique_name(
+                        &collection.name,
+                        self.workspace
+                            .collections
+                            .iter()
+                            .map(|item| item.name.as_str()),
+                    );
+                    self.workspace.collections.push(collection);
+                }
+                for mut collection in imported.collections {
+                    for variable in &imported_globals {
+                        if !collection
+                            .variables
+                            .iter()
+                            .any(|item| item.name == variable.name)
+                        {
+                            let mut local = variable.clone();
+                            local.id = Uuid::new_v4();
+                            collection.variables.push(local);
+                        }
+                    }
+                    collection.name = unique_name(
+                        &collection.name,
+                        self.workspace.collections.iter().map(|c| c.name.as_str()),
+                    );
+                    self.workspace.collections.push(collection);
+                }
+            }
+            ExportContent::Collection(mut collection) => {
+                regenerate_collection_ids(&mut collection);
+                collection.name = unique_name(
+                    &collection.name,
+                    self.workspace.collections.iter().map(|c| c.name.as_str()),
+                );
+                let id = collection.id;
+                self.workspace.collections.push(collection);
+                self.select(Selection::Collection(id));
+            }
+            ExportContent::Folder(mut folder) => {
+                regenerate_folder_ids(&mut folder);
+                let (collection_id, parent_id) = self.folder_target();
+                let collection = self
+                    .workspace
+                    .find_collection_mut(collection_id)
+                    .ok_or("select or create a collection before importing a folder")?;
+                let sibling_names = folder_names(collection, parent_id);
+                folder.name = unique_name(&folder.name, sibling_names.iter().map(String::as_str));
+                let id = folder.id;
+                if let Some(parent) = parent_id {
+                    collection
+                        .find_folder_mut(parent)
+                        .ok_or("selected folder no longer exists")?
+                        .entries
+                        .push(CollectionEntry::Folder(folder));
+                } else {
+                    collection.entries.push(CollectionEntry::Folder(folder));
+                }
+                self.select(Selection::Folder(id));
+            }
+            ExportContent::Request(mut request) => {
+                regenerate_request_id(&mut request);
+                let (collection_id, parent_id) = self.folder_target();
+                let collection = self
+                    .workspace
+                    .find_collection_mut(collection_id)
+                    .ok_or("select or create a collection before importing a request")?;
+                let id = request.id;
+                if let Some(parent) = parent_id {
+                    collection
+                        .find_folder_mut(parent)
+                        .ok_or("selected folder no longer exists")?
+                        .entries
+                        .push(CollectionEntry::Request(Box::new(request)));
+                } else {
+                    collection
+                        .entries
+                        .push(CollectionEntry::Request(Box::new(request)));
+                }
+                self.select(Selection::Request(id));
+            }
+            ExportContent::Shortcut(mut action) => {
+                if action.trigger.kind != "global_shortcut" {
+                    return Err("This encrypted file does not contain a saved shortcut".to_owned());
+                }
+                action.id = Uuid::new_v4();
+                action.name = unique_name(
+                    &action.name,
+                    self.actions.iter().map(|item| item.name.as_str()),
+                );
+                self.restore_shortcut_request(&mut action, &mut HashMap::new())?;
+                self.storage
+                    .borrow_mut()
+                    .save_action(&action)
+                    .map_err(|error| error.to_string())?;
+                let id = action.id;
+                self.actions.push(action);
+                self.actions.sort_by_key(|item| item.name.to_lowercase());
+                self.select(Selection::Shortcut(id));
+            }
+            ExportContent::Shortcuts(mut actions) => {
+                if actions
+                    .iter()
+                    .any(|action| action.trigger.kind != "global_shortcut")
+                {
+                    return Err(
+                        "This encrypted file contains an item that is not a shortcut".to_owned(),
+                    );
+                }
+                let mut imported_requests = HashMap::new();
+                for action in &mut actions {
+                    action.id = Uuid::new_v4();
+                    action.name = unique_name(
+                        &action.name,
+                        self.actions.iter().map(|item| item.name.as_str()),
+                    );
+                    self.restore_shortcut_request(action, &mut imported_requests)?;
+                    self.storage
+                        .borrow_mut()
+                        .save_action(action)
+                        .map_err(|error| error.to_string())?;
+                    self.actions.push(action.clone());
+                }
+                self.actions.sort_by_key(|item| item.name.to_lowercase());
+                self.select(Selection::Workspace);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_shortcut_request(
+        &mut self,
+        action: &mut ActionDefinition,
+        imported_requests: &mut HashMap<Uuid, Uuid>,
+    ) -> Result<(), String> {
+        let Some(old_id) = request_id_from_shortcut(action) else {
+            return Ok(());
+        };
+        if self.workspace.find_request(old_id).is_some() {
+            return Ok(());
+        }
+        if let Some(new_id) = imported_requests.get(&old_id) {
+            action
+                .platform
+                .insert("request_id".to_owned(), json!(new_id.to_string()));
+            if action.input.kind == "api_request" {
+                action.input.config["request_id"] = json!(new_id.to_string());
+            }
+            if let Some(request) = self.workspace.find_request(*new_id)
+                && let Ok(snapshot) = serde_json::to_value(request)
+            {
+                action
+                    .platform
+                    .insert("request_snapshot".to_owned(), snapshot);
+            }
+            return Ok(());
+        }
+        let snapshot = action
+            .platform
+            .get("request_snapshot")
+            .cloned()
+            .ok_or_else(|| "This shortcut export does not contain its API request.".to_owned())?;
+        let mut request: ApiRequest = serde_json::from_value(snapshot)
+            .map_err(|error| format!("Could not read the linked API request: {error}"))?;
+        if request.id != old_id {
+            return Err("The shortcut export contains a mismatched API request.".to_owned());
+        }
+        regenerate_request_id(&mut request);
+        let (collection_id, parent_id) = self.folder_target();
+        let siblings = sibling_names(&self.workspace, collection_id, parent_id);
+        request.name = unique_name(&request.name, siblings.iter().map(String::as_str));
+        let new_id = request.id;
+        if !append_entry(
+            &mut self.workspace,
+            collection_id,
+            parent_id,
+            CollectionEntry::Request(Box::new(request.clone())),
+        ) {
+            return Err("Could not add the linked request to this workspace.".to_owned());
+        }
+        imported_requests.insert(old_id, new_id);
+        action
+            .platform
+            .insert("request_id".to_owned(), json!(new_id.to_string()));
+        if action.input.kind == "api_request" {
+            action.input.config["request_id"] = json!(new_id.to_string());
+        }
+        action.platform.insert(
+            "request_snapshot".to_owned(),
+            serde_json::to_value(request)
+                .map_err(|error| format!("Could not save the imported request: {error}"))?,
+        );
+        Ok(())
+    }
+
+    fn run_request(&mut self) -> Task<Message> {
+        let shortcut_upload_files = std::mem::take(&mut self.shortcut_upload_files);
+        let shortcut_upload_text = self.shortcut_upload_text.take();
+        if self.active_cancellation.is_some() {
+            self.status =
+                "A request is already running. Cancel it before starting another.".to_owned();
+            return Task::none();
+        }
+        let (collection_id, folder_path, request_id) =
+            match find_request_path(&self.workspace, self.selection) {
+                Some(path) => path,
+                None => {
+                    self.status = "Select a request first.".to_owned();
+                    return Task::none();
+                }
+            };
+        let variables =
+            match effective_variables(&self.workspace, collection_id, &folder_path, request_id) {
+                Ok(variables) => variables,
+                Err(error) => {
+                    self.status = format!("Variables are invalid: {error}");
+                    return Task::none();
+                }
+            };
+        let request = match self.workspace.find_request(request_id) {
+            Some(request) => request,
+            None => return Task::none(),
+        };
+        let mut prepared = match request.prepare(&variables) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.status = format!("Could not prepare request: {error}");
+                return Task::none();
+            }
+        };
+        if !shortcut_upload_files.is_empty() {
+            attach_upload_files(
+                &mut prepared,
+                &shortcut_upload_files,
+                shortcut_upload_text.as_deref(),
+            );
+        } else if let Some(text) = shortcut_upload_text {
+            attach_input_text(&mut prepared, &text);
+        }
+        if self.runtime.is_none() {
+            match Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("thandy-api")
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => self.runtime = Some(Arc::new(runtime)),
+                Err(error) => {
+                    self.status = format!("Could not start async runtime: {error}");
+                    return Task::none();
+                }
+            }
+        }
+        if self.engine.is_none() {
+            match ActionEngine::new(4, 25 * 1024 * 1024) {
+                Ok(engine) => self.engine = Some(engine),
+                Err(error) => {
+                    self.status = format!("Could not initialize HTTP client: {error}");
+                    return Task::none();
+                }
+            }
+        }
+        let runtime = Arc::clone(self.runtime.as_ref().expect("runtime initialized"));
+        let engine = self.engine.as_ref().expect("engine initialized").clone();
+        let cancellation = CancellationToken::new();
+        self.active_cancellation = Some(cancellation.clone());
+        self.response.clear();
+        self.response_headers.clear();
+        self.response_status.clear();
+        self.status = "Sending request…".to_owned();
+        Task::perform(
+            async move {
+                runtime
+                    .spawn(async move {
+                        engine
+                            .execute(&prepared.action, prepared.input, cancellation)
+                            .await
+                    })
+                    .await
+                    .map_err(|error| format!("execution task failed: {error}"))?
+                    .map_err(|error| error.to_string())
+            },
+            Message::RequestFinished,
+        )
+    }
+
+    fn show_result(&mut self, result: ExecutionResult) {
+        self.response_status = format!("HTTP {}", result.status);
+        self.response = result.body.display_text();
+        let body_size = match &result.body {
+            thandy_action_engine::ResponseBody::Json(value) => {
+                serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+            }
+            thandy_action_engine::ResponseBody::Text(value) => value.len(),
+            thandy_action_engine::ResponseBody::Binary(bytes) => bytes.len(),
+        };
+        self.status = format!("{} · {} bytes", self.response_status, body_size);
+        self.response_headers = result
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    fn view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
+        match self.windows.get(&window_id) {
+            Some(WindowKind::ClipboardHistory) => self.clipboard_view(window_id),
+            Some(WindowKind::ShortcutInput) => self.shortcut_input_view(window_id),
+            Some(WindowKind::Main) | None => self.main_view(window_id),
+        }
+    }
+
+    fn main_view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
+        let compact = self.window_width < 1100.0;
+        let brand = mouse_area(
+            row![
+                brand_icon(32.0),
+                column![
+                    text("THANDY").size(10).color(MUTED_COLOR),
+                    text(match self.section {
+                        AppSection::Api => "API Studio",
+                        AppSection::Shortcuts => "Shortcuts",
+                        AppSection::Webhooks => "Webhooks",
+                        AppSection::Settings => "Settings",
+                    })
+                    .size(15)
+                    .color(TEXT_COLOR),
+                ]
+                .spacing(0),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::DragWindow(window_id))
+        .interaction(iced::mouse::Interaction::Grab);
+
+        let titlebar = row![
+            brand,
+            iced::widget::Space::new().width(Length::Fixed(if compact { 8.0 } else { 20.0 })),
+            button(text("API Studio").size(12))
+                .style(if self.section == AppSection::Api {
+                    selected_button_style
+                } else {
+                    neutral_button_style
+                })
+                .on_press(Message::SectionChanged(AppSection::Api)),
+            button(text("Shortcuts").size(12))
+                .style(if self.section == AppSection::Shortcuts {
+                    selected_button_style
+                } else {
+                    neutral_button_style
+                })
+                .on_press(Message::SectionChanged(AppSection::Shortcuts)),
+            button(text("Webhooks").size(12))
+                .style(if self.section == AppSection::Webhooks {
+                    selected_button_style
+                } else {
+                    neutral_button_style
+                })
+                .on_press(Message::SectionChanged(AppSection::Webhooks)),
+            button(text("Settings").size(12))
+                .style(if self.section == AppSection::Settings {
+                    selected_button_style
+                } else {
+                    neutral_button_style
+                })
+                .on_press(Message::SectionChanged(AppSection::Settings)),
+            iced::widget::Space::new().width(Length::Fill),
+            button(text("History").size(12))
+                .on_press(Message::Hotkey(hotkeys::Event::ToggleClipboardHistory,)),
+            button("—").on_press(Message::MinimizeWindow(window_id)),
+            button("□").on_press(Message::ToggleMaximizeWindow(window_id)),
+            button("×")
+                .style(danger_button_style)
+                .on_press(Message::CloseWindow(window_id)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let content: Element<'_, Message> = match self.section {
+            AppSection::Settings => self.settings_view(),
+            AppSection::Shortcuts => self.shortcuts_view(),
+            AppSection::Webhooks => self.webhooks_view(),
+            AppSection::Api => row![
+                container(self.navigation())
+                    .width(Length::Fixed(if compact { 220.0 } else { 280.0 }))
+                    .height(Length::Fill)
+                    .padding(if compact { 8 } else { 10 })
+                    .style(sidebar_style),
+                column![
+                    container(self.editor_panel())
+                        .width(Length::Fill)
+                        .height(Length::FillPortion(7))
+                        .padding(if compact { 8 } else { 10 })
+                        .style(panel_style),
+                    container(self.response_panel())
+                        .width(Length::Fill)
+                        .height(Length::FillPortion(3))
+                        .padding(if compact { 8 } else { 10 })
+                        .style(panel_style),
+                ]
+                .spacing(8)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .into(),
+        };
+
+        let footer = row![
+            text("●").size(8).color(ACCENT_COLOR),
+            text(&self.status).size(11).color(MUTED_COLOR),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        let mut page = column![container(titlebar).padding([1, 3])]
+            .spacing(5)
+            .padding(if compact { 4 } else { 6 })
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if self.startup_prompt_pending {
+            page = page.push(self.startup_prompt_panel());
+        }
+        page = page.push(content).push(footer);
+
+        container(page)
+            .style(|_| container::Style {
+                background: Some(Background::Color(CANVAS)),
+                ..container::Style::default()
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let transfer = column![
+            text("Encrypted transfer").size(17).color(TEXT_COLOR),
+            text("Export the current selection or import a Thandy archive.")
+                .size(12)
+                .color(MUTED_COLOR),
+            row![
+                input(
+                    InputTarget::ExportPassword,
+                    "Export passphrase",
+                    &self.export_password,
+                )
+                .secure(true)
+                .width(Length::Fill),
+                button(if self.export_busy {
+                    "Encrypting…"
+                } else {
+                    "Export selection"
+                })
+                .style(accent_button_style)
+                .on_press_maybe((!self.export_busy).then_some(Message::Export)),
+            ]
+            .spacing(8),
+            row![
+                input(
+                    InputTarget::ImportPassword,
+                    "Import passphrase",
+                    &self.import_password,
+                )
+                .secure(true)
+                .width(Length::Fill),
+                button(if self.import_busy {
+                    "Opening…"
+                } else {
+                    "Import archive"
+                })
+                .on_press_maybe((!self.import_busy).then_some(Message::Import)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8);
+
+        let shortcuts = column![
+            text("Keyboard shortcuts").size(17).color(TEXT_COLOR),
+            row![
+                text("Clipboard history").size(13).color(TEXT_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+                shortcut_key("Ctrl + Alt + H"),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text("Show or hide Thandy").size(13).color(TEXT_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+                shortcut_key("Ctrl + Alt + K"),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text("Favorite last clipboard item")
+                    .size(13)
+                    .color(TEXT_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+                shortcut_key("Ctrl + Alt + F"),
+            ]
+            .align_y(Alignment::Center),
+            button("Reapply global shortcuts").on_press(Message::RefreshShortcuts),
+        ]
+        .spacing(8);
+
+        let startup = column![
+            text("Startup").size(17).color(TEXT_COLOR),
+            checkbox(self.startup_enabled)
+                .label("Start Thandy when I sign in")
+                .on_toggle(Message::StartupSettingChanged),
+        ]
+        .spacing(8);
+
+        let shortcuts_export = column![
+            text("Saved shortcuts").size(17).color(TEXT_COLOR),
+            text("Export all saved shortcuts as an encrypted Thandy file.")
+                .size(12)
+                .color(MUTED_COLOR),
+            button("Export all shortcuts").on_press(Message::ExportAllShortcuts),
+        ]
+        .spacing(8);
+
+        let webhook_history = column![
+            text("Webhook history").size(17).color(TEXT_COLOR),
+            text("Choose how many received requests Thandy keeps locally.")
+                .size(12)
+                .color(MUTED_COLOR),
+            input(
+                InputTarget::WebhookRetention,
+                "Requests to retain · 1–1000",
+                &self.webhook_retention_input,
+            )
+            .width(Length::Fixed(230.0)),
+        ]
+        .spacing(7);
+
+        container(
+            scrollable(
+                column![
+                    text("Settings").size(24).color(TEXT_COLOR),
+                    text("Local preferences and encrypted data transfer.")
+                        .size(12)
+                        .color(MUTED_COLOR),
+                    rule::horizontal(1).style(subtle_rule_style),
+                    transfer,
+                    rule::horizontal(1).style(subtle_rule_style),
+                    shortcuts,
+                    rule::horizontal(1).style(subtle_rule_style),
+                    startup,
+                    rule::horizontal(1).style(subtle_rule_style),
+                    shortcuts_export,
+                    rule::horizontal(1).style(subtle_rule_style),
+                    webhook_history,
+                ]
+                .spacing(10)
+                .padding([6, 4]),
+            )
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(if self.window_width < 1100.0 { 8 } else { 12 })
+        .style(panel_style)
+        .into()
+    }
+
+    fn shortcuts_view(&self) -> Element<'_, Message> {
+        let shortcuts = self
+            .actions
+            .iter()
+            .filter(|action| action.trigger.kind == "global_shortcut")
+            .collect::<Vec<_>>();
+        let mut list = column![].spacing(3);
+        if shortcuts.is_empty() {
+            list = list.push(
+                text("Your saved shortcuts will appear here.")
+                    .size(12)
+                    .color(MUTED_COLOR),
+            );
+        } else {
+            for action in shortcuts {
+                let active = self.selection == Selection::Shortcut(action.id);
+                list = list.push(
+                    button(
+                        row![
+                            text("↗").size(13).color(ACCENT_COLOR),
+                            column![
+                                text(&action.name).size(12).color(TEXT_COLOR),
+                                text(shortcut_input_label(&action.input.kind))
+                                    .size(10)
+                                    .color(MUTED_COLOR),
+                            ]
+                            .spacing(2),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .style(if active {
+                        selected_button_style
+                    } else {
+                        neutral_button_style
+                    })
+                    .on_press(Message::Select(Selection::Shortcut(action.id)))
+                    .width(Length::Fill),
+                );
+            }
+        }
+        let sidebar = column![
+            row![
+                text("MY SHORTCUTS").size(11).color(MUTED_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+                button("＋")
+                    .style(accent_button_style)
+                    .on_press(Message::CreateRequestShortcut),
+            ]
+            .align_y(Alignment::Center),
+            scrollable(list).height(Length::Fill),
+        ]
+        .spacing(8)
+        .height(Length::Fill);
+
+        let editing_existing = self.shortcut_editing_id.is_some();
+        let selected_action = self
+            .shortcut_editing_id
+            .and_then(|id| self.actions.iter().find(|action| action.id == id));
+        let form_open = self.shortcut_form_open || editing_existing;
+        let details: Element<'_, Message> = if form_open {
+            let selected_request = self
+                .shortcut_request_id
+                .and_then(|id| self.workspace.find_request(id));
+            let request_label = selected_request.map_or_else(
+                || "Choose a saved request".to_owned(),
+                |request| format!("{}  ·  {} {}", request.name, request.method, request.url),
+            );
+            let mut form = column![
+                text(if editing_existing {
+                    "Edit shortcut"
+                } else {
+                    "New shortcut"
+                })
+                .size(23)
+                .color(TEXT_COLOR),
+                text("Choose an input type, then link the API request that should receive it.")
+                    .size(12)
+                    .color(MUTED_COLOR),
+                text("Input type").size(12).color(MUTED_COLOR),
+                iced::widget::pick_list(
+                    ShortcutInputKind::ALL,
+                    Some(self.shortcut_input_kind),
+                    Message::ShortcutInputKindChanged,
+                )
+                .text_size(13)
+                .padding([7, 9])
+                .style(method_pick_style)
+                .width(Length::Fixed(250.0)),
+                text("Name").size(12).color(MUTED_COLOR),
+                input(
+                    InputTarget::ShortcutName,
+                    "e.g. Check service status",
+                    &self.shortcut_name,
+                ),
+                text("Keyboard shortcut").size(12).color(MUTED_COLOR),
+                row![
+                    button(if self.shortcut_capture_active {
+                        "Press a key combination…  ·  Esc cancels"
+                    } else if self.shortcut_hotkey.is_empty() {
+                        "Click here, then press keys"
+                    } else {
+                        &self.shortcut_hotkey
+                    })
+                    .style(if self.shortcut_capture_active {
+                        selected_button_style
+                    } else {
+                        neutral_button_style
+                    })
+                    .on_press(Message::StartShortcutKeyCapture),
+                    button("Clear").on_press(Message::ClearShortcutKey),
+                    iced::widget::Space::new().width(Length::Fill),
+                    text("Example: Ctrl + Alt + R").size(11).color(MUTED_COLOR),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("File override").size(12).color(MUTED_COLOR),
+                row![
+                    button(
+                        if self.shortcut_file_path.is_empty() {
+                            "No file selected · use the input flow"
+                        } else {
+                            self.shortcut_file_path.as_str()
+                        }
+                    )
+                    .width(Length::Fill)
+                    .on_press(Message::PickShortcutFile),
+                    button("Choose file")
+                        .style(selected_button_style)
+                        .on_press(Message::PickShortcutFile),
+                    button("Clear")
+                        .on_press(Message::ClearShortcutFile),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("When selected, this file is sent as multipart `file` and bypasses the input window.")
+                    .size(11)
+                    .color(MUTED_COLOR),
+                text("API request to use").size(12).color(MUTED_COLOR),
+                row![
+                    button(
+                        row![
+                            column![
+                                text(request_label).size(13).color(TEXT_COLOR),
+                                text("Choose from your API collections")
+                                    .size(10)
+                                    .color(MUTED_COLOR),
+                            ]
+                            .spacing(3),
+                            iced::widget::Space::new().width(Length::Fill),
+                            text("⌕").size(20).color(ACCENT_COLOR),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .style(if selected_request.is_some() {
+                        selected_button_style
+                    } else {
+                        neutral_button_style
+                    })
+                    .on_press(Message::ToggleShortcutRequestPicker),
+                ]
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8);
+            if editing_existing {
+                form = form.push(
+                    text(selected_action.map_or("", |action| action.description.as_str()))
+                        .size(12)
+                        .color(MUTED_COLOR),
+                );
+            }
+            let mut form_actions = row![
+                button("Save shortcut")
+                    .style(accent_button_style)
+                    .on_press(Message::SaveRequestShortcut),
+                button("Cancel").on_press(Message::CancelShortcutEdit),
+                iced::widget::Space::new().width(Length::Fill),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center);
+            if let Some(id) = self.shortcut_editing_id {
+                form_actions = form_actions
+                    .push(rule::vertical(1).style(subtle_rule_style))
+                    .push(button("Run request").on_press(Message::RunRequestShortcut(id)))
+                    .push(button("Export…").on_press(Message::ContextAction(
+                        Selection::Shortcut(id),
+                        ContextAction::Export,
+                    )))
+                    .push(
+                        button("Delete")
+                            .style(danger_button_style)
+                            .on_press(Message::RequestShortcutDeleteClicked(id)),
+                    );
+            }
+            if self.confirm_delete
+                && self
+                    .shortcut_editing_id
+                    .is_some_and(|id| self.context_menu_target == Some(Selection::Shortcut(id)))
+            {
+                form = form.push(
+                    row![
+                        text("Delete this shortcut?").size(12).color(DANGER_COLOR),
+                        button("Confirm delete")
+                            .style(danger_button_style)
+                            .on_press(Message::ConfirmDelete),
+                        button("Cancel").on_press(Message::CancelDelete),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+            if let Some(action) = selected_action {
+                form = form.push(
+                    text(format!("Saved shortcut · {}", action.id))
+                        .size(10)
+                        .color(MUTED_COLOR),
+                );
+            }
+            column![scrollable(form).height(Length::Fill), form_actions,]
+                .spacing(8)
+                .height(Length::Fill)
+                .into()
+        } else {
+            let selected = match self.selection {
+                Selection::Shortcut(id) => self.actions.iter().find(|item| item.id == id),
+                _ => None,
+            };
+            if let Some(action) = selected {
+                let request_id = request_id_from_shortcut(action);
+                let request_summary = request_id
+                    .and_then(|id| self.workspace.find_request(id))
+                    .map(|request| {
+                        format!("{}  ·  {} {}", request.name, request.method, request.url)
+                    })
+                    .unwrap_or_else(|| {
+                        format!("{} input", shortcut_input_label(&action.input.kind))
+                    });
+                let hotkey_label = action
+                    .trigger
+                    .config
+                    .get("hotkey")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|hotkey| format!("Press {hotkey} to run this action."))
+                    .unwrap_or_else(|| "No keyboard shortcut is assigned yet.".to_owned());
+                column![
+                    text(&action.name).size(24).color(TEXT_COLOR),
+                    text(format!("{} input", shortcut_input_label(&action.input.kind)))
+                        .size(12)
+                        .color(ACCENT_COLOR),
+                    text(request_summary).size(13).color(MUTED_COLOR),
+                    text(hotkey_label).size(12).color(ACCENT_COLOR),
+                    if request_id.is_none() {
+                        text("This input type is saved as an action, but its runtime is not available yet.")
+                            .size(12)
+                            .color(MUTED_COLOR)
+                    } else {
+                        text(action.description.as_str()).size(12).color(MUTED_COLOR)
+                    },
+                    row![
+                        button("Run request")
+                            .style(accent_button_style)
+                            .on_press_maybe(request_id.map(|_| Message::RunRequestShortcut(action.id))),
+                        button("Edit")
+                            .on_press_maybe(request_id.map(|_| Message::Select(Selection::Shortcut(action.id)))),
+                        iced::widget::Space::new().width(Length::Fill),
+                        button("Export…").on_press(Message::ContextAction(
+                            Selection::Shortcut(action.id),
+                            ContextAction::Export,
+                        )),
+                        button("Delete").style(danger_button_style).on_press(
+                            Message::ContextAction(
+                                Selection::Shortcut(action.id),
+                                ContextAction::Delete,
+                            )
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(12)
+                .into()
+            } else {
+                let screenshot_action = shortcut_input_card(
+                    "Screenshot",
+                    "Capture, edit, then send to an API request.",
+                    "Configure",
+                    Some(Message::CreateRequestShortcutWithInput(
+                        ShortcutInputKind::Screenshot,
+                    )),
+                );
+                let audio_action = shortcut_input_card(
+                    "Audio recording",
+                    "Record speech or send an audio file.",
+                    "Configure",
+                    Some(Message::CreateRequestShortcutWithInput(
+                        ShortcutInputKind::AudioRecording,
+                    )),
+                );
+                let text_file_action = shortcut_input_card(
+                    "Text / file",
+                    "Enter text, attach files, or set a file override.",
+                    "Configure",
+                    Some(Message::CreateRequestShortcutWithInput(
+                        ShortcutInputKind::TextFile,
+                    )),
+                );
+                let input_cards: Element<'_, Message> = if self.window_width < 900.0 {
+                    column![
+                        row![screenshot_action, audio_action]
+                            .spacing(8)
+                            .width(Length::Fill),
+                        text_file_action,
+                    ]
+                    .spacing(8)
+                    .into()
+                } else {
+                    row![screenshot_action, audio_action, text_file_action]
+                        .spacing(8)
+                        .into()
+                };
+                column![
+                    text("Shortcuts").size(25).color(TEXT_COLOR),
+                    text("An action combines an input, a keyboard shortcut, and an API request.")
+                        .size(13)
+                        .color(MUTED_COLOR),
+                    input_cards,
+                    text(
+                        "Requests live in API Studio and can be reused by multiple input actions."
+                    )
+                    .size(11)
+                    .color(MUTED_COLOR),
+                ]
+                .spacing(12)
+                .into()
+            }
+        };
+
+        let page: Element<'_, Message> = row![
+            container(sidebar)
+                .width(Length::Fixed(if self.window_width < 1100.0 {
+                    220.0
+                } else {
+                    280.0
+                }))
+                .height(Length::Fill)
+                .padding(10)
+                .style(sidebar_style),
+            container(details)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(if self.window_width < 1100.0 { 12 } else { 18 })
+                .style(panel_style),
+        ]
+        .spacing(8)
+        .height(Length::Fill)
+        .into();
+
+        if self.shortcut_picker_open {
+            let filter = self.shortcut_request_filter.trim().to_lowercase();
+            let mut results = column![].spacing(5);
+            let mut result_count = 0usize;
+            for (id, label) in request_choices(&self.workspace) {
+                if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
+                    continue;
+                }
+                let Some(request) = self.workspace.find_request(id) else {
+                    continue;
+                };
+                result_count += 1;
+                let location = label.split("  ·  ").next().unwrap_or(&label).to_owned();
+                let method = request.method.to_uppercase();
+                let method_color = match method.as_str() {
+                    "GET" => Color::from_rgb8(112, 185, 255),
+                    "POST" => ACCENT_COLOR,
+                    "PUT" | "PATCH" => Color::from_rgb8(246, 188, 96),
+                    "DELETE" => DANGER_COLOR,
+                    _ => MUTED_COLOR,
+                };
+                results = results.push(
+                    button(
+                        row![
+                            column![
+                                text(&request.name).size(13).color(TEXT_COLOR),
+                                text(format!("{}  {}", method, request.url))
+                                    .size(11)
+                                    .color(MUTED_COLOR),
+                                text(location).size(10).color(MUTED_COLOR),
+                            ]
+                            .spacing(3),
+                            iced::widget::Space::new().width(Length::Fill),
+                            text("Select").size(11).color(
+                                if self.shortcut_request_id == Some(id) {
+                                    ACCENT_COLOR
+                                } else {
+                                    method_color
+                                }
+                            ),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .style(if self.shortcut_request_id == Some(id) {
+                        selected_button_style
+                    } else {
+                        neutral_button_style
+                    })
+                    .on_press(Message::ShortcutRequestSelected(id))
+                    .width(Length::Fill),
+                );
+            }
+            if result_count == 0 {
+                results = results.push(
+                    container(
+                        column![
+                            text("No requests found").size(13).color(TEXT_COLOR),
+                            text("Try a different name, method, URL, or folder.")
+                                .size(11)
+                                .color(MUTED_COLOR),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding(14),
+                );
+            }
+            let dialog = column![
+                row![
+                    column![
+                        text("Choose a request").size(20).color(TEXT_COLOR),
+                        text("Select the saved API request this shortcut should run.")
+                            .size(12)
+                            .color(MUTED_COLOR),
+                    ]
+                    .spacing(4),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("×").on_press(Message::ToggleShortcutRequestPicker),
+                ]
+                .align_y(Alignment::Center),
+                input(
+                    InputTarget::ShortcutRequestFilter,
+                    "Search requests, methods, URLs, and folders",
+                    &self.shortcut_request_filter,
+                ),
+                scrollable(results).height(Length::Fixed(330.0)),
+                row![
+                    text(format!("{result_count} requests"))
+                        .size(11)
+                        .color(MUTED_COLOR),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("Cancel").on_press(Message::ToggleShortcutRequestPicker),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12);
+            let width = if self.window_width < 800.0 {
+                Length::Fill
+            } else {
+                Length::Fixed(620.0)
+            };
+            let modal = container(dialog)
+                .width(width)
+                .padding(18)
+                .style(modal_card_style);
+            let scrim = mouse_area(
+                container(
+                    iced::widget::Space::new()
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(modal_scrim_style),
+            )
+            .on_press(Message::ToggleShortcutRequestPicker);
+            let centered_modal = container(modal)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .padding(if self.window_width < 800.0 { 12 } else { 24 });
+            iced::widget::stack![page, scrim, centered_modal].into()
+        } else {
+            page
+        }
+    }
+
+    fn shortcut_input_view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
+        let action = self
+            .shortcut_input_action_id
+            .and_then(|id| self.actions.iter().find(|action| action.id == id));
+        let request_id = action.and_then(request_id_from_shortcut);
+        let request_name = request_id
+            .and_then(|id| self.workspace.find_request(id))
+            .map_or("API request".to_owned(), |request| request.name.clone());
+        let input_kind = action
+            .map(|action| action.input.kind.as_str())
+            .unwrap_or("text_file");
+        let title = match input_kind {
+            "screenshot" => "SCREENSHOT EDITOR",
+            "audio_recording" | "audio" => "AUDIO FILE INPUT",
+            _ => "TEXT / FILE INPUT",
+        };
+        let mut attachments = column![].spacing(4);
+        for (index, path) in self.shortcut_input_files.iter().enumerate() {
+            let filename = path
+                .file_name()
+                .and_then(|filename| filename.to_str())
+                .unwrap_or("File");
+            attachments = attachments.push(
+                row![
+                    text(filename).size(12).color(TEXT_COLOR),
+                    text(path.to_string_lossy().to_string())
+                        .size(10)
+                        .color(MUTED_COLOR),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("Remove").on_press(Message::ShortcutInputFileRemoved(index)),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            );
+        }
+        let input_details: Element<'_, Message> = match input_kind {
+            "screenshot" => {
+                let preview: Element<'_, Message> = self
+                    .shortcut_screenshot_preview
+                    .as_ref()
+                    .map(|path| {
+                        iced::widget::image(iced::widget::image::Handle::from_path(path.clone()))
+                            .content_fit(iced::ContentFit::Contain)
+                            .width(Length::Fill)
+                            .height(Length::Fixed(250.0))
+                            .into()
+                    })
+                    .unwrap_or_else(|| {
+                        container(text("Screenshot preview unavailable").color(MUTED_COLOR))
+                            .height(Length::Fixed(250.0))
+                            .center_x(Length::Fill)
+                            .center_y(Length::Fill)
+                            .into()
+                    });
+                column![
+                    row![
+                        text("Background").size(12).color(MUTED_COLOR),
+                        iced::widget::pick_list(
+                            ScreenshotBackground::ALL,
+                            Some(self.shortcut_screenshot_background),
+                            Message::ScreenshotBackgroundChanged,
+                        )
+                        .text_size(12)
+                        .padding([6, 8])
+                        .style(method_pick_style),
+                        button(if self.shortcut_screenshot_square {
+                            "✓ Square added"
+                        } else {
+                            "＋ Add square"
+                        })
+                        .style(if self.shortcut_screenshot_square {
+                            selected_button_style
+                        } else {
+                            neutral_button_style
+                        })
+                        .on_press(Message::ScreenshotSquareToggled),
+                        iced::widget::Space::new().width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    container(preview)
+                        .height(Length::Fixed(270.0))
+                        .width(Length::Fill)
+                        .padding(8)
+                        .style(context_menu_style),
+                    text("The original capture stays untouched. Background and square are rendered into the upload copy.")
+                        .size(11)
+                        .color(MUTED_COLOR),
+                ]
+                .spacing(8)
+                .into()
+            }
+            "audio_recording" | "audio" => column![
+                text("Choose the recording to upload").size(12).color(MUTED_COLOR),
+                row![
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("＋ Choose audio file")
+                        .style(neutral_button_style)
+                        .on_press(Message::ShortcutInputPickFiles),
+                ],
+                scrollable(attachments).height(Length::Fixed(150.0)),
+                text("Audio files are sent as multipart `file`. To skip this window, set a File override on the shortcut.")
+                    .size(11)
+                    .color(MUTED_COLOR),
+            ]
+            .spacing(8)
+            .into(),
+            _ => column![
+                text("Text").size(12).color(MUTED_COLOR),
+                text_editor(&self.shortcut_input_editor)
+                    .placeholder("Write or paste text…")
+                    .on_action(Message::ShortcutInputBodyAction)
+                    .font(iced::Font::MONOSPACE)
+                    .size(13)
+                    .style(editor_style)
+                    .height(Length::Fill),
+                row![
+                    text("Attachments").size(12).color(MUTED_COLOR),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("＋ Add files").on_press(Message::ShortcutInputPickFiles),
+                ]
+                .align_y(Alignment::Center),
+                scrollable(attachments).height(Length::Fixed(100.0)),
+                text("Text is available to the request as {{input.text}}. Attachments are sent as multipart file fields.")
+                    .size(11)
+                    .color(MUTED_COLOR),
+            ]
+            .spacing(8)
+            .into(),
+        };
+        let content = column![
+            self.window_titlebar(window_id, title, false),
+            column![
+                text(action.map_or("Shortcut input", |action| action.name.as_str()))
+                    .size(20)
+                    .color(TEXT_COLOR),
+                text(format!("This input will be sent with {request_name}."))
+                    .size(12)
+                    .color(MUTED_COLOR),
+                input_details,
+                row![
+                    button("Cancel").on_press(Message::ShortcutInputCancel),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button(text(format!("Send with {request_name}  →")))
+                        .style(accent_button_style)
+                        .on_press(Message::ShortcutInputSubmit),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10)
+            .padding(12),
+        ]
+        .spacing(10);
+
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(12)
+            .style(panel_style)
+            .into()
+    }
+
+    fn webhooks_view(&self) -> Element<'_, Message> {
+        let now = current_epoch_seconds();
+        let mut endpoint_list = column![].spacing(3);
+        for endpoint in &self.webhooks {
+            let active = endpoint.is_active(now);
+            let selected = self.selected_webhook_id == Some(endpoint.id);
+            endpoint_list = endpoint_list.push(
+                button(
+                    row![
+                        text(if active { "●" } else { "○" })
+                            .size(10)
+                            .color(if active { SUCCESS_COLOR } else { MUTED_COLOR }),
+                        column![
+                            text(&endpoint.name).size(12).color(TEXT_COLOR),
+                            text(if active { "Active" } else { "Stopped" })
+                                .size(10)
+                                .color(MUTED_COLOR),
+                        ]
+                        .spacing(1),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .style(if selected {
+                    selected_button_style
+                } else {
+                    neutral_button_style
+                })
+                .on_press(Message::SelectWebhook(endpoint.id))
+                .width(Length::Fill),
+            );
+        }
+        let sidebar = column![
+            row![
+                text("ENDPOINTS").size(11).color(MUTED_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+                button("＋")
+                    .style(accent_button_style)
+                    .on_press(Message::CreateWebhook),
+            ]
+            .align_y(Alignment::Center),
+            scrollable(endpoint_list).height(Length::Fill),
+            text("Each endpoint gets its own stable path.")
+                .size(10)
+                .color(MUTED_COLOR),
+        ]
+        .spacing(8)
+        .height(Length::Fill);
+
+        let details: Element<'_, Message> = if let Some(webhook) = self.selected_webhook() {
+            let active = webhook.is_active(now);
+            let status_label = if active {
+                let remaining = webhook.active_until.unwrap_or(now).saturating_sub(now);
+                format!(
+                    "Active · {}h {}m left",
+                    remaining / 3_600,
+                    (remaining % 3_600) / 60
+                )
+            } else {
+                "Stopped".to_owned()
+            };
+            let endpoint_url = self
+                .tunnel_url
+                .as_ref()
+                .map(|base| format!("{base}/hooks/{}", webhook.id));
+            let mut config = column![
+                row![
+                    column![
+                        text(&webhook.name).size(22).color(TEXT_COLOR),
+                        text(status_label).size(11).color(if active {
+                            SUCCESS_COLOR
+                        } else {
+                            MUTED_COLOR
+                        }),
+                    ]
+                    .spacing(2),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("Delete")
+                        .style(danger_button_style)
+                        .on_press(Message::DeleteWebhook),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    input(InputTarget::WebhookName, "Webhook name", &self.webhook_name)
+                        .width(Length::FillPortion(3)),
+                    input(
+                        InputTarget::WebhookDuration,
+                        "Duration · hours",
+                        &self.webhook_duration,
+                    )
+                    .width(Length::FillPortion(1)),
+                    input(
+                        InputTarget::WebhookStatus,
+                        "HTTP status",
+                        &self.webhook_status
+                    )
+                    .width(Length::FillPortion(1)),
+                ]
+                .spacing(7),
+                input(
+                    InputTarget::WebhookContentType,
+                    "Response Content-Type",
+                    &self.webhook_content_type,
+                ),
+                text("Response body").size(12).color(MUTED_COLOR),
+                text_editor(&self.webhook_body_editor)
+                    .id(EditableTarget::WebhookResponseBody.widget_id())
+                    .placeholder("Response body returned to every request")
+                    .on_action(Message::WebhookBodyAction)
+                    .font(iced::Font::MONOSPACE)
+                    .size(12)
+                    .style(editor_style)
+                    .height(Length::Fixed(110.0)),
+                row![
+                    button(if active {
+                        "Stop endpoint"
+                    } else {
+                        "Start public URL"
+                    })
+                    .style(if active {
+                        neutral_button_style
+                    } else {
+                        accent_button_style
+                    })
+                    .on_press(if active {
+                        Message::StopWebhook
+                    } else {
+                        Message::StartWebhook
+                    }),
+                    button("Copy URL")
+                        .on_press_maybe(endpoint_url.as_ref().map(|_| Message::CopyWebhookUrl)),
+                    if tunnel::find_cloudflared().is_none() {
+                        button(if self.tunnel_installing {
+                            "Installing…"
+                        } else {
+                            "Install free tunnel"
+                        })
+                        .on_press_maybe(
+                            (!self.tunnel_installing).then_some(Message::InstallTunnelTool),
+                        )
+                    } else {
+                        button("Tunnel ready")
+                    },
+                ]
+                .spacing(6),
+            ]
+            .spacing(7);
+            if let Some(url) = endpoint_url {
+                config = config.push(text(url).size(11).color(ACCENT_COLOR));
+            } else {
+                config = config.push(
+                    text(format!("Local route: /hooks/{}", webhook.id))
+                        .size(11)
+                        .color(MUTED_COLOR),
+                );
+            }
+            config = config.push(
+                text("The public hostname is temporary; this webhook path stays the same. Anyone with the URL can send requests.")
+                    .size(10)
+                    .color(MUTED_COLOR),
+            );
+            let mut received = column![
+                row![
+                    text("Recent requests").size(14).color(TEXT_COLOR),
+                    iced::widget::Space::new().width(Length::Fill),
+                    text(format!(
+                        "{} / {}",
+                        self.webhook_requests
+                            .iter()
+                            .filter(|request| request.webhook_id == webhook.id)
+                            .count(),
+                        self.webhook_retention
+                    ))
+                    .size(10)
+                    .color(MUTED_COLOR),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(3);
+            let logs = self
+                .webhook_requests
+                .iter()
+                .enumerate()
+                .filter(|(_, request)| request.webhook_id == webhook.id)
+                .collect::<Vec<_>>();
+            if logs.is_empty() {
+                received = received.push(
+                    text("Requests sent to this URL will appear here.")
+                        .size(11)
+                        .color(MUTED_COLOR),
+                );
+            } else {
+                for (_, request) in logs.into_iter().rev() {
+                    let time = format_timestamp(request.received_at);
+                    received = received.push(
+                        button(
+                            row![
+                                text(&request.method)
+                                    .font(iced::Font::MONOSPACE)
+                                    .size(10)
+                                    .color(ACCENT_COLOR),
+                                text(format!("{}  ·  {}", request.response_status, time))
+                                    .size(10)
+                                    .color(MUTED_COLOR),
+                                iced::widget::Space::new().width(Length::Fill),
+                                text(&request.path).size(10).color(TEXT_COLOR),
+                            ]
+                            .spacing(7)
+                            .align_y(Alignment::Center),
+                        )
+                        .style(if self.selected_webhook_request == Some(request.id) {
+                            selected_button_style
+                        } else {
+                            neutral_button_style
+                        })
+                        .on_press(Message::SelectWebhookRequest(request.id))
+                        .width(Length::Fill),
+                    );
+                    if self.selected_webhook_request == Some(request.id) {
+                        received = received.push(
+                            container(
+                                scrollable(
+                                    column![
+                                        text("Request headers").size(10).color(MUTED_COLOR),
+                                        text(
+                                            request
+                                                .headers
+                                                .iter()
+                                                .map(|header| format!(
+                                                    "{}: {}",
+                                                    header.name, header.value
+                                                ))
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        )
+                                        .font(iced::Font::MONOSPACE)
+                                        .size(10)
+                                        .color(TEXT_COLOR),
+                                        text("Request body").size(10).color(MUTED_COLOR),
+                                        text(if request.body.is_empty() {
+                                            "(empty)"
+                                        } else {
+                                            &request.body
+                                        })
+                                        .font(iced::Font::MONOSPACE)
+                                        .size(10)
+                                        .color(TEXT_COLOR),
+                                    ]
+                                    .spacing(4),
+                                )
+                                .height(Length::Fixed(100.0)),
+                            )
+                            .padding(6)
+                            .style(elevated_style),
+                        );
+                    }
+                }
+            }
+            column![
+                scrollable(config).height(Length::FillPortion(6)),
+                rule::horizontal(1).style(subtle_rule_style),
+                scrollable(received).height(Length::FillPortion(4)),
+            ]
+            .spacing(7)
+            .into()
+        } else {
+            column![
+                text("Webhooks").size(25).color(TEXT_COLOR),
+                text("Create a public endpoint, choose the response, then start it for up to 168 hours.")
+                    .size(13)
+                    .color(MUTED_COLOR),
+                button("Create webhook")
+                    .style(accent_button_style)
+                    .on_press(Message::CreateWebhook),
+            ]
+            .spacing(10)
+            .into()
+        };
+
+        row![
+            container(sidebar)
+                .width(Length::Fixed(if self.window_width < 1100.0 {
+                    220.0
+                } else {
+                    280.0
+                }))
+                .height(Length::Fill)
+                .padding(10)
+                .style(sidebar_style),
+            container(details)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(if self.window_width < 1100.0 { 10 } else { 14 })
+                .style(panel_style),
+        ]
+        .spacing(8)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn window_titlebar(
+        &self,
+        window_id: iced::window::Id,
+        title: &'static str,
+        main_window: bool,
+    ) -> Element<'_, Message> {
+        let drag_region = mouse_area(
+            row![
+                brand_icon(24.0),
+                text(title).size(14).color(TEXT_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .on_press(Message::DragWindow(window_id))
+        .interaction(iced::mouse::Interaction::Grab);
+
+        let mut controls = row![].spacing(6).align_y(Alignment::Center);
+        if main_window {
+            controls = controls
+                .push(button("—").on_press(Message::MinimizeWindow(window_id)))
+                .push(button("□").on_press(Message::ToggleMaximizeWindow(window_id)));
+        }
+        controls = controls.push(
+            button("×")
+                .style(danger_button_style)
+                .on_press(Message::CloseWindow(window_id)),
+        );
+
+        container(
+            row![drag_region, controls]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .style(panel_style)
+        .padding([3, 6])
+        .into()
+    }
+
+    fn startup_prompt_panel(&self) -> Element<'_, Message> {
+        container(
+            row![
+                column![
+                    text("Start Thandy with your computer?")
+                        .size(15)
+                        .color(TEXT_COLOR),
+                    text("It will stay in the background so global shortcuts keep working.")
+                        .size(12)
+                        .color(MUTED_COLOR),
+                ]
+                .spacing(2),
+                iced::widget::Space::new().width(Length::Fill),
+                button("Not now").on_press(Message::StartupPermission(false)),
+                button("Allow startup")
+                    .style(accent_button_style)
+                    .on_press(Message::StartupPermission(true)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .style(panel_style)
+        .padding([8, 10])
+        .into()
+    }
+
+    fn clipboard_view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
+        let mut entries = column![].spacing(3);
+        let visible_indices = self.matching_clipboard_indices();
+        let visible_count = visible_indices.len();
+        for index in visible_indices {
+            let item = &self.clipboard_items[index];
+            let preview = item.text.chars().take(220).collect::<String>();
+            let preview = if item.text.chars().count() > 220 {
+                format!("{preview}…")
+            } else {
+                preview
+            };
+            entries = entries.push(
+                container(
+                    row![
+                        button(text(preview).size(13).color(TEXT_COLOR))
+                            .style(
+                                if self.selected_clipboard_text.as_deref()
+                                    == Some(item.text.as_str())
+                                {
+                                    selected_button_style
+                                } else {
+                                    neutral_button_style
+                                }
+                            )
+                            .on_press(Message::ClipboardItemSelected(index))
+                            .width(Length::Fill),
+                        button(if item.favorite { "★" } else { "☆" })
+                            .style(if item.favorite {
+                                selected_button_style
+                            } else {
+                                neutral_button_style
+                            })
+                            .on_press(Message::ClipboardFavoriteToggled(index)),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 6]),
+            );
+        }
+        if visible_count == 0 {
+            entries = entries.push(
+                container(
+                    column![
+                        text(if self.clipboard_items.is_empty() {
+                            "Your copied text will appear here."
+                        } else {
+                            "No clipboard items match this search."
+                        })
+                        .size(14)
+                        .color(TEXT_COLOR),
+                        text("Select an item to restore it to the clipboard.")
+                            .size(12)
+                            .color(MUTED_COLOR),
+                    ]
+                    .spacing(6),
+                )
+                .padding(10),
+            );
+        }
+
+        container(
+            column![
+                self.window_titlebar(window_id, "CLIPBOARD HISTORY", false),
+                row![
+                    column![
+                        text("Recent copies").size(18).color(TEXT_COLOR),
+                        text(format!(
+                            "{visible_count} items · Type to filter · ↑ ↓ to navigate · Enter to copy"
+                        ))
+                        .size(12)
+                        .color(MUTED_COLOR),
+                    ]
+                    .spacing(2),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("Clear recent").on_press(Message::ClearClipboardHistory),
+                ]
+                .align_y(Alignment::Center),
+            input(
+                InputTarget::ClipboardSearch,
+                "Search clipboard history",
+                &self.clipboard_search,
+            ),
+                text(if self.clipboard_feedback.is_empty() {
+                    "Ctrl+Alt+F favorites the last used copy."
+                } else {
+                    &self.clipboard_feedback
+                })
+                .size(11)
+                .color(if self.clipboard_feedback.is_empty() {
+                    MUTED_COLOR
+                } else {
+                    ACCENT_COLOR
+                }),
+                scrollable(entries)
+                    .id(self.clipboard_scroll_id.clone())
+                    .height(Length::Fill),
+            ]
+            .spacing(8)
+            .padding(8)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .style(|_| container::Style {
+            background: Some(Background::Color(CANVAS)),
+            ..container::Style::default()
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn response_panel(&self) -> Element<'_, Message> {
+        let (badge_text, badge_color, badge_background) = if self.response_status.is_empty() {
+            ("Waiting for request", MUTED_COLOR, PANEL_RAISED)
+        } else {
+            let color = if self.response_status.starts_with("HTTP 2") {
+                SUCCESS_COLOR
+            } else if self.response_status.starts_with("HTTP 3") {
+                Color::from_rgb8(246, 188, 96)
+            } else {
+                DANGER_COLOR
+            };
+            let background = if color == SUCCESS_COLOR {
+                Color::from_rgb8(17, 49, 44)
+            } else if color == DANGER_COLOR {
+                Color::from_rgb8(56, 31, 38)
+            } else {
+                Color::from_rgb8(61, 48, 30)
+            };
+            (self.response_status.as_str(), color, background)
+        };
+        let badge = container(text(badge_text).size(12).color(badge_color))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(badge_background)),
+                border: Border::default().rounded(7),
+                ..container::Style::default()
+            })
+            .padding([5, 9]);
+        let body: Element<'_, Message> = if self.response_status.is_empty() {
+            container(
+                column![
+                    text("Response appears here").size(16).color(TEXT_COLOR),
+                    text("Send a request to inspect its status, headers and body.")
+                        .size(13)
+                        .color(MUTED_COLOR),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+        } else {
+            let response_text = match self.response_tab {
+                ResponseTab::Body => self.response.as_str(),
+                ResponseTab::Headers => self.response_headers.as_str(),
+            };
+            container(
+                scrollable(
+                    text(response_text)
+                        .font(iced::Font::MONOSPACE)
+                        .size(13)
+                        .color(TEXT_COLOR),
+                )
+                .height(Length::Fill),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(elevated_style)
+            .into()
+        };
+
+        column![
+            row![
+                column![text("RESPONSE").size(11).color(MUTED_COLOR), badge,].spacing(3),
+                iced::widget::Space::new().width(Length::Fill),
+                response_tab_button(
+                    "Body",
+                    self.response_tab == ResponseTab::Body,
+                    ResponseTab::Body
+                ),
+                response_tab_button(
+                    "Headers",
+                    self.response_tab == ResponseTab::Headers,
+                    ResponseTab::Headers
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            rule::horizontal(1).style(|_| rule::Style {
+                color: BORDER_COLOR,
+                radius: 0.0.into(),
+                fill_mode: rule::FillMode::Full,
+                snap: false,
+            }),
+            body,
+        ]
+        .spacing(8)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn navigation(&self) -> Element<'_, Message> {
+        let mut items = column![
+            row![
+                column![
+                    text("WORKSPACE").size(11).color(MUTED_COLOR),
+                    button(text(format!("{}  ▾", self.workspace.name)))
+                        .on_press(Message::ToggleWorkspaceMenu)
+                        .width(Length::Fill),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+                button("+")
+                    .style(accent_button_style)
+                    .on_press(Message::NewWorkspace),
+            ]
+            .spacing(8)
+            .align_y(Alignment::End),
+        ]
+        .spacing(8);
+        if self.workspace_menu_open {
+            let mut workspace_picker =
+                column![text("Switch workspace").size(11).color(MUTED_COLOR)].spacing(4);
+            for workspace in &self.workspaces {
+                let active = workspace.id == self.workspace.id;
+                workspace_picker = workspace_picker.push(
+                    button(text(if active {
+                        format!("●  {}", workspace.name)
+                    } else {
+                        workspace.name.clone()
+                    }))
+                    .style(if active {
+                        selected_button_style
+                    } else {
+                        neutral_button_style
+                    })
+                    .on_press(Message::SwitchWorkspace(workspace.id))
+                    .width(Length::Fill),
+                );
+            }
+            items = items.push(container(workspace_picker).padding([4, 2]));
+        }
+
+        items = items.push(
+            row![
+                text("COLLECTIONS").size(11).color(MUTED_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+                button("＋ Request")
+                    .style(accent_button_style)
+                    .on_press(Message::CreateRequest),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        );
+        items = items.push(
+            row![
+                button("＋ Collection").on_press(Message::CreateCollection),
+                button("＋ Folder").on_press(Message::CreateFolder),
+            ]
+            .spacing(4),
+        );
+        items = items.push(input(
+            InputTarget::TreeFilter,
+            "Filter collections and requests",
+            &self.tree_filter,
+        ));
+        items = items.push(self.tree_button("Workspace variables", Selection::Workspace, 0));
+        for collection in &self.workspace.collections {
+            if !self.matches_tree_filter(&collection.name)
+                && !collection
+                    .entries
+                    .iter()
+                    .any(|entry| self.entry_matches_filter(entry))
+            {
+                continue;
+            }
+            items = items.push(self.tree_button(
+                &format!("▦  {}", collection.name),
+                Selection::Collection(collection.id),
+                0,
+            ));
+            items = self.append_entries(items, &collection.entries, 1);
+        }
+        scrollable(items.spacing(6)).height(Length::Fill).into()
+    }
+
+    fn matches_tree_filter(&self, value: &str) -> bool {
+        self.tree_filter.trim().is_empty()
+            || value
+                .to_lowercase()
+                .contains(&self.tree_filter.trim().to_lowercase())
+    }
+
+    fn entry_matches_filter(&self, entry: &CollectionEntry) -> bool {
+        match entry {
+            CollectionEntry::Folder(folder) => {
+                self.matches_tree_filter(&folder.name)
+                    || folder
+                        .entries
+                        .iter()
+                        .any(|entry| self.entry_matches_filter(entry))
+            }
+            CollectionEntry::Request(request) => {
+                self.matches_tree_filter(&request.name)
+                    || self.matches_tree_filter(&request.method)
+                    || self.matches_tree_filter(&request.url)
+            }
+        }
+    }
+
+    fn append_entries<'a>(
+        &'a self,
+        mut list: iced::widget::Column<'a, Message>,
+        entries: &'a [CollectionEntry],
+        depth: usize,
+    ) -> iced::widget::Column<'a, Message> {
+        for entry in entries {
+            match entry {
+                CollectionEntry::Folder(folder) => {
+                    if !self.matches_tree_filter(&folder.name)
+                        && !folder
+                            .entries
+                            .iter()
+                            .any(|entry| self.entry_matches_filter(entry))
+                    {
+                        continue;
+                    }
+                    list = list.push(self.tree_button(
+                        &format!("▰  {}", folder.name),
+                        Selection::Folder(folder.id),
+                        depth,
+                    ));
+                    list = self.append_entries(list, &folder.entries, depth + 1);
+                }
+                CollectionEntry::Request(request) => {
+                    if !self.matches_tree_filter(&request.name)
+                        && !self.matches_tree_filter(&request.method)
+                        && !self.matches_tree_filter(&request.url)
+                    {
+                        continue;
+                    }
+                    list = list.push(self.request_tree_button(request, depth));
+                }
+            }
+        }
+        list
+    }
+
+    fn tree_button<'a>(
+        &'a self,
+        label: &str,
+        selection: Selection,
+        depth: usize,
+    ) -> Element<'a, Message> {
+        let indent = "  ".repeat(depth + 1);
+        let active = self.selection == selection;
+        let item = button(
+            text(format!(
+                "{indent}{}{}",
+                if active { "› " } else { "  " },
+                label
+            ))
+            .size(13),
+        )
+        .style(if active {
+            selected_button_style
+        } else {
+            neutral_button_style
+        })
+        .on_press(Message::Select(selection))
+        .width(Length::Fill)
+        .into();
+        self.context_menu_row(selection, item)
+    }
+
+    fn request_tree_button<'a>(
+        &'a self,
+        request: &'a ApiRequest,
+        depth: usize,
+    ) -> Element<'a, Message> {
+        let method = request.method.to_uppercase();
+        let method_color = match method.as_str() {
+            "GET" => Color::from_rgb8(112, 185, 255),
+            "POST" => ACCENT_COLOR,
+            "PUT" | "PATCH" => Color::from_rgb8(246, 188, 96),
+            "DELETE" => DANGER_COLOR,
+            _ => MUTED_COLOR,
+        };
+        let method_background = if method_color == ACCENT_COLOR {
+            ACCENT_DARK
+        } else {
+            PANEL_RAISED
+        };
+        let active = self.selection == Selection::Request(request.id);
+        let method_badge = container(
+            text(method)
+                .font(iced::Font::MONOSPACE)
+                .size(10)
+                .color(method_color),
+        )
+        .style(move |_| container::Style {
+            background: Some(Background::Color(method_background)),
+            border: Border::default().rounded(4),
+            ..container::Style::default()
+        })
+        .padding([3, 5]);
+        let drag_handle = mouse_area(text("⠿").size(13).color(MUTED_COLOR))
+            .on_press(Message::StartRequestDrag(request.id))
+            .interaction(iced::mouse::Interaction::Grab);
+        let item = button(
+            row![
+                iced::widget::Space::new().width(Length::Fixed((depth.saturating_mul(12)) as f32)),
+                text(if active { "›" } else { "" })
+                    .size(15)
+                    .color(ACCENT_COLOR),
+                drag_handle,
+                method_badge,
+                text(&request.name).size(12).color(TEXT_COLOR),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 8])
+        .style(if active {
+            selected_button_style
+        } else {
+            neutral_button_style
+        })
+        .on_press(Message::Select(Selection::Request(request.id)))
+        .width(Length::Fill)
+        .into();
+        self.context_menu_row(Selection::Request(request.id), item)
+    }
+
+    fn context_menu_row<'a>(
+        &'a self,
+        selection: Selection,
+        item: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let mut row = mouse_area(item).on_right_press(Message::OpenContextMenu(selection));
+        if matches!(selection, Selection::Collection(_) | Selection::Folder(_)) {
+            row = row
+                .on_release(Message::DropRequestOn(selection))
+                .interaction(if self.dragging_request.is_some() {
+                    iced::mouse::Interaction::Grabbing
+                } else {
+                    iced::mouse::Interaction::Pointer
+                });
+        }
+        let row: Element<'_, Message> = row.into();
+        if self.context_menu_target != Some(selection) {
+            return row;
+        }
+
+        let menu: Element<'_, Message> = if self.confirm_delete {
+            column![
+                text("Delete this item and its contents?")
+                    .size(11)
+                    .color(DANGER_COLOR),
+                button("Delete")
+                    .style(danger_button_style)
+                    .on_press(Message::ConfirmDelete)
+                    .width(Length::Fill),
+                button("Cancel")
+                    .on_press(Message::CancelDelete)
+                    .width(Length::Fill),
+            ]
+            .spacing(3)
+            .into()
+        } else if self.renaming == Some(selection) {
+            column![
+                input(InputTarget::RenameBuffer, "Name", &self.rename_buffer)
+                    .on_submit(Message::CommitRename)
+                    .size(12)
+                    .padding([5, 7])
+                    .style(input_style),
+                button("Save name")
+                    .style(accent_button_style)
+                    .on_press(Message::CommitRename)
+                    .width(Length::Fill),
+                button("Cancel").on_press(Message::CancelDelete),
+            ]
+            .spacing(3)
+            .into()
+        } else {
+            let mut actions = column![].spacing(2).push(
+                button("Export…")
+                    .on_press(Message::ContextAction(selection, ContextAction::Export))
+                    .width(Length::Fill),
+            );
+            if matches!(selection, Selection::Collection(_) | Selection::Folder(_)) {
+                actions = actions
+                    .push(
+                        button("New request")
+                            .on_press(Message::ContextAction(selection, ContextAction::NewRequest))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        button("New folder")
+                            .on_press(Message::ContextAction(selection, ContextAction::NewFolder))
+                            .width(Length::Fill),
+                    );
+            }
+            if matches!(selection, Selection::Request(_)) {
+                actions = actions.push(
+                    button("Create shortcut")
+                        .style(accent_button_style)
+                        .on_press(Message::ContextAction(
+                            selection,
+                            ContextAction::CreateShortcut,
+                        ))
+                        .width(Length::Fill),
+                );
+            }
+            if !matches!(selection, Selection::Workspace) {
+                actions = actions
+                    .push(
+                        button("Duplicate")
+                            .on_press(Message::ContextAction(selection, ContextAction::Duplicate))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        button("Rename")
+                            .on_press(Message::ContextAction(selection, ContextAction::Rename))
+                            .width(Length::Fill),
+                    );
+            }
+            actions = actions.push(
+                button("Delete")
+                    .style(danger_button_style)
+                    .on_press(Message::ContextAction(selection, ContextAction::Delete))
+                    .width(Length::Fill),
+            );
+            actions.into()
+        };
+        column![
+            row,
+            container(menu)
+                .width(Length::Fill)
+                .padding([5, 6])
+                .style(context_menu_style)
+        ]
+        .spacing(2)
+        .into()
+    }
+
+    fn editor_panel(&self) -> Element<'_, Message> {
+        match self.selection {
+            Selection::Request(id) => {
+                let compact = self.window_width < 1100.0;
+                let sending = self.active_cancellation.is_some();
+                let request = self.workspace.find_request(id);
+                let body: Element<'_, Message> = match self.tab {
+                    EditorTab::Params => self.key_value_panel(
+                        request.map(|item| item.query.as_slice()).unwrap_or(&[]),
+                        EditableRows::Query,
+                        "Query parameters",
+                        "Add parameter",
+                        "Add query parameters to this request.",
+                    ),
+                    EditorTab::Headers => self.key_value_panel(
+                        request.map(|item| item.headers.as_slice()).unwrap_or(&[]),
+                        EditableRows::Headers,
+                        "Headers",
+                        "Add header",
+                        "Add headers such as Accept or Content-Type.",
+                    ),
+                    EditorTab::Auth => self.auth_panel(request).into(),
+                    EditorTab::Body => self.body_panel(request),
+                    EditorTab::Variables => self.variable_panel(
+                        "Request scope",
+                        "These values override variables from folders, collection, and workspace.",
+                    ),
+                };
+                column![
+                    row![
+                        column![
+                            text("REQUEST").size(11).color(MUTED_COLOR),
+                            input(InputTarget::RequestName, "Request name", &self.request_name)
+                                .size(21)
+                                .padding([0, 0])
+                                .style(request_title_input_style)
+                                .width(Length::Fixed(if compact { 270.0 } else { 420.0 })),
+                        ]
+                        .spacing(3),
+                        iced::widget::Space::new().width(Length::Fill),
+                        text("Saved").size(11).color(ACCENT_COLOR),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        iced::widget::pick_list(
+                            HTTP_METHODS,
+                            Some(self.method.as_str()),
+                            |method| Message::MethodChanged(method.to_owned()),
+                        )
+                        .text_size(13)
+                        .padding([7, 9])
+                        .style(method_pick_style)
+                        .width(Length::Fixed(if compact {
+                            96.0
+                        } else {
+                            112.0
+                        })),
+                        input(InputTarget::Url, "https://api.example.com/path", &self.url,)
+                            .width(Length::Fill),
+                        button(if sending { "Cancel" } else { "Send  →" })
+                            .style(if sending {
+                                danger_button_style
+                            } else {
+                                accent_button_style
+                            })
+                            .on_press(if sending {
+                                Message::CancelRun
+                            } else {
+                                Message::RunRequest
+                            }),
+                    ]
+                    .spacing(if compact { 5 } else { 8 })
+                    .align_y(Alignment::Center),
+                    input(
+                        InputTarget::RequestDescription,
+                        "Description (optional)",
+                        &self.request_description,
+                    ),
+                    rule::horizontal(1).style(|_| rule::Style {
+                        color: BORDER_COLOR,
+                        radius: 0.0.into(),
+                        fill_mode: rule::FillMode::Full,
+                        snap: false,
+                    }),
+                    row![
+                        tab_button("Params", self.tab == EditorTab::Params, EditorTab::Params),
+                        tab_button(
+                            "Headers",
+                            self.tab == EditorTab::Headers,
+                            EditorTab::Headers
+                        ),
+                        tab_button("Auth", self.tab == EditorTab::Auth, EditorTab::Auth),
+                        tab_button("Body", self.tab == EditorTab::Body, EditorTab::Body),
+                        tab_button(
+                            "Variables",
+                            self.tab == EditorTab::Variables,
+                            EditorTab::Variables
+                        ),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                    container(body)
+                        .style(elevated_style)
+                        .padding(if compact { 8 } else { 10 })
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                ]
+                .spacing(if compact { 8 } else { 10 })
+                .height(Length::Fill)
+                .into()
+            }
+            Selection::Workspace => column![
+                text("WORKSPACE").size(11).color(MUTED_COLOR),
+                text("Workspace settings").size(22).color(TEXT_COLOR),
+                input(
+                    InputTarget::WorkspaceName,
+                    "Workspace name",
+                    &self.workspace.name,
+                )
+                .width(Length::Fixed(360.0)),
+                self.variable_panel(
+                    "Global scope",
+                    "Available to every collection. More specific scopes override these values.",
+                ),
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .into(),
+            Selection::Collection(_) => column![
+                text("COLLECTION").size(11).color(MUTED_COLOR),
+                text("Collection settings").size(22).color(TEXT_COLOR),
+                input(
+                    InputTarget::RequestName,
+                    "Collection name",
+                    &self.request_name
+                )
+                .width(Length::Fixed(360.0)),
+                self.variable_panel(
+                    "Collection scope",
+                    "Inherited by every folder and request in this collection.",
+                ),
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .into(),
+            Selection::Folder(_) => column![
+                text("FOLDER").size(11).color(MUTED_COLOR),
+                text("Folder settings").size(22).color(TEXT_COLOR),
+                input(InputTarget::RequestName, "Folder name", &self.request_name)
+                    .width(Length::Fixed(360.0)),
+                self.variable_panel(
+                    "Folder scope",
+                    "Inherited by nested folders and requests inside this folder.",
+                ),
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .into(),
+            Selection::Shortcut(id) => {
+                let action = self.actions.iter().find(|action| action.id == id);
+                column![
+                    text("SAVED SHORTCUT").size(11).color(MUTED_COLOR),
+                    text(action.map(|item| item.name.as_str()).unwrap_or("Shortcut")).size(22),
+                    text(action.map(|item| item.description.as_str()).unwrap_or(""))
+                        .size(14)
+                        .color(MUTED_COLOR),
+                    text(
+                        action
+                            .map(|item| format!("Trigger: {}", item.trigger.kind))
+                            .unwrap_or_default()
+                    )
+                    .size(13),
+                    button("Export selected")
+                        .style(accent_button_style)
+                        .on_press(Message::Export),
+                ]
+                .spacing(8)
+                .height(Length::Fill)
+                .into()
+            }
+        }
+    }
+
+    fn key_value_panel<'a>(
+        &'a self,
+        rows: &'a [KeyValue],
+        target: EditableRows,
+        title: &'static str,
+        add_label: &'static str,
+        empty_message: &'static str,
+    ) -> Element<'a, Message> {
+        let mut content = column![
+            row![
+                column![
+                    text(title).size(16).color(TEXT_COLOR),
+                    text("Use {{variable}} to insert scoped values.")
+                        .size(12)
+                        .color(MUTED_COLOR),
+                ]
+                .spacing(3),
+                iced::widget::Space::new().width(Length::Fill),
+                button(text(format!("＋ {add_label}")))
+                    .style(accent_button_style)
+                    .on_press(Message::AddRow(target)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text("ON")
+                    .size(10)
+                    .color(MUTED_COLOR)
+                    .width(Length::Fixed(40.0)),
+                text("KEY")
+                    .size(10)
+                    .color(MUTED_COLOR)
+                    .width(Length::FillPortion(2)),
+                text("VALUE")
+                    .size(10)
+                    .color(MUTED_COLOR)
+                    .width(Length::FillPortion(3)),
+                text("").width(Length::Fixed(38.0)),
+            ]
+            .spacing(8)
+            .padding([4, 8]),
+        ]
+        .spacing(8);
+
+        if rows.is_empty() {
+            content = content.push(
+                container(text(empty_message).size(13).color(MUTED_COLOR))
+                    .width(Length::Fill)
+                    .padding(10),
+            );
+        } else {
+            for (index, item) in rows.iter().enumerate() {
+                let row = row![
+                    checkbox(item.enabled)
+                        .on_toggle(move |enabled| Message::RowEnabledChanged(
+                            target, index, enabled
+                        ))
+                        .width(Length::Fixed(40.0)),
+                    input(InputTarget::RowName(target, index), "Key", &item.name,)
+                        .width(Length::FillPortion(2)),
+                    input(InputTarget::RowValue(target, index), "Value", &item.value,)
+                        .width(Length::FillPortion(3)),
+                    button("×")
+                        .style(danger_button_style)
+                        .on_press(Message::RemoveRow(target, index)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                content = content.push(container(row).padding([3, 2]));
+            }
+        }
+        scrollable(content.spacing(8)).height(Length::Fill).into()
+    }
+
+    fn multipart_panel<'a>(&'a self, fields: &'a [MultipartField]) -> Element<'a, Message> {
+        let mut content = column![
+            row![
+                column![
+                    text("Multipart form-data").size(14).color(TEXT_COLOR),
+                    text("Send named text fields and file parts together.")
+                        .size(11)
+                        .color(MUTED_COLOR),
+                ]
+                .spacing(2),
+                iced::widget::Space::new().width(Length::Fill),
+                button("＋ Text field")
+                    .style(neutral_button_style)
+                    .on_press(Message::AddMultipartField),
+                button("＋ Import files")
+                    .style(accent_button_style)
+                    .on_press(Message::PickMultipartFiles(MultipartFileTarget::Append)),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+            row![
+                text("ON")
+                    .size(10)
+                    .color(MUTED_COLOR)
+                    .width(Length::Fixed(40.0)),
+                text("PART NAME")
+                    .size(10)
+                    .color(MUTED_COLOR)
+                    .width(Length::FillPortion(2)),
+                text("VALUE / FILE PATH")
+                    .size(10)
+                    .color(MUTED_COLOR)
+                    .width(Length::FillPortion(3)),
+                text("").width(Length::Fixed(102.0)),
+                text("").width(Length::Fixed(38.0)),
+            ]
+            .spacing(7)
+            .padding([4, 8]),
+        ]
+        .spacing(7);
+
+        if fields.is_empty() {
+            content = content.push(
+                container(
+                    text("Add a text field or import one or more files.")
+                        .size(12)
+                        .color(MUTED_COLOR),
+                )
+                .padding(10)
+                .width(Length::Fill),
+            );
+        } else {
+            for (index, field) in fields.iter().enumerate() {
+                let is_file = field.kind == "file";
+                let row = row![
+                    checkbox(field.enabled)
+                        .on_toggle(move |enabled| {
+                            Message::MultipartEnabledChanged(index, enabled)
+                        })
+                        .width(Length::Fixed(40.0)),
+                    input(
+                        InputTarget::MultipartName(index),
+                        if is_file {
+                            "File field name"
+                        } else {
+                            "Field name"
+                        },
+                        &field.name,
+                    )
+                    .width(Length::FillPortion(2)),
+                    input(
+                        InputTarget::MultipartValue(index),
+                        if is_file { "/path/to/file" } else { "Value" },
+                        &field.value,
+                    )
+                    .width(Length::FillPortion(3)),
+                    button(if is_file {
+                        "Replace file"
+                    } else {
+                        "Choose file"
+                    })
+                    .style(neutral_button_style)
+                    .on_press(Message::PickMultipartFiles(
+                        MultipartFileTarget::Replace(index),
+                    )),
+                    button("×")
+                        .style(danger_button_style)
+                        .on_press(Message::RemoveMultipartField(index)),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center);
+                content = content.push(container(row).padding([3, 2]));
+            }
+        }
+        scrollable(content.spacing(7)).height(Length::Fill).into()
+    }
+
+    fn selected_variables(&self) -> &[Variable] {
+        match self.selection {
+            Selection::Workspace => &self.workspace.variables,
+            Selection::Collection(id) => self
+                .workspace
+                .find_collection(id)
+                .map_or(&[], |item| &item.variables),
+            Selection::Folder(id) => self
+                .workspace
+                .find_folder(id)
+                .map_or(&[], |item| &item.variables),
+            Selection::Request(id) => self
+                .workspace
+                .find_request(id)
+                .map_or(&[], |item| &item.variables),
+            Selection::Shortcut(_) => &[],
+        }
+    }
+
+    fn variable_panel(
+        &self,
+        title: &'static str,
+        description: &'static str,
+    ) -> Element<'_, Message> {
+        let mut content = column![
+            row![
+                column![
+                    text(title).size(16).color(TEXT_COLOR),
+                    text(description).size(12).color(MUTED_COLOR),
+                ]
+                .spacing(3),
+                iced::widget::Space::new().width(Length::Fill),
+                button("＋ Add variable")
+                    .style(accent_button_style)
+                    .on_press(Message::AddRow(EditableRows::Variables)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+        let variables = self.selected_variables();
+        if variables.is_empty() {
+            content = content.push(
+                container(
+                    column![
+                        text("No variables yet").size(14).color(TEXT_COLOR),
+                        text("Add a key and value, then reference it as {{key}}.")
+                            .size(12)
+                            .color(MUTED_COLOR),
+                    ]
+                    .spacing(5),
+                )
+                .padding(10)
+                .width(Length::Fill),
+            );
+        } else {
+            for (index, variable) in variables.iter().enumerate() {
+                let row = row![
+                    checkbox(variable.enabled)
+                        .on_toggle(move |enabled| Message::RowEnabledChanged(
+                            EditableRows::Variables,
+                            index,
+                            enabled
+                        ))
+                        .width(Length::Fixed(40.0)),
+                    input(
+                        InputTarget::RowName(EditableRows::Variables, index),
+                        "Variable name",
+                        &variable.name,
+                    )
+                    .width(Length::FillPortion(2)),
+                    input(
+                        InputTarget::RowValue(EditableRows::Variables, index),
+                        "Value",
+                        &variable.value,
+                    )
+                    .width(Length::FillPortion(3)),
+                    button("×")
+                        .style(danger_button_style)
+                        .on_press(Message::RemoveRow(EditableRows::Variables, index)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                content = content.push(container(row).padding([3, 2]));
+            }
+        }
+        scrollable(content.spacing(8)).height(Length::Fill).into()
+    }
+
+    fn auth_panel(&self, request: Option<&ApiRequest>) -> iced::widget::Column<'_, Message> {
+        let auth_name = request
+            .map(|r| match r.auth {
+                AuthConfig::None => "None",
+                AuthConfig::Bearer { .. } => "Bearer",
+                AuthConfig::Basic { .. } => "Basic",
+                AuthConfig::ApiKey {
+                    location: ApiKeyLocation::Header,
+                    ..
+                } => "API key · header",
+                AuthConfig::ApiKey {
+                    location: ApiKeyLocation::Query,
+                    ..
+                } => "API key · query",
+            })
+            .unwrap_or("None");
+        let mut panel = column![
+            text("Authorization").size(15),
+            row![
+                auth_button("None", auth_name == "None"),
+                auth_button("Bearer", auth_name == "Bearer"),
+                auth_button("Basic", auth_name == "Basic"),
+                auth_button("API key · header", auth_name == "API key · header"),
+                auth_button("API key · query", auth_name == "API key · query"),
+            ]
+            .spacing(6),
+        ]
+        .spacing(10);
+        match request.map(|r| &r.auth) {
+            Some(AuthConfig::Bearer { .. }) => {
+                panel = panel.push(text("Bearer token").size(13)).push(
+                    text_editor(&self.auth_editor)
+                        .id(EditableTarget::RequestAuth.widget_id())
+                        .placeholder("{{token}}")
+                        .on_action(Message::AuthAction)
+                        .font(iced::Font::MONOSPACE)
+                        .size(13)
+                        .style(editor_style)
+                        .height(Length::Fixed(160.0)),
+                )
+            }
+            Some(AuthConfig::Basic { .. }) => {
+                panel = panel
+                    .push(text("username=value\npassword=value").size(13))
+                    .push(
+                        text_editor(&self.auth_editor)
+                            .id(EditableTarget::RequestAuth.widget_id())
+                            .on_action(Message::AuthAction)
+                            .font(iced::Font::MONOSPACE)
+                            .size(13)
+                            .style(editor_style)
+                            .height(Length::Fixed(160.0)),
+                    )
+            }
+            Some(AuthConfig::ApiKey { .. }) => {
+                panel = panel.push(text("name=value").size(13)).push(
+                    text_editor(&self.auth_editor)
+                        .id(EditableTarget::RequestAuth.widget_id())
+                        .on_action(Message::AuthAction)
+                        .font(iced::Font::MONOSPACE)
+                        .size(13)
+                        .style(editor_style)
+                        .height(Length::Fixed(160.0)),
+                )
+            }
+            _ => {
+                panel = panel.push(text("Choose an authentication type for this request.").size(13))
+            }
+        }
+        panel
+    }
+
+    fn body_panel<'a>(&'a self, request: Option<&'a ApiRequest>) -> Element<'a, Message> {
+        let selected = request
+            .map(|r| match r.body {
+                ApiBody::None => "None",
+                ApiBody::Json { .. } => "JSON",
+                ApiBody::Text { .. } => "Text",
+                ApiBody::FormUrlEncoded { .. } => "URL encoded",
+                ApiBody::Multipart { .. } => "Multipart",
+                ApiBody::Binary { .. } => "Raw file",
+            })
+            .unwrap_or("None");
+        let mut panel = column![
+            text("Request body").size(15),
+            row![
+                body_button("None", selected == "None"),
+                body_button("JSON", selected == "JSON"),
+                body_button("Text", selected == "Text"),
+                body_button("URL encoded", selected == "URL encoded"),
+                body_button("Multipart", selected == "Multipart"),
+                body_button("Raw file", selected == "Raw file"),
+            ]
+            .spacing(6),
+        ]
+        .spacing(10);
+        match request.map(|r| &r.body) {
+            Some(ApiBody::Json { .. }) => {
+                panel = panel
+                    .push(
+                        row![
+                            text("JSON body").size(11).color(MUTED_COLOR),
+                            iced::widget::Space::new().width(Length::Fill),
+                            button(text("Validate").size(11))
+                                .style(neutral_button_style)
+                                .on_press(Message::ValidateRequestBody),
+                            button(text("Copy").size(11))
+                                .style(neutral_button_style)
+                                .on_press(Message::CopyRequestBody),
+                            button(text("Prettify").size(11))
+                                .style(accent_button_style)
+                                .on_press(Message::FormatRequestBody(true)),
+                            button(text("Minify").size(11))
+                                .style(neutral_button_style)
+                                .on_press(Message::FormatRequestBody(false)),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        text_editor(&self.body_editor)
+                            .id(EditableTarget::RequestBody.widget_id())
+                            .placeholder("JSON request body…")
+                            .on_action(Message::BodyAction)
+                            .key_binding(|press| {
+                                if matches!(
+                                    press.key.as_ref(),
+                                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab)
+                                ) && !press.modifiers.shift()
+                                {
+                                    Some(text_editor::Binding::Sequence(vec![
+                                        text_editor::Binding::Insert(' '),
+                                        text_editor::Binding::Insert(' '),
+                                    ]))
+                                } else {
+                                    text_editor::Binding::from_key_press(press)
+                                }
+                            })
+                            .font(iced::Font::MONOSPACE)
+                            .size(13)
+                            .style(editor_style)
+                            .height(Length::Fill),
+                    )
+            }
+            Some(ApiBody::Text { .. }) => {
+                panel = panel
+                    .push(input(
+                        InputTarget::BodyContentType,
+                        "Content-Type",
+                        &self.body_content_type,
+                    ))
+                    .push(
+                        text_editor(&self.body_editor)
+                            .id(EditableTarget::RequestBody.widget_id())
+                            .placeholder("Text request body…")
+                            .on_action(Message::BodyAction)
+                            .font(iced::Font::MONOSPACE)
+                            .size(13)
+                            .style(editor_style)
+                            .height(Length::Fill),
+                    )
+            }
+            Some(ApiBody::FormUrlEncoded { fields }) => {
+                panel = panel.push(self.key_value_panel(
+                    fields,
+                    EditableRows::Form,
+                    "URL encoded fields",
+                    "Add field",
+                    "Add fields to send with this request.",
+                ));
+            }
+            Some(ApiBody::Multipart { fields }) => {
+                panel = panel.push(self.multipart_panel(fields));
+            }
+            Some(ApiBody::Binary { path, .. }) => {
+                panel = panel
+                    .push(text("Raw file body").size(13))
+                    .push(
+                        text("Sends one file as the entire request body, without form fields.")
+                            .size(11)
+                            .color(MUTED_COLOR),
+                    )
+                    .push(
+                        row![
+                            input(InputTarget::BinaryPath, "/path/to/file", path)
+                                .width(Length::Fill),
+                            button("Choose file")
+                                .style(neutral_button_style)
+                                .on_press(Message::PickBinaryFile),
+                        ]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(input(
+                        InputTarget::BinaryContentType,
+                        "Content-Type (optional)",
+                        &self.binary_content_type,
+                    ))
+            }
+            _ => panel = panel.push(text("This request sends no body.").size(13)),
+        }
+        panel.into()
+    }
+}
+
+const CANVAS: Color = Color::from_rgba8(12, 16, 22, 0.86);
+const SURFACE: Color = Color::from_rgba8(19, 25, 33, 0.90);
+const PANEL: Color = Color::from_rgba8(23, 31, 41, 0.90);
+const PANEL_RAISED: Color = Color::from_rgba8(30, 40, 52, 0.94);
+const INPUT: Color = Color::from_rgba8(14, 20, 27, 0.91);
+const BORDER_COLOR: Color = Color::from_rgba8(75, 90, 112, 0.34);
+const TEXT_COLOR: Color = Color::from_rgb8(232, 239, 246);
+const MUTED_COLOR: Color = Color::from_rgb8(143, 158, 174);
+const ACCENT_COLOR: Color = Color::from_rgb8(168, 85, 247);
+const ACCENT_BUTTON_COLOR: Color = Color::from_rgb8(124, 58, 237);
+const ACCENT_DARK: Color = Color::from_rgb8(35, 16, 57);
+const SUCCESS_COLOR: Color = Color::from_rgb8(83, 221, 184);
+const DANGER_COLOR: Color = Color::from_rgb8(255, 112, 120);
+
+fn boot_stream() -> impl iced::futures::Stream<Item = ()> {
+    iced::stream::channel(1, async |mut output| {
+        let _ = output.send(()).await;
+    })
+}
+
+fn apply_activation_token(settings: &mut iced::window::Settings, token: Option<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        settings.platform_specific.activation_token = token;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (settings, token);
+    }
+}
+
+fn app_theme() -> Theme {
+    Theme::custom(
+        "Thandy",
+        iced::theme::Palette {
+            background: CANVAS,
+            text: TEXT_COLOR,
+            primary: Color::from_rgb8(139, 92, 246),
+            success: SUCCESS_COLOR,
+            warning: Color::from_rgb8(246, 188, 96),
+            danger: DANGER_COLOR,
+        },
+    )
+}
+
+fn button<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Button<'a, Message> {
+    iced_button(content)
+        .padding([4, 7])
+        .style(neutral_button_style)
+}
+
+fn panel_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE)),
+        border: Border::default().rounded(6),
+        ..container::Style::default()
+    }
+}
+
+fn sidebar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE)),
+        border: Border::default().rounded(6),
+        ..container::Style::default()
+    }
+}
+
+fn elevated_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(PANEL)),
+        border: Border::default().rounded(6),
+        ..container::Style::default()
+    }
+}
+
+fn context_menu_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(PANEL_RAISED)),
+        border: Border::default().rounded(6),
+        ..container::Style::default()
+    }
+}
+
+fn subtle_rule_style(_theme: &Theme) -> rule::Style {
+    rule::Style {
+        color: Color::from_rgba8(75, 90, 112, 0.35),
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: false,
+    }
+}
+
+fn shortcut_key(label: &'static str) -> Element<'static, Message> {
+    container(text(label).size(11).color(ACCENT_COLOR))
+        .padding([3, 7])
+        .style(context_menu_style)
+        .into()
+}
+
+fn brand_icon(size: f32) -> Element<'static, Message> {
+    iced::widget::image(iced::widget::image::Handle::from_bytes(
+        include_bytes!("../../../Ícone de Chat Roxo em Gradiente.png").as_slice(),
+    ))
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .into()
+}
+
+fn app_window_icon() -> iced::window::Icon {
+    let image = image::load_from_memory(include_bytes!(
+        "../../../Ícone de Chat Roxo em Gradiente.png"
+    ))
+    .expect("embedded Thandy mark must be a valid PNG")
+    .resize_exact(512, 512, image::imageops::FilterType::Lanczos3)
+    .into_rgba8();
+    iced::window::icon::from_rgba(image.into_raw(), 512, 512)
+        .expect("embedded Thandy window icon must be valid RGBA")
+}
+
+fn neutral_button_style(
+    _theme: &Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let background = (status == iced::widget::button::Status::Hovered)
+        .then_some(Background::Color(PANEL_RAISED));
+    iced::widget::button::Style {
+        background,
+        text_color: TEXT_COLOR,
+        border: Border::default().rounded(6),
+        ..iced::widget::button::Style::default()
+    }
+}
+
+fn selected_button_style(
+    _theme: &Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let background = if status == iced::widget::button::Status::Hovered {
+        Color::from_rgb8(59, 28, 91)
+    } else {
+        ACCENT_DARK
+    };
+    iced::widget::button::Style {
+        background: Some(Background::Color(background)),
+        text_color: ACCENT_COLOR,
+        border: Border::default().rounded(6),
+        ..iced::widget::button::Style::default()
+    }
+}
+
+fn accent_button_style(
+    _theme: &Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let background = if status == iced::widget::button::Status::Hovered {
+        Color::from_rgb8(109, 40, 217)
+    } else {
+        ACCENT_BUTTON_COLOR
+    };
+    iced::widget::button::Style {
+        background: Some(Background::Color(background)),
+        text_color: Color::WHITE,
+        border: Border::default().rounded(8),
+        ..iced::widget::button::Style::default()
+    }
+}
+
+fn danger_button_style(
+    _theme: &Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let background = if status == iced::widget::button::Status::Hovered {
+        Color::from_rgb8(95, 39, 47)
+    } else {
+        Color::from_rgb8(56, 31, 38)
+    };
+    iced::widget::button::Style {
+        background: Some(Background::Color(background)),
+        text_color: DANGER_COLOR,
+        border: Border::default().rounded(6),
+        ..iced::widget::button::Style::default()
+    }
+}
+
+fn input_style(
+    _theme: &Theme,
+    status: iced::widget::text_input::Status,
+) -> iced::widget::text_input::Style {
+    let focused = matches!(status, iced::widget::text_input::Status::Focused { .. });
+    let border_color = if focused { ACCENT_COLOR } else { BORDER_COLOR };
+    iced::widget::text_input::Style {
+        background: Background::Color(INPUT),
+        border: Border::default()
+            .rounded(6)
+            .width(if focused { 1 } else { 0 })
+            .color(border_color),
+        icon: MUTED_COLOR,
+        placeholder: MUTED_COLOR,
+        value: TEXT_COLOR,
+        selection: Color::from_rgb8(91, 33, 182),
+    }
+}
+
+fn editor_style(
+    _theme: &Theme,
+    status: iced::widget::text_editor::Status,
+) -> iced::widget::text_editor::Style {
+    let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+    let border_color = if focused { ACCENT_COLOR } else { BORDER_COLOR };
+    iced::widget::text_editor::Style {
+        background: Background::Color(INPUT),
+        border: Border::default()
+            .rounded(7)
+            .width(if focused { 1 } else { 0 })
+            .color(border_color),
+        placeholder: MUTED_COLOR,
+        value: TEXT_COLOR,
+        selection: Color::from_rgb8(91, 33, 182),
+    }
+}
+
+fn request_title_input_style(
+    _theme: &Theme,
+    status: iced::widget::text_input::Status,
+) -> iced::widget::text_input::Style {
+    let focused = matches!(status, iced::widget::text_input::Status::Focused { .. });
+    iced::widget::text_input::Style {
+        background: Background::Color(if focused {
+            Color::from_rgba8(168, 85, 247, 0.05)
+        } else {
+            Color::TRANSPARENT
+        }),
+        border: Border::default()
+            .rounded(4)
+            .width(if focused { 1 } else { 0 })
+            .color(if focused {
+                ACCENT_COLOR
+            } else {
+                Color::TRANSPARENT
+            }),
+        icon: MUTED_COLOR,
+        placeholder: MUTED_COLOR,
+        value: TEXT_COLOR,
+        selection: Color::from_rgb8(91, 33, 182),
+    }
+}
+
+fn method_pick_style(
+    _theme: &Theme,
+    status: iced::widget::pick_list::Status,
+) -> iced::widget::pick_list::Style {
+    let hovered = matches!(
+        status,
+        iced::widget::pick_list::Status::Hovered
+            | iced::widget::pick_list::Status::Opened { is_hovered: true }
+    );
+    iced::widget::pick_list::Style {
+        text_color: TEXT_COLOR,
+        placeholder_color: MUTED_COLOR,
+        handle_color: ACCENT_COLOR,
+        background: Background::Color(if hovered { PANEL_RAISED } else { INPUT }),
+        border: Border::default()
+            .rounded(6)
+            .width(if hovered { 1 } else { 0 })
+            .color(if hovered { ACCENT_COLOR } else { BORDER_COLOR }),
+    }
+}
+
+fn modal_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb8(27, 31, 42))),
+        border: Border::default()
+            .rounded(14)
+            .width(1)
+            .color(Color::from_rgba8(168, 85, 247, 0.34)),
+        ..container::Style::default()
+    }
+}
+
+fn modal_scrim_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba8(3, 5, 10, 0.72))),
+        ..container::Style::default()
+    }
+}
+
+fn input<'a>(
+    target: InputTarget,
+    placeholder: &str,
+    value: &str,
+) -> iced::widget::TextInput<'a, Message> {
+    let input = text_input(placeholder, value)
+        .id(target.widget_id())
+        .on_input(move |value| Message::InputChanged(target, value))
+        .size(13)
+        .padding([7, 9])
+        .style(input_style);
+    if target == InputTarget::Url {
+        input.on_paste(Message::PasteRequestUrl)
+    } else {
+        input
+    }
+}
+
+fn shortcut_input_card(
+    title: &'static str,
+    description: &'static str,
+    status: &'static str,
+    action: Option<Message>,
+) -> Element<'static, Message> {
+    let status_color = if action.is_some() {
+        SUCCESS_COLOR
+    } else {
+        MUTED_COLOR
+    };
+    let content = column![
+        row![
+            text(title).size(13).color(TEXT_COLOR),
+            iced::widget::Space::new().width(Length::Fill),
+            text(status).size(10).color(status_color),
+        ]
+        .align_y(Alignment::Center),
+        text(description).size(11).color(MUTED_COLOR),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    if let Some(action) = action {
+        button(content)
+            .padding(12)
+            .style(neutral_button_style)
+            .on_press(action)
+            .width(Length::Fill)
+            .into()
+    } else {
+        container(content)
+            .padding(12)
+            .style(context_menu_style)
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+fn tab_button(label: &'static str, active: bool, tab: EditorTab) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .style(if active {
+            selected_button_style
+        } else {
+            neutral_button_style
+        })
+        .on_press(Message::Tab(tab))
+        .into()
+}
+
+fn response_tab_button(
+    label: &'static str,
+    active: bool,
+    tab: ResponseTab,
+) -> Element<'static, Message> {
+    button(text(label).size(12))
+        .style(if active {
+            selected_button_style
+        } else {
+            neutral_button_style
+        })
+        .on_press(Message::ResponseTab(tab))
+        .into()
+}
+
+fn auth_button(label: &'static str, active: bool) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .style(if active {
+            selected_button_style
+        } else {
+            neutral_button_style
+        })
+        .on_press(Message::AuthKind(label.to_owned()))
+        .into()
+}
+
+fn body_button(label: &'static str, active: bool) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .style(if active {
+            selected_button_style
+        } else {
+            neutral_button_style
+        })
+        .on_press(Message::BodyKind(label.to_owned()))
+        .into()
+}
+
+fn parse_key_values(text: &str) -> Vec<KeyValue> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let enabled = !line.starts_with('#');
+            let line = line.strip_prefix('#').unwrap_or(line).trim();
+            let (name, value) = line.split_once('=')?;
+            Some(KeyValue {
+                name: name.trim().to_owned(),
+                value: value.trim().to_owned(),
+                enabled,
+                description: String::new(),
+            })
+        })
+        .collect()
+}
+
+fn format_key_values(values: &[KeyValue]) -> String {
+    values
+        .iter()
+        .map(|item| {
+            format!(
+                "{}{}={}",
+                if item.enabled { "" } else { "#" },
+                item.name,
+                item.value
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_multipart(text: &str) -> Vec<MultipartField> {
+    parse_key_values(text)
+        .into_iter()
+        .map(|pair| {
+            if let Some(path) = pair.value.strip_prefix('@') {
+                MultipartField {
+                    name: pair.name,
+                    kind: "file".to_owned(),
+                    value: path.to_owned(),
+                    enabled: pair.enabled,
+                    filename: PathBuf::from(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned),
+                    content_type: None,
+                }
+            } else {
+                MultipartField {
+                    name: pair.name,
+                    kind: "text".to_owned(),
+                    value: pair.value,
+                    enabled: pair.enabled,
+                    filename: None,
+                    content_type: None,
+                }
+            }
+        })
+        .collect()
+}
+
+fn multipart_file_field(path: PathBuf) -> MultipartField {
+    let filename = path
+        .file_name()
+        .and_then(|filename| filename.to_str())
+        .map(str::to_owned);
+    let name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .or(filename.as_deref())
+        .unwrap_or("file")
+        .to_owned();
+    MultipartField {
+        name,
+        kind: "file".to_owned(),
+        value: path.to_string_lossy().into_owned(),
+        enabled: true,
+        filename,
+        content_type: None,
+    }
+}
+
+fn format_body(body: &ApiBody) -> String {
+    match body {
+        ApiBody::None => String::new(),
+        ApiBody::Json { raw } | ApiBody::Text { raw, .. } => raw.clone(),
+        ApiBody::FormUrlEncoded { fields } => format_key_values(fields),
+        ApiBody::Multipart { fields } => fields
+            .iter()
+            .map(|field| {
+                format!(
+                    "{}{}={}",
+                    if field.enabled { "" } else { "#" },
+                    field.name,
+                    if field.kind == "file" {
+                        format!("@{}", field.value)
+                    } else {
+                        field.value.clone()
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ApiBody::Binary { path, .. } => path.clone(),
+    }
+}
+
+fn format_auth(auth: &AuthConfig) -> String {
+    match auth {
+        AuthConfig::None => String::new(),
+        AuthConfig::Bearer { token } => token.clone(),
+        AuthConfig::Basic { username, password } => {
+            format!("username={username}\npassword={password}")
+        }
+        AuthConfig::ApiKey { name, value, .. } => format!("name={name}\nvalue={value}"),
+    }
+}
+
+fn parse_auth_pair(text: &str) -> (String, String) {
+    let pairs = parse_key_values(text);
+    if pairs.len() >= 2 {
+        (pairs[0].value.clone(), pairs[1].value.clone())
+    } else {
+        (String::new(), String::new())
+    }
+}
+
+fn unique_name<'a>(base: &str, existing: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<String> = existing.map(|name| name.to_lowercase()).collect();
+    if !names.contains(&base.to_lowercase()) {
+        return base.to_owned();
+    }
+    let mut index = 2;
+    loop {
+        let name = format!("{base} ({index})");
+        if !names.contains(&name.to_lowercase()) {
+            return name;
+        }
+        index += 1;
+    }
+}
+
+fn request_id_from_shortcut(action: &ActionDefinition) -> Option<Uuid> {
+    if action.trigger.kind != "global_shortcut" {
+        return None;
+    }
+    action
+        .platform
+        .get("request_id")
+        .or_else(|| action.input.config.get("request_id"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+}
+
+fn shortcut_input_label(kind: &str) -> &'static str {
+    match kind {
+        "text_file" => "Text / file",
+        "screenshot" => "Screenshot",
+        "audio_recording" => "Audio recording",
+        "api_request" => "Text / file",
+        "clipboard" => "Clipboard",
+        "selected_text" => "Selected text",
+        _ => "Custom",
+    }
+}
+
+fn attach_input_text(prepared: &mut PreparedRequest, text: &str) {
+    prepared.input = std::mem::take(&mut prepared.input).with_text(text.to_owned());
+    if prepared.action.execution.config["body"]["type"] == "none" {
+        prepared.action.execution.config["body"] = json!({
+            "type": "text",
+            "value": "{{input.text}}",
+            "content_type": "text/plain"
+        });
+    } else if prepared.action.execution.config["body"]["type"] == "multipart" {
+        prepared.action.execution.config["body"]["fields"]
+            .as_array_mut()
+            .map(|fields| {
+                fields.push(json!({
+                    "name": "text",
+                    "type": "text",
+                    "value": "{{input.text}}"
+                }));
+            });
+    }
+}
+
+fn render_screenshot_preview(
+    original_path: &std::path::Path,
+    background: ScreenshotBackground,
+    add_square: bool,
+) -> Result<PathBuf, String> {
+    const PADDING: u32 = 48;
+    let screenshot = image::open(original_path)
+        .map_err(|error| format!("could not open screenshot: {error}"))?
+        .into_rgba8();
+    let (width, height) = screenshot.dimensions();
+    let canvas_width = width.saturating_add(PADDING * 2);
+    let canvas_height = height.saturating_add(PADDING * 2);
+    let mut canvas = image::ImageBuffer::new(canvas_width, canvas_height);
+    for y in 0..canvas_height {
+        let y_ratio = if canvas_height > 1 {
+            y as f32 / (canvas_height - 1) as f32
+        } else {
+            0.0
+        };
+        for x in 0..canvas_width {
+            let x_ratio = if canvas_width > 1 {
+                x as f32 / (canvas_width - 1) as f32
+            } else {
+                0.0
+            };
+            let pixel = match background {
+                ScreenshotBackground::Aurora => {
+                    blend_rgb([47, 16, 96], [207, 72, 226], (x_ratio + y_ratio) / 2.0)
+                }
+                ScreenshotBackground::Midnight => {
+                    blend_rgb([15, 23, 42], [67, 56, 202], (x_ratio + y_ratio) / 2.0)
+                }
+                ScreenshotBackground::Light => {
+                    blend_rgb([248, 250, 252], [221, 214, 254], (x_ratio + y_ratio) / 2.0)
+                }
+                ScreenshotBackground::Transparent => [0, 0, 0],
+            };
+            let alpha = if background == ScreenshotBackground::Transparent {
+                0
+            } else {
+                255
+            };
+            canvas.put_pixel(x, y, image::Rgba([pixel[0], pixel[1], pixel[2], alpha]));
+        }
+    }
+    image::imageops::overlay(&mut canvas, &screenshot, PADDING.into(), PADDING.into());
+
+    if add_square {
+        let side = width.min(height).max(24) / 3;
+        let left = PADDING + width.saturating_sub(side) / 2;
+        let top = PADDING + height.saturating_sub(side) / 2;
+        let stroke = 5_u32.min((side / 6).max(1));
+        let right = left.saturating_add(side.saturating_sub(1));
+        let bottom = top.saturating_add(side.saturating_sub(1));
+        for thickness in 0..stroke {
+            let upper = top + thickness;
+            let lower = bottom.saturating_sub(thickness);
+            let start = left + thickness;
+            let end = right.saturating_sub(thickness);
+            for x in start..=end {
+                canvas.put_pixel(x, upper, image::Rgba([214, 91, 255, 255]));
+                canvas.put_pixel(x, lower, image::Rgba([214, 91, 255, 255]));
+            }
+            for y in upper..=lower {
+                canvas.put_pixel(start, y, image::Rgba([214, 91, 255, 255]));
+                canvas.put_pixel(end, y, image::Rgba([214, 91, 255, 255]));
+            }
+        }
+    }
+
+    let output_dir = std::env::temp_dir().join("thandy");
+    fs::create_dir_all(&output_dir)
+        .map_err(|error| format!("could not create screenshot preview folder: {error}"))?;
+    let output_path = output_dir.join(format!("screenshot-preview-{}.png", Uuid::new_v4()));
+    canvas
+        .save(&output_path)
+        .map_err(|error| format!("could not render screenshot preview: {error}"))?;
+    Ok(output_path)
+}
+
+fn blend_rgb(start: [u8; 3], end: [u8; 3], ratio: f32) -> [u8; 3] {
+    let ratio = ratio.clamp(0.0, 1.0);
+    std::array::from_fn(|index| {
+        (f32::from(start[index]) + (f32::from(end[index]) - f32::from(start[index])) * ratio)
+            .round() as u8
+    })
+}
+
+fn attach_upload_files(prepared: &mut PreparedRequest, paths: &[PathBuf], text: Option<&str>) {
+    let body = &mut prepared.action.execution.config["body"];
+    let mut fields = if body.get("type").and_then(serde_json::Value::as_str) == Some("multipart") {
+        body.get("fields")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if let Some(text) = text {
+        prepared.input = std::mem::take(&mut prepared.input).with_text(text.to_owned());
+        fields.push(json!({
+            "name": "text",
+            "type": "text",
+            "value": "{{input.text}}"
+        }));
+    }
+
+    for (index, path) in paths.iter().enumerate() {
+        let variable = if index == 0 {
+            "input.file".to_owned()
+        } else {
+            format!("input.file_{}", index + 1)
+        };
+        let filename = path
+            .file_name()
+            .and_then(|filename| filename.to_str())
+            .unwrap_or("upload.bin");
+        fields.push(json!({
+            "name": "file",
+            "type": "file",
+            "value": format!("{{{{{variable}}}}}"),
+            "filename": filename,
+            "content_type": null
+        }));
+        prepared.input = std::mem::take(&mut prepared.input).with_file(variable, path.clone());
+    }
+
+    *body = json!({"type": "multipart", "fields": fields});
+    if let Some(headers) = prepared
+        .action
+        .execution
+        .config
+        .get_mut("headers")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        headers.retain(|header| {
+            !header
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
+        });
+    }
+}
+
+fn request_choices(workspace: &ApiWorkspace) -> Vec<(Uuid, String)> {
+    let mut choices = Vec::new();
+    for collection in &workspace.collections {
+        collect_request_choices(&collection.entries, &collection.name, &mut choices);
+    }
+    choices
+}
+
+fn collect_request_choices(
+    entries: &[CollectionEntry],
+    parent_path: &str,
+    choices: &mut Vec<(Uuid, String)>,
+) {
+    for entry in entries {
+        match entry {
+            CollectionEntry::Request(request) => choices.push((
+                request.id,
+                format!(
+                    "{parent_path}  ·  {} {}  {}",
+                    request.method, request.name, request.url
+                ),
+            )),
+            CollectionEntry::Folder(folder) => collect_request_choices(
+                &folder.entries,
+                &format!("{parent_path} / {}", folder.name),
+                choices,
+            ),
+        }
+    }
+}
+
+fn find_folder_location(workspace: &ApiWorkspace, target: Uuid) -> Option<(Uuid, Option<Uuid>)> {
+    workspace.collections.iter().find_map(|collection| {
+        find_folder_location_in_entries(&collection.entries, collection.id, None, target)
+    })
+}
+
+fn find_folder_location_in_entries(
+    entries: &[CollectionEntry],
+    collection_id: Uuid,
+    parent_id: Option<Uuid>,
+    target: Uuid,
+) -> Option<(Uuid, Option<Uuid>)> {
+    for entry in entries {
+        if let CollectionEntry::Folder(folder) = entry {
+            if folder.id == target {
+                return Some((collection_id, parent_id));
+            }
+            if let Some(location) = find_folder_location_in_entries(
+                &folder.entries,
+                collection_id,
+                Some(folder.id),
+                target,
+            ) {
+                return Some(location);
+            }
+        }
+    }
+    None
+}
+
+fn sibling_names(
+    workspace: &ApiWorkspace,
+    collection_id: Uuid,
+    parent_id: Option<Uuid>,
+) -> Vec<String> {
+    let Some(collection) = workspace.find_collection(collection_id) else {
+        return Vec::new();
+    };
+    let entries = parent_id
+        .and_then(|id| {
+            collection
+                .find_folder(id)
+                .map(|folder| folder.entries.as_slice())
+        })
+        .unwrap_or(&collection.entries);
+    entries
+        .iter()
+        .map(|entry| match entry {
+            CollectionEntry::Folder(folder) => folder.name.clone(),
+            CollectionEntry::Request(request) => request.name.clone(),
+        })
+        .collect()
+}
+
+fn folder_names_by_parent(
+    workspace: &ApiWorkspace,
+    collection_id: Uuid,
+    parent_id: Option<Uuid>,
+) -> Vec<String> {
+    workspace
+        .find_collection(collection_id)
+        .map(|collection| folder_names(collection, parent_id))
+        .unwrap_or_default()
+}
+
+fn append_entry(
+    workspace: &mut ApiWorkspace,
+    collection_id: Uuid,
+    parent_id: Option<Uuid>,
+    entry: CollectionEntry,
+) -> bool {
+    let Some(collection) = workspace.find_collection_mut(collection_id) else {
+        return false;
+    };
+    let entries = match parent_id {
+        Some(id) => match collection.find_folder_mut(id) {
+            Some(folder) => &mut folder.entries,
+            None => return false,
+        },
+        None => &mut collection.entries,
+    };
+    entries.push(entry);
+    true
+}
+
+fn current_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn format_timestamp(timestamp: u64) -> String {
+    let seconds = timestamp % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        seconds / 3_600,
+        (seconds % 3_600) / 60,
+        seconds % 60,
+    )
+}
+
+fn folder_names(collection: &ApiCollection, parent: Option<Uuid>) -> Vec<String> {
+    let entries = parent
+        .and_then(|id| {
+            collection
+                .find_folder(id)
+                .map(|folder| folder.entries.as_slice())
+        })
+        .unwrap_or(&collection.entries);
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            CollectionEntry::Folder(folder) => Some(folder.name.clone()),
+            CollectionEntry::Request(_) => None,
+        })
+        .collect()
+}
+
+fn find_request_parent(workspace: &ApiWorkspace, request_id: Uuid) -> Option<(Uuid, Option<Uuid>)> {
+    for collection in &workspace.collections {
+        if let Some(parent) = find_request_parent_in_entries(&collection.entries, request_id, None)
+        {
+            return Some((collection.id, parent));
+        }
+    }
+    None
+}
+
+fn find_request_parent_in_entries(
+    entries: &[CollectionEntry],
+    request_id: Uuid,
+    parent: Option<Uuid>,
+) -> Option<Option<Uuid>> {
+    for entry in entries {
+        match entry {
+            CollectionEntry::Request(request) if request.id == request_id => return Some(parent),
+            CollectionEntry::Folder(folder) => {
+                if let Some(found) =
+                    find_request_parent_in_entries(&folder.entries, request_id, Some(folder.id))
+                {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_request_path(
+    workspace: &ApiWorkspace,
+    selection: Selection,
+) -> Option<(Uuid, Vec<Uuid>, Uuid)> {
+    let Selection::Request(request_id) = selection else {
+        return None;
+    };
+    workspace.collections.iter().find_map(|collection| {
+        find_request_path_entries(&collection.entries, collection.id, &[], request_id)
+    })
+}
+
+fn find_request_path_entries(
+    entries: &[CollectionEntry],
+    collection_id: Uuid,
+    parents: &[Uuid],
+    target: Uuid,
+) -> Option<(Uuid, Vec<Uuid>, Uuid)> {
+    for entry in entries {
+        match entry {
+            CollectionEntry::Request(request) if request.id == target => {
+                return Some((collection_id, parents.to_vec(), target));
+            }
+            CollectionEntry::Folder(folder) => {
+                let mut path = parents.to_vec();
+                path.push(folder.id);
+                if let Some(found) =
+                    find_request_path_entries(&folder.entries, collection_id, &path, target)
+                {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn regenerate_workspace_ids(workspace: &mut ApiWorkspace) {
+    workspace.id = Uuid::new_v4();
+    for collection in &mut workspace.collections {
+        regenerate_collection_ids(collection);
+    }
+    for variable in &mut workspace.variables {
+        variable.id = Uuid::new_v4();
+    }
+}
+
+fn regenerate_collection_ids(collection: &mut ApiCollection) {
+    collection.id = Uuid::new_v4();
+    for variable in &mut collection.variables {
+        variable.id = Uuid::new_v4();
+    }
+    for entry in &mut collection.entries {
+        regenerate_entry_ids(entry);
+    }
+}
+
+fn regenerate_folder_ids(folder: &mut ApiFolder) {
+    folder.id = Uuid::new_v4();
+    for variable in &mut folder.variables {
+        variable.id = Uuid::new_v4();
+    }
+    for entry in &mut folder.entries {
+        regenerate_entry_ids(entry);
+    }
+}
+
+fn regenerate_request_id(request: &mut ApiRequest) {
+    request.id = Uuid::new_v4();
+    for variable in &mut request.variables {
+        variable.id = Uuid::new_v4();
+    }
+}
+
+fn regenerate_entry_ids(entry: &mut CollectionEntry) {
+    match entry {
+        CollectionEntry::Folder(folder) => regenerate_folder_ids(folder),
+        CollectionEntry::Request(request) => regenerate_request_id(request),
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(cancellation) = &self.active_cancellation {
+            cancellation.cancel();
+        }
+        self.stop_tunnel_process();
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    BootFinished,
+    Select(Selection),
+    SectionChanged(AppSection),
+    WindowResized(iced::window::Id, iced::Size),
+    WindowEvent(iced::window::Id, iced::window::Event),
+    CloseHistoryIfUnfocused(iced::window::Id),
+    HistoryKeyPressed {
+        window_id: iced::window::Id,
+        key: iced::keyboard::Key,
+        physical_key: iced::keyboard::key::Physical,
+        text: Option<String>,
+        modifiers: iced::keyboard::Modifiers,
+        captured: bool,
+    },
+    UndoRedoRequested {
+        window_id: iced::window::Id,
+        redo: bool,
+    },
+    FocusedWidgetForUndo {
+        target: EditableTarget,
+        focused: bool,
+        redo: bool,
+    },
+    InputChanged(InputTarget, String),
+    PasteRequestUrl(String),
+    FormatRequestBody(bool),
+    ValidateRequestBody,
+    CopyRequestBody,
+    OpenContextMenu(Selection),
+    ContextAction(Selection, ContextAction),
+    StartRequestDrag(Uuid),
+    DropRequestOn(Selection),
+    RenameInputChanged(String),
+    CommitRename,
+    CreateRequestShortcut,
+    CreateRequestShortcutWithInput(ShortcutInputKind),
+    ShortcutNameChanged(String),
+    ShortcutInputKindChanged(ShortcutInputKind),
+    ScreenshotCaptured(Uuid, Result<PathBuf, String>),
+    ScreenshotBackgroundChanged(ScreenshotBackground),
+    ScreenshotSquareToggled,
+    PickShortcutFile,
+    ShortcutFilePicked(Option<PathBuf>),
+    ClearShortcutFile,
+    ShortcutInputBodyAction(text_editor::Action),
+    ShortcutInputPickFiles,
+    ShortcutInputFilesPicked(Option<Vec<PathBuf>>),
+    ShortcutInputFileRemoved(usize),
+    ShortcutInputSubmit,
+    ShortcutInputCancel,
+    StartShortcutKeyCapture,
+    ShortcutKeyCaptured(String),
+    CancelShortcutKeyCapture,
+    ClearShortcutKey,
+    ShortcutRequestFilterChanged(String),
+    ToggleShortcutRequestPicker,
+    ShortcutRequestSelected(Uuid),
+    SaveRequestShortcut,
+    CancelShortcutEdit,
+    RunRequestShortcut(Uuid),
+    RequestShortcutDeleteClicked(Uuid),
+    CreateWebhook,
+    SelectWebhook(Uuid),
+    WebhookNameChanged(String),
+    WebhookDurationChanged(String),
+    WebhookStatusChanged(String),
+    WebhookContentTypeChanged(String),
+    WebhookBodyAction(text_editor::Action),
+    StartWebhook,
+    StopWebhook,
+    DeleteWebhook,
+    InstallTunnelTool,
+    TunnelToolInstalled(Result<PathBuf, String>),
+    WebhookTick,
+    WebhookRetentionChanged(String),
+    CopyWebhookUrl,
+    SelectWebhookRequest(Uuid),
+    WindowOpened(iced::window::Id),
+    WindowClosed(iced::window::Id),
+    WindowCloseRequested(iced::window::Id),
+    CloseWindow(iced::window::Id),
+    DragWindow(iced::window::Id),
+    MinimizeWindow(iced::window::Id),
+    ToggleMaximizeWindow(iced::window::Id),
+    Hotkey(hotkeys::Event),
+    LocalCommand(ipc::Invocation),
+    ClipboardEvent(clipboard_monitor::Event),
+    StartupPermission(bool),
+    StartupSettingChanged(bool),
+    RefreshShortcuts,
+    ClipboardSearchChanged(String),
+    ClipboardItemSelected(usize),
+    ClipboardFavoriteToggled(usize),
+    ClearClipboardHistory,
+    ToggleWorkspaceMenu,
+    TreeFilterChanged(String),
+    NewWorkspace,
+    SwitchWorkspace(Uuid),
+    CreateCollection,
+    CreateFolder,
+    CreateRequest,
+    CancelDelete,
+    ConfirmDelete,
+    Tab(EditorTab),
+    ResponseTab(ResponseTab),
+    WorkspaceNameChanged(String),
+    SelectedNameChanged(String),
+    RequestDescriptionChanged(String),
+    MethodChanged(String),
+    UrlChanged(String),
+    BodyAction(text_editor::Action),
+    RowNameChanged(EditableRows, usize, String),
+    RowValueChanged(EditableRows, usize, String),
+    RowEnabledChanged(EditableRows, usize, bool),
+    AddRow(EditableRows),
+    RemoveRow(EditableRows, usize),
+    AuthAction(text_editor::Action),
+    AuthKind(String),
+    BodyKind(String),
+    AddMultipartField,
+    MultipartNameChanged(usize, String),
+    MultipartValueChanged(usize, String),
+    MultipartEnabledChanged(usize, bool),
+    RemoveMultipartField(usize),
+    PickMultipartFiles(MultipartFileTarget),
+    MultipartFilesPicked(MultipartFileTarget, Option<Vec<PathBuf>>),
+    PickBinaryFile,
+    BinaryFilePicked(Option<PathBuf>),
+    BodyBinaryPathChanged(String),
+    BinaryContentTypeChanged(String),
+    BodyContentTypeChanged(String),
+    ExportPasswordChanged(String),
+    ImportPasswordChanged(String),
+    Export,
+    ExportAllShortcuts,
+    ExportPathSelected(ExportPackage, Option<PathBuf>),
+    ExportFinished(Result<(), String>),
+    Import,
+    ImportFileSelected(Result<Option<Vec<u8>>, String>),
+    ImportFinished(Result<ExportPackage, String>),
+    RunRequest,
+    CancelRun,
+    RequestFinished(Result<ExecutionResult, String>),
+}
+
+fn history_keyboard_event(
+    event: iced::Event,
+    status: iced::event::Status,
+    window_id: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        text,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    if modifiers.command()
+        && !modifiers.alt()
+        && let Some(character) = key.to_latin(physical_key)
+    {
+        let key = character.to_ascii_lowercase();
+        if key == 'z' || key == 'y' {
+            return Some(Message::UndoRedoRequested {
+                window_id,
+                redo: key == 'y' || (key == 'z' && modifiers.shift()),
+            });
+        }
+    }
+    Some(Message::HistoryKeyPressed {
+        window_id,
+        key,
+        physical_key,
+        text: text.map(|text| text.to_string()),
+        modifiers,
+        captured: status == iced::event::Status::Captured,
+    })
+}
+
+fn shortcut_capture_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window_id: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
+        return Some(Message::CancelShortcutKeyCapture);
+    }
+    if !modifiers.control() && !modifiers.alt() && !modifiers.shift() && !modifiers.logo() {
+        return None;
+    }
+    let key = key.to_latin(physical_key)?.to_ascii_uppercase();
+    let mut parts = Vec::with_capacity(5);
+    if modifiers.control() {
+        parts.push("Ctrl".to_owned());
+    }
+    if modifiers.alt() {
+        parts.push("Alt".to_owned());
+    }
+    if modifiers.shift() {
+        parts.push("Shift".to_owned());
+    }
+    if modifiers.logo() {
+        parts.push("Super".to_owned());
+    }
+    parts.push(key.to_string());
+    Some(Message::ShortcutKeyCaptured(parts.join("+")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspaces_are_persisted_and_switching_updates_active_id() {
+        let storage = Rc::new(RefCell::new(
+            Storage::in_memory().expect("open in-memory DB"),
+        ));
+        let mut first = ApiWorkspace::new("First");
+        first.add_collection("One");
+        let first_id = first.id;
+        let mut second = ApiWorkspace::new("Second");
+        second.add_collection("Two");
+        let second_id = second.id;
+        let mut app = App::new(
+            Rc::clone(&storage),
+            vec![first, second],
+            first_id,
+            Vec::new(),
+        );
+
+        assert_eq!(
+            storage
+                .borrow()
+                .get_setting::<Vec<ApiWorkspace>>(WORKSPACES_SETTING)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = app.update(Message::SwitchWorkspace(second_id));
+
+        assert_eq!(app.workspace.id, second_id);
+        assert_eq!(
+            storage
+                .borrow()
+                .get_setting::<Uuid>(ACTIVE_WORKSPACE_SETTING)
+                .unwrap(),
+            Some(second_id)
+        );
+    }
+
+    #[test]
+    fn importing_workspace_keeps_existing_globals_and_localizes_imported_globals() {
+        let storage = Rc::new(RefCell::new(
+            Storage::in_memory().expect("open in-memory DB"),
+        ));
+        let mut current = ApiWorkspace::new("Current");
+        current
+            .variables
+            .push(Variable::new("host", "https://local.example"));
+        current.add_collection("Local APIs");
+        let current_id = current.id;
+        let mut app = App::new(storage, vec![current], current_id, Vec::new());
+
+        let mut imported = ApiWorkspace::new("Imported");
+        imported
+            .variables
+            .push(Variable::new("host", "https://remote.example"));
+        let collection_id = imported.add_collection("Remote APIs");
+        let request_id = imported
+            .find_collection_mut(collection_id)
+            .expect("collection exists")
+            .add_request(None, "List users")
+            .expect("request created");
+        imported
+            .find_request_mut(request_id)
+            .expect("request exists")
+            .url = "{{host}}/users".to_owned();
+        let old_collection_id = collection_id;
+        let old_request_id = request_id;
+
+        app.import_package(ExportContent::Workspace(imported))
+            .expect("workspace import succeeds");
+
+        assert_eq!(app.workspace.variables[0].value, "https://local.example");
+        let imported_collection = app
+            .workspace
+            .collections
+            .iter()
+            .find(|item| item.name == "Remote APIs")
+            .expect("imported collection exists");
+        assert_ne!(imported_collection.id, old_collection_id);
+        assert_eq!(
+            imported_collection.variables[0].value,
+            "https://remote.example"
+        );
+        let CollectionEntry::Request(imported_request) = &imported_collection.entries[0] else {
+            panic!("imported request is present at collection root");
+        };
+        assert_ne!(imported_request.id, old_request_id);
+        assert_eq!(imported_request.url, "{{host}}/users");
+    }
+}

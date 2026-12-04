@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "id": "a58f0ce7-44cd-4b2e-9c67-829b3926b1f7",
+  "name": "JSON request example",
+  "description": "Sends typed text as JSON to a user-configured endpoint.",
+  "category": "HTTP",
+  "enabled": false,
+  "trigger": {
+    "type": "manual",
+    "config": {}
+  },
+  "input": {
+    "type": "text_file",
+    "config": {}
+  },
+  "preprocessing": [],
+  "execution": {
+    "type": "http_request",
+    "config": {
+      "method": "POST",
+      "url": "https://example.invalid/api/echo",
+      "headers": [],
+      "query": [],
+      "body": {
+        "type": "json",
+        "value": {
+          "text": "{{input.text}}",
+          "execution_id": "{{execution.id}}"
+        }
+      },
+      "timeout_ms": 30000
+    }
+  },
+  "response": {
+    "type": "auto",
+    "config": {}
+  },
+  "outputs": [
+    {
+      "type": "show_result",
+      "config": {}
+    }
+  ],
+  "ui": {
+    "show_overlay": false,
+    "close_after_success": false
+  },
+  "platform": {}
+}
