@@ -63,7 +63,7 @@ pub fn forward_existing(
         if response != "ok" {
             return Err("The running Thandy instance did not accept the command.".to_owned());
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -124,7 +124,7 @@ pub fn start_server(path: &Path) -> Result<(), String> {
                 }
             })
             .map_err(|error| error.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(unix))]
     {

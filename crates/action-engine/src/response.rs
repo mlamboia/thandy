@@ -10,6 +10,14 @@ pub enum ResponseBody {
 }
 
 impl ResponseBody {
+    pub fn bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Json(value) => serde_json::to_vec_pretty(value).unwrap_or_default(),
+            Self::Text(value) => value.as_bytes().to_vec(),
+            Self::Binary(bytes) => bytes.clone(),
+        }
+    }
+
     pub fn display_text(&self) -> String {
         match self {
             Self::Json(value) => serde_json::to_string_pretty(value)

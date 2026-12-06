@@ -1,11 +1,15 @@
 mod export;
+mod json_tree;
 mod model;
 mod variables;
 
-pub use export::{ExportContent, ExportPackage, decrypt_export, encrypt_export};
+pub use export::{
+    ExportContent, ExportPackage, decrypt_bytes, decrypt_export, encrypt_bytes, encrypt_export,
+};
+pub use json_tree::{JsonKind, JsonRow, flatten, pointer_for};
 pub use model::{
-    ApiBody, ApiCollection, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace, AuthConfig,
-    CollectionEntry, KeyValue, MultipartField, Variable,
+    ApiBody, ApiCollection, ApiEnvironment, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace,
+    AuthConfig, CollectionEntry, KeyValue, MultipartField, Variable,
 };
 pub use variables::{VariableError, effective_variables, resolve_variables};
 
@@ -128,7 +132,8 @@ impl ApiRequest {
                 "query": query,
                 "body": body,
                 "timeout_ms": self.timeout_ms,
-                "max_response_bytes": self.max_response_bytes
+                "max_response_bytes": self.max_response_bytes,
+                "follow_redirects": self.follow_redirects
             }),
         };
         action.response = ProviderConfig {

@@ -26,6 +26,8 @@ pub(super) struct HttpRequestConfig {
     #[serde(default)]
     body: RequestBody,
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    follow_redirects: Option<bool>,
     pub(super) max_response_bytes: Option<usize>,
 }
 
@@ -91,6 +93,7 @@ impl Default for HttpRequestConfig {
             query: Vec::new(),
             body: RequestBody::None,
             timeout_ms: None,
+            follow_redirects: None,
             max_response_bytes: None,
         }
     }
@@ -113,6 +116,16 @@ pub(super) async fn build(
     let method = Method::from_bytes(config.method.trim().as_bytes())
         .map_err(|error| RequestError::InvalidMethod(error.to_string()))?;
     let url = resolve_template(&config.url, input)?;
+    let isolated_client;
+    let client = if config.follow_redirects == Some(false) {
+        isolated_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("Thandy/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        &isolated_client
+    } else {
+        client
+    };
     let mut request = client.request(method, url);
 
     for header in config.headers {
@@ -298,19 +311,45 @@ pub(super) fn resolve_template(
         if name.is_empty() {
             return Err(RequestError::EmptyVariable);
         }
-        let value = input
-            .values
-            .get(name)
-            .ok_or_else(|| RequestError::MissingVariable(name.to_owned()))?;
-        let rendered = match value {
-            Value::String(value) => value.clone(),
-            value => serde_json::to_string(value)?,
+        let rendered = if let Some(value) = input.values.get(name) {
+            match value {
+                Value::String(value) => value.clone(),
+                value => serde_json::to_string(value)?,
+            }
+        } else {
+            dynamic_value(name)?.ok_or_else(|| RequestError::MissingVariable(name.to_owned()))?
         };
         result.push_str(&rendered);
         remainder = &after_start[end + 2..];
     }
     result.push_str(remainder);
     Ok(result)
+}
+
+fn dynamic_value(name: &str) -> Result<Option<String>, RequestError> {
+    let value = match name {
+        "timestamp" => chrono::Utc::now().timestamp().to_string(),
+        "timestamp.iso" | "datetime" => chrono::Utc::now().to_rfc3339(),
+        "date" => chrono::Utc::now().format("%Y-%m-%d").to_string(),
+        "time" => chrono::Utc::now().format("%H:%M:%S").to_string(),
+        "uuid" | "random.uuid" => Uuid::new_v4().to_string(),
+        "os" => std::env::consts::OS.to_owned(),
+        "arch" => std::env::consts::ARCH.to_owned(),
+        "random.int" => {
+            let bytes = Uuid::new_v4().into_bytes();
+            let value = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"));
+            (value % 1_000_001).to_string()
+        }
+        _ if name.starts_with("env.") => {
+            let key = &name[4..];
+            if key.is_empty() {
+                return Err(RequestError::EmptyVariable);
+            }
+            std::env::var(key).map_err(|_| RequestError::MissingEnvironment(key.to_owned()))?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
 }
 
 fn resolve_json_templates(value: Value, input: &ExecutionInput) -> Result<Value, RequestError> {
@@ -346,6 +385,8 @@ pub enum RequestError {
     ZeroTimeout,
     #[error("template variable '{0}' was not provided")]
     MissingVariable(String),
+    #[error("environment variable '{0}' is not set")]
+    MissingEnvironment(String),
     #[error("template contains an empty variable name")]
     EmptyVariable,
     #[error("template contains an unclosed variable")]
@@ -360,4 +401,6 @@ pub enum RequestError {
     },
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Client(#[from] reqwest::Error),
 }

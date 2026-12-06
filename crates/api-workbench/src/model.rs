@@ -8,6 +8,10 @@ pub struct ApiWorkspace {
     #[serde(default)]
     pub variables: Vec<Variable>,
     #[serde(default)]
+    pub environments: Vec<ApiEnvironment>,
+    #[serde(default)]
+    pub active_environment: Option<Uuid>,
+    #[serde(default)]
     pub collections: Vec<ApiCollection>,
 }
 
@@ -17,8 +21,30 @@ impl ApiWorkspace {
             id: Uuid::new_v4(),
             name: name.into(),
             variables: Vec::new(),
+            environments: Vec::new(),
+            active_environment: None,
             collections: Vec::new(),
         }
+    }
+
+    pub fn add_environment(&mut self, name: impl Into<String>) -> Uuid {
+        let environment = ApiEnvironment::new(name);
+        let id = environment.id;
+        self.environments.push(environment);
+        self.active_environment.get_or_insert(id);
+        id
+    }
+
+    pub fn find_environment(&self, id: Uuid) -> Option<&ApiEnvironment> {
+        self.environments
+            .iter()
+            .find(|environment| environment.id == id)
+    }
+
+    pub fn find_environment_mut(&mut self, id: Uuid) -> Option<&mut ApiEnvironment> {
+        self.environments
+            .iter_mut()
+            .find(|environment| environment.id == id)
     }
 
     pub fn add_collection(&mut self, name: impl Into<String>) -> Uuid {
@@ -116,6 +142,24 @@ impl ApiWorkspace {
         };
         entries.push(CollectionEntry::Request(request));
         true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiEnvironment {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub variables: Vec<Variable>,
+}
+
+impl ApiEnvironment {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            variables: Vec::new(),
+        }
     }
 }
 
@@ -320,6 +364,8 @@ pub struct ApiRequest {
     pub response_kind: String,
     #[serde(default)]
     pub json_pointer: Option<String>,
+    #[serde(default = "default_true")]
+    pub follow_redirects: bool,
 }
 
 impl ApiRequest {
@@ -339,6 +385,7 @@ impl ApiRequest {
             max_response_bytes: default_response_limit(),
             response_kind: default_response_kind(),
             json_pointer: None,
+            follow_redirects: true,
         }
     }
 }
@@ -487,6 +534,10 @@ fn take_request(entries: &mut Vec<CollectionEntry>, id: Uuid) -> Option<Box<ApiR
 }
 
 fn default_enabled() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 

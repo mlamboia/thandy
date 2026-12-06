@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Thandy
+Comment=Local API workbench, shortcuts and clipboard history
+Exec=thandy-desktop
+Icon=thandy
+Terminal=false
+Categories=Development;Utility;
+Keywords=api;http;rest;clipboard;webhook;
+StartupWMClass=thandy-desktop

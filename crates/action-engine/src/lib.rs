@@ -1,3 +1,5 @@
+mod output;
+mod preprocess;
 mod request;
 mod response;
 
@@ -11,6 +13,8 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use output::{OutputAction, OutputError, plan_outputs};
+pub use preprocess::PreprocessError;
 pub use request::{HttpHeader, HttpParameter, MultipartField, MultipartValueKind, RequestBody};
 pub use response::ResponseBody;
 
@@ -76,6 +80,11 @@ impl ActionEngine {
             }
         };
 
+        self.emit(execution_id, action_id, ExecutionState::Preprocessing);
+        if let Err(error) = preprocess::apply(&action.preprocessing, &mut input) {
+            self.emit(execution_id, action_id, ExecutionState::Failed);
+            return Err(error.into());
+        }
         self.emit(execution_id, action_id, ExecutionState::Executing);
         let result = tokio::select! {
             _ = cancellation.cancelled() => Err(EngineError::Cancelled),
@@ -105,6 +114,7 @@ impl ActionEngine {
                     action_id,
                     status,
                     headers,
+                    content_type,
                     body,
                 })
             }
@@ -191,6 +201,7 @@ pub struct ExecutionResult {
     pub action_id: Uuid,
     pub status: u16,
     pub headers: BTreeMap<String, String>,
+    pub content_type: String,
     pub body: ResponseBody,
 }
 
@@ -206,6 +217,8 @@ pub enum EngineError {
     Request(#[from] request::RequestError),
     #[error(transparent)]
     Response(#[from] response::ResponseError),
+    #[error(transparent)]
+    Preprocess(#[from] PreprocessError),
     #[error("execution was cancelled")]
     Cancelled,
     #[error("execution concurrency controller was closed")]
@@ -338,5 +351,48 @@ mod tests {
             "Say hello"
         );
         assert!(request::resolve_template("{{missing.value}}", &input).is_err());
+    }
+
+    #[test]
+    fn template_resolution_expands_dynamic_values() {
+        let input = ExecutionInput::default();
+        let timestamp = request::resolve_template("{{timestamp}}", &input).expect("timestamp");
+        assert!(timestamp.parse::<i64>().is_ok());
+        let iso = request::resolve_template("{{timestamp.iso}}", &input).expect("iso timestamp");
+        assert!(chrono::DateTime::parse_from_rfc3339(&iso).is_ok());
+        let uuid = request::resolve_template("{{uuid}}", &input).expect("uuid");
+        assert!(Uuid::parse_str(&uuid).is_ok());
+        assert_eq!(
+            request::resolve_template("{{os}}/{{arch}}", &input).expect("platform"),
+            format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+        );
+        let name = "THANDY_DYNAMIC_TEST_VALUE";
+        // SAFETY: this test is the only user of this uniquely named variable.
+        unsafe { std::env::set_var(name, "present") };
+        assert_eq!(
+            request::resolve_template("{{env.THANDY_DYNAMIC_TEST_VALUE}}", &input)
+                .expect("environment"),
+            "present"
+        );
+        assert!(request::resolve_template("{{env.THANDY_MISSING_TEST_VALUE}}", &input).is_err());
+    }
+
+    #[test]
+    fn preprocessing_is_applied_before_http_execution() {
+        use thandy_action_core::ProviderConfig;
+
+        let mut action = ActionDefinition::new("Preprocessed");
+        action.execution.config = serde_json::json!({
+            "method": "POST",
+            "url": "http://127.0.0.1:9/never",
+            "body": {"type": "json", "value": {"text": "{{input.text}}"}}
+        });
+        action.preprocessing = vec![
+            ProviderConfig::new("trim"),
+            ProviderConfig::new("uppercase"),
+        ];
+        let mut input = ExecutionInput::default().with_text("  hello  ");
+        preprocess::apply(&action.preprocessing, &mut input).expect("preprocess");
+        assert_eq!(input.values["input.text"], "HELLO");
     }
 }

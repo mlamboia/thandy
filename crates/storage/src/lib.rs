@@ -1,11 +1,59 @@
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thandy_action_core::{ActionDefinition, ValidationError};
 use thiserror::Error;
 
-const DATABASE_SCHEMA_VERSION: i64 = 1;
+/// Each entry upgrades the database by exactly one version. Never edit an entry
+/// that has shipped: append a new migration instead.
+const MIGRATIONS: &[&str] = &[
+    // v1
+    "CREATE TABLE actions (
+         id TEXT PRIMARY KEY NOT NULL,
+         name TEXT NOT NULL,
+         enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+         document TEXT NOT NULL,
+         updated_at INTEGER NOT NULL
+     );
+     CREATE TABLE settings (
+         key TEXT PRIMARY KEY NOT NULL,
+         value TEXT NOT NULL
+     );",
+    // v2
+    "CREATE TABLE executions (
+         id TEXT PRIMARY KEY NOT NULL,
+         action_id TEXT NOT NULL,
+         action_name TEXT NOT NULL,
+         request_summary TEXT NOT NULL DEFAULT '',
+         state TEXT NOT NULL,
+         status INTEGER,
+         started_at INTEGER NOT NULL,
+         duration_ms INTEGER NOT NULL,
+         response_bytes INTEGER NOT NULL DEFAULT 0,
+         error TEXT
+     );
+     CREATE INDEX executions_started_at ON executions (started_at DESC);
+     CREATE INDEX executions_action_id ON executions (action_id);",
+];
+
+const DATABASE_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionRecord {
+    pub id: String,
+    pub action_id: String,
+    pub action_name: String,
+    #[serde(default)]
+    pub request_summary: String,
+    pub state: String,
+    pub status: Option<u16>,
+    pub started_at: i64,
+    pub duration_ms: i64,
+    pub response_bytes: i64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
 
 pub struct Storage {
     connection: Connection,
@@ -29,6 +77,12 @@ impl Storage {
         )?;
         migrate(&connection)?;
         Ok(Self { connection })
+    }
+
+    pub fn schema_version(&self) -> Result<i64, StorageError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
     pub fn save_action(&mut self, action: &ActionDefinition) -> Result<(), StorageError> {
@@ -87,6 +141,92 @@ impl Storage {
             .map(|value| serde_json::from_str(&value).map_err(StorageError::from))
             .transpose()
     }
+
+    pub fn record_execution(&mut self, record: &ExecutionRecord) -> Result<(), StorageError> {
+        self.connection.execute(
+            "INSERT INTO executions (
+                 id, action_id, action_name, request_summary, state, status,
+                 started_at, duration_ms, response_bytes, error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                 state = excluded.state,
+                 status = excluded.status,
+                 duration_ms = excluded.duration_ms,
+                 response_bytes = excluded.response_bytes,
+                 error = excluded.error",
+            params![
+                record.id,
+                record.action_id,
+                record.action_name,
+                record.request_summary,
+                record.state,
+                record.status,
+                record.started_at,
+                record.duration_ms,
+                record.response_bytes,
+                record.error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_executions(&self, limit: usize) -> Result<Vec<ExecutionRecord>, StorageError> {
+        let limit = limit.clamp(1, 5_000) as i64;
+        let mut statement = self.connection.prepare(
+            "SELECT id, action_id, action_name, request_summary, state, status,
+                    started_at, duration_ms, response_bytes, error
+             FROM executions
+             ORDER BY started_at DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            Ok(ExecutionRecord {
+                id: row.get(0)?,
+                action_id: row.get(1)?,
+                action_name: row.get(2)?,
+                request_summary: row.get(3)?,
+                state: row.get(4)?,
+                status: row.get(5)?,
+                started_at: row.get(6)?,
+                duration_ms: row.get(7)?,
+                response_bytes: row.get(8)?,
+                error: row.get(9)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for record in rows {
+            records.push(record?);
+        }
+        Ok(records)
+    }
+
+    pub fn clear_executions(&mut self) -> Result<usize, StorageError> {
+        Ok(self.connection.execute("DELETE FROM executions", [])?)
+    }
+
+    /// Keeps the most recent `keep` records and returns how many were removed.
+    pub fn prune_executions(&mut self, keep: usize) -> Result<usize, StorageError> {
+        let keep = keep.max(1) as i64;
+        Ok(self.connection.execute(
+            "DELETE FROM executions
+             WHERE id NOT IN (
+                 SELECT id FROM executions ORDER BY started_at DESC, rowid DESC LIMIT ?1
+             )",
+            [keep],
+        )?)
+    }
+
+    /// Creates a consistent SQLite backup without modifying the live database.
+    /// The destination must not exist yet.
+    pub fn backup_to(&self, path: impl AsRef<Path>) -> Result<(), StorageError> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Err(StorageError::BackupExists(path.to_path_buf()));
+        }
+        self.connection
+            .execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
+        Ok(())
+    }
 }
 
 fn migrate(connection: &Connection) -> Result<(), StorageError> {
@@ -97,24 +237,16 @@ fn migrate(connection: &Connection) -> Result<(), StorageError> {
             supported: DATABASE_SCHEMA_VERSION,
         });
     }
-    if current_version == 0 {
-        let transaction = connection.unchecked_transaction()?;
-        transaction.execute_batch(
-            "CREATE TABLE actions (
-                 id TEXT PRIMARY KEY NOT NULL,
-                 name TEXT NOT NULL,
-                 enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-                 document TEXT NOT NULL,
-                 updated_at INTEGER NOT NULL
-             );
-             CREATE TABLE settings (
-                 key TEXT PRIMARY KEY NOT NULL,
-                 value TEXT NOT NULL
-             );
-             PRAGMA user_version = 1;",
-        )?;
-        transaction.commit()?;
+    if current_version == DATABASE_SCHEMA_VERSION {
+        return Ok(());
     }
+
+    let transaction = connection.unchecked_transaction()?;
+    for version in current_version..DATABASE_SCHEMA_VERSION {
+        transaction.execute_batch(MIGRATIONS[version as usize])?;
+        transaction.pragma_update(None, "user_version", version + 1)?;
+    }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -128,12 +260,39 @@ pub enum StorageError {
     Validation(#[from] ValidationError),
     #[error("database schema version {found} is newer than supported version {supported}")]
     DatabaseTooNew { found: i64, supported: i64 },
+    #[error("backup destination already exists: {0}")]
+    BackupExists(std::path::PathBuf),
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
     use thandy_action_core::ActionDefinition;
+
+    fn unique_temp_path(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!("thandy-storage-{name}-{nanos}.sqlite3"))
+    }
+
+    fn record(index: usize) -> ExecutionRecord {
+        ExecutionRecord {
+            id: format!("execution-{index}"),
+            action_id: "action-1".to_owned(),
+            action_name: "Summarize".to_owned(),
+            request_summary: "POST https://example.test".to_owned(),
+            state: "COMPLETED".to_owned(),
+            status: Some(200),
+            started_at: 1_700_000_000 + index as i64,
+            duration_ms: 42,
+            response_bytes: 12,
+            error: None,
+        }
+    }
 
     #[test]
     fn actions_persist_and_update_by_id() {
@@ -159,5 +318,81 @@ mod tests {
             .get_setting::<u32>("clipboard.limit")
             .expect("read setting");
         assert_eq!(value, Some(40));
+    }
+
+    #[test]
+    fn executions_are_ordered_pruned_and_cleared() {
+        let mut storage = Storage::in_memory().expect("open storage");
+        assert_eq!(storage.schema_version().expect("version"), 2);
+        for index in 0..5 {
+            storage.record_execution(&record(index)).expect("record");
+        }
+        let records = storage.list_executions(3).expect("list");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].id, "execution-4");
+
+        assert_eq!(storage.prune_executions(2).expect("prune"), 3);
+        assert_eq!(storage.list_executions(10).expect("list").len(), 2);
+        assert_eq!(storage.clear_executions().expect("clear"), 2);
+        assert!(storage.list_executions(10).expect("list").is_empty());
+    }
+
+    #[test]
+    fn version_one_databases_upgrade_without_losing_settings() {
+        let path = unique_temp_path("migration");
+        {
+            let connection = Connection::open(&path).expect("create v1 database");
+            connection
+                .execute_batch(
+                    "CREATE TABLE actions (
+                         id TEXT PRIMARY KEY NOT NULL,
+                         name TEXT NOT NULL,
+                         enabled INTEGER NOT NULL,
+                         document TEXT NOT NULL,
+                         updated_at INTEGER NOT NULL
+                     );
+                     CREATE TABLE settings (
+                         key TEXT PRIMARY KEY NOT NULL,
+                         value TEXT NOT NULL
+                     );
+                     INSERT INTO settings (key, value) VALUES ('legacy', '\"kept\"');
+                     PRAGMA user_version = 1;",
+                )
+                .expect("seed v1 schema");
+        }
+
+        let storage = Storage::open(&path).expect("migrate database");
+        assert_eq!(storage.schema_version().expect("version"), 2);
+        assert_eq!(
+            storage
+                .get_setting::<String>("legacy")
+                .expect("read legacy setting"),
+            Some("kept".to_owned())
+        );
+        assert!(storage.list_executions(10).expect("new table").is_empty());
+
+        drop(storage);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn backups_are_created_once_and_remain_readable() {
+        let mut storage = Storage::in_memory().expect("open storage");
+        storage.record_execution(&record(1)).expect("record");
+        let backup = unique_temp_path("backup");
+        storage.backup_to(&backup).expect("backup");
+        assert!(backup.exists());
+        assert!(matches!(
+            storage.backup_to(&backup),
+            Err(StorageError::BackupExists(_))
+        ));
+
+        let restored = Storage::open(&backup).expect("open backup");
+        assert_eq!(restored.list_executions(10).expect("read backup").len(), 1);
+        drop(restored);
+        drop(storage);
+        let _ = std::fs::remove_file(&backup);
     }
 }

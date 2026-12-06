@@ -94,6 +94,48 @@ pub fn decrypt_export(encrypted: &[u8], passphrase: &str) -> Result<ExportPackag
     Ok(package)
 }
 
+/// Encrypt arbitrary local data (for example the secret vault) with the same
+/// passphrase envelope used by exports. The envelope is authenticated and
+/// bounded to 64 MiB.
+pub fn encrypt_bytes(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>, ExportError> {
+    if passphrase.is_empty() {
+        return Err(ExportError::PassphraseRequired);
+    }
+    if plaintext.len() > MAX_EXPORT_BYTES {
+        return Err(ExportError::ExportTooLarge);
+    }
+    let recipient = age::scrypt::Recipient::new(SecretString::from(passphrase.to_owned()));
+    encrypt_with_recipient(plaintext, &recipient)
+}
+
+pub fn decrypt_bytes(encrypted: &[u8], passphrase: &str) -> Result<Vec<u8>, ExportError> {
+    if passphrase.is_empty() {
+        return Err(ExportError::PassphraseRequired);
+    }
+    if encrypted.len() > MAX_EXPORT_BYTES || !encrypted.starts_with(FILE_MAGIC) {
+        return Err(ExportError::NotAThandyExport);
+    }
+    let payload = &encrypted[FILE_MAGIC.len()..];
+    let decryptor =
+        age::Decryptor::new(payload).map_err(|_| ExportError::DamagedOrWrongPassphrase)?;
+    if !decryptor.is_scrypt() {
+        return Err(ExportError::UnsupportedEncryption);
+    }
+    let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
+    let reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|_| ExportError::DamagedOrWrongPassphrase)?;
+    let mut plaintext = Vec::new();
+    reader
+        .take(MAX_PLAINTEXT_BYTES + 1)
+        .read_to_end(&mut plaintext)
+        .map_err(|_| ExportError::DamagedOrWrongPassphrase)?;
+    if plaintext.len() > MAX_EXPORT_BYTES {
+        return Err(ExportError::ExportTooLarge);
+    }
+    Ok(plaintext)
+}
+
 fn encrypt_with_recipient(
     plaintext: &[u8],
     recipient: &impl age::Recipient,
@@ -188,6 +230,28 @@ mod tests {
                 ""
             ),
             Err(ExportError::PassphraseRequired)
+        ));
+    }
+
+    #[test]
+    fn generic_encryption_round_trips_and_rejects_wrong_keys() {
+        let encrypted = encrypt_bytes(b"api_key=secret", "vault-key").expect("encrypt vault");
+        assert!(
+            !encrypted
+                .windows(12)
+                .any(|window| window == b"api_key=secr")
+        );
+        assert_eq!(
+            decrypt_bytes(&encrypted, "vault-key").expect("decrypt vault"),
+            b"api_key=secret"
+        );
+        assert!(matches!(
+            decrypt_bytes(&encrypted, "wrong-key"),
+            Err(ExportError::DamagedOrWrongPassphrase)
+        ));
+        assert!(matches!(
+            decrypt_bytes(b"plain", "vault-key"),
+            Err(ExportError::NotAThandyExport)
         ));
     }
 }

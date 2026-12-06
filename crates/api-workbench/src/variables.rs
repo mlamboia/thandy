@@ -18,6 +18,12 @@ pub fn effective_variables(
         .ok_or(VariableError::CollectionNotFound)?;
     let mut values = BTreeMap::new();
     apply_scope(&mut values, &workspace.variables, "global")?;
+    if let Some(environment) = workspace
+        .active_environment
+        .and_then(|id| workspace.find_environment(id))
+    {
+        apply_scope(&mut values, &environment.variables, "environment")?;
+    }
     apply_scope(&mut values, &collection.variables, "collection")?;
 
     let mut entries = &collection.entries;
@@ -90,13 +96,38 @@ fn resolve_one(
         chain.push_str(name);
         return Err(VariableError::Cycle(chain));
     }
-    let value = values
-        .get(name)
-        .ok_or_else(|| VariableError::MissingVariable(name.to_owned()))?;
+    let Some(value) = values.get(name) else {
+        if is_runtime_token(name) {
+            return Ok(format!("{{{{{name}}}}}"));
+        }
+        return Err(VariableError::MissingVariable(name.to_owned()));
+    };
     stack.push(name.to_owned());
     let resolved = expand(value, values, stack);
     stack.pop();
     resolved
+}
+
+/// Runtime tokens are resolved by the action engine after scoped variables are
+/// flattened. They are allowed in variable values but are not part of the
+/// workspace symbol table.
+pub fn is_runtime_token(name: &str) -> bool {
+    matches!(
+        name,
+        "timestamp"
+            | "timestamp.iso"
+            | "datetime"
+            | "date"
+            | "time"
+            | "uuid"
+            | "os"
+            | "arch"
+            | "execution.id"
+            | "random.uuid"
+            | "random.int"
+    ) || ["input.", "selected.", "clipboard.", "secret.", "env."]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 fn expand(
@@ -211,5 +242,56 @@ mod tests {
             )])),
             Err(VariableError::MissingVariable("not_defined".to_owned()))
         );
+    }
+
+    #[test]
+    fn active_environment_overrides_globals_but_not_collections() {
+        let mut workspace = ApiWorkspace::new("Test");
+        workspace.variables.push(Variable::new("host", "global"));
+        let environment_id = workspace.add_environment("Production");
+        workspace
+            .find_environment_mut(environment_id)
+            .expect("environment")
+            .variables
+            .push(Variable::new("host", "production"));
+        let collection_id = workspace.add_collection("Users");
+        let request_id = workspace
+            .find_collection_mut(collection_id)
+            .expect("collection")
+            .add_request(None, "List")
+            .expect("request");
+
+        let resolved = effective_variables(&workspace, collection_id, &[], request_id)
+            .expect("resolve environment");
+        assert_eq!(resolved["host"], "production");
+
+        workspace
+            .find_collection_mut(collection_id)
+            .expect("collection")
+            .variables
+            .push(Variable::new("host", "collection"));
+        let resolved = effective_variables(&workspace, collection_id, &[], request_id)
+            .expect("resolve collection override");
+        assert_eq!(resolved["host"], "collection");
+    }
+
+    #[test]
+    fn runtime_tokens_survive_variable_resolution() {
+        let values = BTreeMap::from([
+            (
+                "body".to_owned(),
+                r#"{"at":"{{timestamp.iso}}","name":"{{input.text}}","key":"{{secret.api_key}}"}"#
+                    .to_owned(),
+            ),
+            ("host".to_owned(), "{{env.THANDY_HOST}}".to_owned()),
+        ]);
+        let resolved = resolve_variables(&values).expect("resolve runtime tokens");
+        assert_eq!(
+            resolved["body"],
+            r#"{"at":"{{timestamp.iso}}","name":"{{input.text}}","key":"{{secret.api_key}}"}"#
+        );
+        assert_eq!(resolved["host"], "{{env.THANDY_HOST}}");
+        assert!(is_runtime_token("clipboard.text"));
+        assert!(!is_runtime_token("not_defined"));
     }
 }

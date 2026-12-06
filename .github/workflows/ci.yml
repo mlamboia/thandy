@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev \
+            libxcursor-dev libxrandr-dev libxinerama-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> ${{ runner.temp }}/target-thandy"
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target-thandy
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target-thandy
+
+      - name: Tests
+        run: cargo test --workspace
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target-thandy
+
+      - name: Capability audit
+        run: python3 scripts/spec_audit.py
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target-thandy
+
+  package:
+    runs-on: ubuntu-latest
+    needs: linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev \
+            libxcursor-dev libxrandr-dev libxinerama-dev pkg-config
+      - name: Build archive
+        run: ./scripts/package-linux.sh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target-thandy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thandy-linux
+          path: dist/*.tar.gz
