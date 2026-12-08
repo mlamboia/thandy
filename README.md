@@ -40,9 +40,9 @@ cargo build --release -p thandy-desktop
 
 The SQLite database is created in the operating system's application data directory. On Linux this follows the XDG data directory conventions. Saved workspace values are stored in that local database; encrypted exports protect files when they are shared or moved. The database schema is versioned and Settings can write a consistent local backup.
 
-Run the full verification suite with `./scripts/verify.sh`, the repeated reviewer loop with `./scripts/review_cycles.sh 20`, and build a relocatable Linux archive with `./scripts/package-linux.sh`. See [docs/verification.md](docs/verification.md) for coverage and headless limitations.
+Run the full verification suite with `./scripts/verify.sh`, the repeated reviewer loop with `./scripts/review_cycles.sh 20`, and build a relocatable Linux archive with `./scripts/package-linux.sh`. Each reviewer cycle runs formatting, the whole test suite, a capability audit and a static reviewer; the results are recorded under `reports/`. See [docs/verification.md](docs/verification.md) for coverage and headless limitations.
 
-The current desktop crate enables Iced's X11 and Wayland backends with the software `tiny-skia` renderer. Linux is the validated target in this milestone. Windows and macOS need native build and runtime validation before being advertised as supported. There is no system tray icon, no localisation catalogue, and the UI is dark-only.
+The current desktop crate enables Iced's X11 and Wayland backends with the software `tiny-skia` renderer. Linux is the validated target in this milestone. Windows and macOS need native build and runtime validation before being advertised as supported. There is no system tray icon, no localisation catalogue, and the UI is dark-only. `scripts/smoke-gui.sh` validates real GUI startup and single-instance IPC when a display is available.
 
 ## Workspace crates
 

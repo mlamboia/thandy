@@ -124,6 +124,25 @@ pub fn filter_commands(query: &str) -> Vec<Command> {
     ranked.into_iter().map(|(_, _, command)| command).collect()
 }
 
+/// Moves the palette selection by `delta`, clamped to the available range.
+/// The palette deliberately does not wrap at the ends so keyboard focus stays
+/// visually stable.
+pub fn move_selection(current: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if delta.is_negative() {
+        current.saturating_sub(delta.unsigned_abs()).min(count - 1)
+    } else {
+        current.saturating_add(delta as usize).min(count - 1)
+    }
+}
+
+/// Returns the command under the current selection for a query.
+pub fn selected_command(query: &str, selection: usize) -> Option<Command> {
+    filter_commands(query).get(selection).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +158,31 @@ mod tests {
         assert!(results.len() >= 2);
         assert_eq!(results[0].action, PaletteAction::NewRequest);
         assert_eq!(results[1].action, PaletteAction::NewShortcut);
+    }
+
+    #[test]
+    fn selection_moves_without_wrapping_or_overflowing() {
+        assert_eq!(move_selection(0, -1, 3), 0);
+        assert_eq!(move_selection(0, 1, 3), 1);
+        assert_eq!(move_selection(2, 1, 3), 2);
+        assert_eq!(move_selection(1, 0, 3), 1);
+        assert_eq!(move_selection(5, 1, 3), 2);
+        assert_eq!(move_selection(1, -5, 3), 0);
+        assert_eq!(move_selection(4, 1, 0), 0);
+    }
+
+    #[test]
+    fn selected_command_is_bounded_by_filtered_results() {
+        assert_eq!(
+            selected_command("", 0).map(|command| command.action),
+            Some(PaletteAction::OpenApi)
+        );
+        assert_eq!(
+            selected_command("new", 1).map(|command| command.action),
+            Some(PaletteAction::NewShortcut)
+        );
+        assert!(selected_command("new", 99).is_none());
+        assert!(selected_command("nope-not-a-command", 0).is_none());
     }
 
     #[test]

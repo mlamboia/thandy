@@ -45,6 +45,8 @@ FILES = {
     "vault": read("crates/desktop/src/secret_vault.rs"),
     "outputs": read("crates/desktop/src/outputs.rs"),
     "perf": read("crates/action-engine/tests/perf.rs"),
+    "gui_smoke": read("scripts/smoke-gui.sh"),
+    "gui_smoke_log": read("reports/live-smoke.log"),
     "ci": read(".github/workflows/ci.yml"),
     "packaging": read("scripts/package-linux.sh"),
     "docs": read("docs/verification.md"),
@@ -274,6 +276,16 @@ def audit() -> list[Capability]:
         "No native build or runtime validation was performed.",
     )
     add(
+        "Live GUI and IPC smoke test",
+        "PASS"
+        if "toggle-clipboard-history" in f["gui_smoke"]
+        and "thandy.sock" in f["gui_smoke"]
+        and "PASS:" in f["gui_smoke_log"]
+        else "MISSING",
+        "real binary startup, SQLite creation and single-instance socket forwarding",
+        "Requires a display; the script skips cleanly on headless CI.",
+    )
+    add(
         "Performance smoke tests",
         "PASS"
         if "executes_sequential_loopback_requests_within_budget" in f["perf"]
@@ -287,6 +299,7 @@ def audit() -> list[Capability]:
         if "cargo clippy" in read("scripts/verify.sh")
         and (ROOT / "scripts/review_cycles.sh").exists()
         and (ROOT / "scripts/spec_audit.py").exists()
+        and (ROOT / "scripts/review.py").exists()
         else "MISSING",
         "fmt, clippy, tests, audit, review runner and package checks",
     )

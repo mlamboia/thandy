@@ -28,7 +28,9 @@ Coverage includes:
   preparation, JSON Pointer tree flattening and encrypted export/import.
 - storage: schema migration from v1, executions, pruning, settings and backup.
 - desktop: clipboard privacy filter, screenshot editor operations, WAV header
-  validation, palette ranking, output execution and secret-vault encryption.
+  validation, palette navigation, relative-time formatting, shortcut
+  preprocessing/output mapping, runtime clipboard/secret injection, output
+  execution, workspace persistence and secret-vault encryption.
 
 ## 3. Performance smoke tests
 
@@ -53,19 +55,39 @@ runtime limitation that prevented full validation.
 ./scripts/review_cycles.sh 20
 ```
 
-Each cycle runs formatting, the complete workspace test suite and the
-capability audit. Clippy runs every fifth cycle and on the final cycle. The log
-is written to `reports/review-cycles.log`.
+Each cycle runs formatting, the complete workspace test suite, the capability
+audit and `scripts/review.py`, an independent static reviewer that rejects
+unfinished markers, debug macros, unexpected MISSING capabilities, unsupported
+platform claims and missing headless-limitation documentation. Clippy runs
+every fifth cycle and on the final cycle. The console log is written to
+`reports/review-cycles.log` and the per-cycle reviewer table to
+`reports/review-cycles.md`.
 
-## Headless limitations
+## 6. Live GUI and IPC smoke test
 
-This repository was developed in a headless Linux environment. The following
-items compile and have unit coverage but were not visually or physically
-validated:
+```sh
+cargo build -p thandy-desktop
+./scripts/smoke-gui.sh
+```
 
-- XDG screenshot portal picker and annotation rendering on a live compositor.
-- Microphone capture with `pw-record`, `parecord` or `arecord`.
+The script starts the real binary with an isolated HOME/XDG data directory,
+waits for the single-instance Unix socket, verifies that SQLite was created,
+forwards a clipboard-window IPC command from a second process and stops the app.
+It skips cleanly when no `DISPLAY` or `WAYLAND_DISPLAY` is available. The
+milestone run validated GUI startup, database initialization and IPC forwarding
+on the available Linux session.
+
+## Remaining runtime limitations
+
+The following items compile and have unit coverage but were not visually or
+physically validated:
+
+- The XDG screenshot portal picker and annotation overlay on a live compositor;
+  only the pure editor operations and PNG output are covered by tests.
+- Microphone capture with `pw-record`, `parecord` or `arecord`; no live
+  microphone input was exercised.
 - Primary-selection and file-manager clipboard helpers (`wl-paste`, `xclip`,
-  `xsel`).
-- System tray/AppIndicator integration, which is not implemented.
-- Windows and macOS builds, which are not supported or advertised.
+  `xsel`) were not installed, so those capture paths were not exercised live.
+- System tray/AppIndicator integration is not implemented.
+- Internationalisation and a light theme are not implemented.
+- Windows and macOS builds are not supported or advertised.

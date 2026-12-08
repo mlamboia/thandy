@@ -2117,21 +2117,15 @@ impl App {
             }
             Message::PaletteUp => {
                 let count = palette::filter_commands(&self.palette_query).len();
-                if count > 0 {
-                    self.palette_selection =
-                        self.palette_selection.saturating_sub(1).min(count - 1);
-                }
+                self.palette_selection = palette::move_selection(self.palette_selection, -1, count);
             }
             Message::PaletteDown => {
                 let count = palette::filter_commands(&self.palette_query).len();
-                if count > 0 {
-                    self.palette_selection = (self.palette_selection + 1).min(count - 1);
-                }
+                self.palette_selection = palette::move_selection(self.palette_selection, 1, count);
             }
             Message::PaletteAccept => {
-                if let Some(command) = palette::filter_commands(&self.palette_query)
-                    .get(self.palette_selection)
-                    .copied()
+                if let Some(command) =
+                    palette::selected_command(&self.palette_query, self.palette_selection)
                 {
                     self.palette_open = false;
                     return Task::done(Message::PaletteCommand(command.action));
@@ -2862,33 +2856,16 @@ impl App {
             config: json!({"file_path": self.shortcut_file_path.clone()}),
         };
         action.execution = ProviderConfig::new("http_request");
-        let mut preprocessing = Vec::new();
-        if self.shortcut_preprocess_trim {
-            preprocessing.push(ProviderConfig::new("trim"));
-        }
-        if self.shortcut_preprocess_uppercase {
-            preprocessing.push(ProviderConfig::new("uppercase"));
-        }
-        if self.shortcut_preprocess_strip_html {
-            preprocessing.push(ProviderConfig::new("strip_html"));
-        }
-        if self.shortcut_preprocess_base64 {
-            preprocessing.push(ProviderConfig::new("base64_encode"));
-        }
+        let (preprocessing, outputs) = shortcut_pipeline(ShortcutPipelineOptions {
+            trim: self.shortcut_preprocess_trim,
+            uppercase: self.shortcut_preprocess_uppercase,
+            strip_html: self.shortcut_preprocess_strip_html,
+            base64: self.shortcut_preprocess_base64,
+            copy: self.shortcut_output_copy,
+            notify: self.shortcut_output_notify,
+            save_path: &self.shortcut_output_save,
+        });
         action.preprocessing = preprocessing;
-        let mut outputs = vec![ProviderConfig::new("show_result")];
-        if self.shortcut_output_copy {
-            outputs.push(ProviderConfig::new("copy_to_clipboard"));
-        }
-        if self.shortcut_output_notify {
-            outputs.push(ProviderConfig::new("notify"));
-        }
-        if !self.shortcut_output_save.trim().is_empty() {
-            outputs.push(ProviderConfig {
-                kind: "save_file".to_owned(),
-                config: json!({"path": self.shortcut_output_save.trim()}),
-            });
-        }
         action.outputs = outputs;
         action.platform.insert(
             "request_snapshot".to_owned(),
@@ -4596,14 +4573,14 @@ impl App {
     }
 
     fn run_request(&mut self) -> Task<Message> {
-        let launch_action = self.launch_action.take();
-        let shortcut_upload_files = std::mem::take(&mut self.shortcut_upload_files);
-        let shortcut_upload_text = self.shortcut_upload_text.take();
         if self.active_cancellation.is_some() {
             self.status =
                 "A request is already running. Cancel it before starting another.".to_owned();
             return Task::none();
         }
+        let launch_action = self.launch_action.take();
+        let shortcut_upload_files = std::mem::take(&mut self.shortcut_upload_files);
+        let shortcut_upload_text = self.shortcut_upload_text.take();
         let (collection_id, folder_path, request_id) =
             match find_request_path(&self.workspace, self.selection) {
                 Some(path) => path,
@@ -4638,6 +4615,22 @@ impl App {
             && let Some(shortcut) = self.actions.iter().find(|action| action.id == *action_id)
         {
             prepared.action.preprocessing = shortcut.preprocessing.clone();
+            if let Some(text) = &shortcut_upload_text {
+                let key = match shortcut.input.kind.as_str() {
+                    "selected_text" => "input.selected_text",
+                    "clipboard" => "input.clipboard",
+                    _ => "input.text",
+                };
+                prepared.input.values.insert(key.to_owned(), json!(text));
+            }
+            if shortcut.input.kind == "selected_file"
+                && let Some(path) = shortcut_upload_files.first()
+            {
+                prepared.input.values.insert(
+                    "input.selected_file".to_owned(),
+                    json!(path.to_string_lossy()),
+                );
+            }
         }
         if !shortcut_upload_files.is_empty() {
             attach_upload_files(
@@ -4735,12 +4728,8 @@ impl App {
         if let Some(text) = clipboard {
             input.values.insert(
                 "input.clipboard".to_owned(),
-                serde_json::Value::String(text.clone()),
+                serde_json::Value::String(text),
             );
-            input
-                .values
-                .entry("input.selected_text".to_owned())
-                .or_insert_with(|| serde_json::Value::String(text));
         }
         if let Some(vault) = &self.secret_vault {
             for (name, value) in vault.values() {
@@ -8418,6 +8407,50 @@ fn parse_key_values(text: &str) -> Vec<KeyValue> {
         .collect()
 }
 
+struct ShortcutPipelineOptions<'a> {
+    trim: bool,
+    uppercase: bool,
+    strip_html: bool,
+    base64: bool,
+    copy: bool,
+    notify: bool,
+    save_path: &'a str,
+}
+
+/// Builds the ordered preprocessing and output plan for a request shortcut.
+/// Keeping this pure makes the toggle-to-provider mapping directly testable.
+fn shortcut_pipeline(
+    options: ShortcutPipelineOptions<'_>,
+) -> (Vec<ProviderConfig>, Vec<ProviderConfig>) {
+    let mut preprocessing = Vec::new();
+    if options.trim {
+        preprocessing.push(ProviderConfig::new("trim"));
+    }
+    if options.uppercase {
+        preprocessing.push(ProviderConfig::new("uppercase"));
+    }
+    if options.strip_html {
+        preprocessing.push(ProviderConfig::new("strip_html"));
+    }
+    if options.base64 {
+        preprocessing.push(ProviderConfig::new("base64_encode"));
+    }
+    let mut outputs = vec![ProviderConfig::new("show_result")];
+    if options.copy {
+        outputs.push(ProviderConfig::new("copy_to_clipboard"));
+    }
+    if options.notify {
+        outputs.push(ProviderConfig::new("notify"));
+    }
+    if !options.save_path.trim().is_empty() {
+        outputs.push(ProviderConfig {
+            kind: "save_file".to_owned(),
+            config: json!({"path": options.save_path.trim()}),
+        });
+    }
+    (preprocessing, outputs)
+}
+
 fn format_key_values(values: &[KeyValue]) -> String {
     values
         .iter()
@@ -8937,7 +8970,10 @@ fn current_epoch_seconds() -> u64 {
 }
 
 fn format_relative_time(timestamp: i64) -> String {
-    let now = current_epoch_seconds() as i64;
+    format_relative_time_at(timestamp, current_epoch_seconds() as i64)
+}
+
+fn format_relative_time_at(timestamp: i64, now: i64) -> String {
     let delta = (now - timestamp).max(0);
     if delta < 60 {
         "just now".to_owned()
@@ -9470,5 +9506,99 @@ mod tests {
         };
         assert_ne!(imported_request.id, old_request_id);
         assert_eq!(imported_request.url, "{{host}}/users");
+    }
+
+    #[test]
+    fn relative_times_are_human_readable_and_clamp_future_values() {
+        let now = 1_700_000_000;
+        assert_eq!(format_relative_time_at(now - 5, now), "just now");
+        assert_eq!(format_relative_time_at(now - 120, now), "2 min ago");
+        assert_eq!(format_relative_time_at(now - 7_200, now), "2 h ago");
+        assert_eq!(format_relative_time_at(now - 172_800, now), "2 d ago");
+        assert_eq!(format_relative_time_at(now + 500, now), "just now");
+    }
+
+    #[test]
+    fn shortcut_toggles_map_to_ordered_preprocessing_and_outputs() {
+        let (preprocessing, outputs) = shortcut_pipeline(ShortcutPipelineOptions {
+            trim: true,
+            uppercase: true,
+            strip_html: true,
+            base64: true,
+            copy: true,
+            notify: true,
+            save_path: "  results/{action}.json  ",
+        });
+        assert_eq!(
+            preprocessing
+                .iter()
+                .map(|provider| provider.kind.as_str())
+                .collect::<Vec<_>>(),
+            vec!["trim", "uppercase", "strip_html", "base64_encode"]
+        );
+        assert_eq!(
+            outputs
+                .iter()
+                .map(|provider| provider.kind.as_str())
+                .collect::<Vec<_>>(),
+            vec!["show_result", "copy_to_clipboard", "notify", "save_file"]
+        );
+        assert_eq!(outputs[3].config["path"], "results/{action}.json");
+
+        let (preprocessing, outputs) = shortcut_pipeline(ShortcutPipelineOptions {
+            trim: false,
+            uppercase: false,
+            strip_html: false,
+            base64: false,
+            copy: false,
+            notify: false,
+            save_path: "   ",
+        });
+        assert!(preprocessing.is_empty());
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].kind, "show_result");
+    }
+
+    #[test]
+    fn runtime_input_values_include_clipboard_and_secrets_only_when_available() {
+        let temp = std::env::temp_dir().join(format!(
+            "thandy-runtime-{}-{}",
+            std::process::id(),
+            current_epoch_seconds()
+        ));
+        let storage = Rc::new(RefCell::new(
+            Storage::in_memory().expect("open in-memory DB"),
+        ));
+        let mut workspace = ApiWorkspace::new("Runtime");
+        workspace.add_collection("API");
+        let workspace_id = workspace.id;
+        let mut app = App::new(
+            storage,
+            vec![workspace],
+            workspace_id,
+            Vec::new(),
+            None,
+            false,
+            None,
+        );
+        app.secret_vault = None;
+        app.selected_clipboard_text = None;
+        app.clipboard_items.clear();
+
+        let mut empty = thandy_action_engine::ExecutionInput::default();
+        app.inject_runtime_inputs(&mut empty);
+        assert!(empty.values.is_empty());
+
+        app.selected_clipboard_text = Some("copied value".to_owned());
+        let mut vault = secret_vault::SecretVault::open(&temp).expect("open vault");
+        vault.set("api_key", "secret value").expect("store secret");
+        app.secret_vault = Some(vault);
+        let mut input = thandy_action_engine::ExecutionInput::default().with_text("prompt");
+        app.inject_runtime_inputs(&mut input);
+        assert_eq!(input.values["input.clipboard"], "copied value");
+        assert_eq!(input.values["input.text"], "prompt");
+        assert_eq!(input.values["secret.api_key"], "secret value");
+        assert!(!input.values.contains_key("input.selected_text"));
+        let _ = std::fs::remove_dir_all(temp);
     }
 }

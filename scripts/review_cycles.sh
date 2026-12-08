@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runs repeated reviewer cycles and records a compact, auditable log.
 #
-# Each cycle performs formatting, workspace tests and the capability audit.
-# Clippy runs every fifth cycle (and on the final one) to keep the loop fast
-# while still catching lint regressions early.
+# Each cycle performs formatting, workspace tests, the capability audit and an
+# independent static reviewer. Clippy runs every fifth cycle (and on the final
+# one) to keep the loop fast while still catching lint regressions early.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -46,6 +46,11 @@ for cycle in $(seq 1 "$CYCLES"); do
     fi
     if ! python3 scripts/spec_audit.py >>"$LOG" 2>&1; then
         printf 'FAIL (audit)\n' | tee -a "$LOG"
+        failures=$((failures + 1))
+        continue
+    fi
+    if ! python3 scripts/review.py --cycle "$cycle" --cycles "$CYCLES" >>"$LOG" 2>&1; then
+        printf 'FAIL (review)\n' | tee -a "$LOG"
         failures=$((failures + 1))
         continue
     fi

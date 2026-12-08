@@ -27,6 +27,13 @@ cargo test -p thandy-api-workbench json_tree::tests::flattens_large_documents_wi
 step "capability audit"
 python3 scripts/spec_audit.py
 
+step "static reviewer"
+python3 scripts/review.py --cycle 1 --cycles 1
+
+step "live GUI and IPC smoke test (skips without a display)"
+cargo build -p thandy-desktop
+./scripts/smoke-gui.sh
+
 if [[ "${THANDY_RELEASE_PERF:-0}" == "1" ]]; then
     step "release performance smoke test"
     cargo test --release -p thandy-action-engine --test perf

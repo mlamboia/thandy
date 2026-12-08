@@ -1,5 +1,5 @@
 THANDY REVIEW CYCLES
-started=2026-12-06T13:15:12Z cycles=20
+started=2026-12-08T15:14:14Z cycles=20
 
 cycle 01/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
@@ -33,12 +33,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.35s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.78s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.56s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.76s
 
 
 running 5 tests
@@ -48,7 +48,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 0 tests
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 
 running 0 tests
@@ -106,12 +106,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 1/20
+PASS · no findings
+PASS (11s)
 cycle 02/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -144,12 +148,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.39s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.87s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.70s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.50s
 
 
 running 5 tests
@@ -217,12 +221,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 2/20
+PASS · no findings
+PASS (7s)
 cycle 03/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -255,12 +263,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.44s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.73s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.54s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.58s
 
 
 running 5 tests
@@ -328,11 +336,15 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 3/20
+PASS · no findings
 PASS (10s)
 cycle 04/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
@@ -361,17 +373,17 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 1 test
 .
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.46s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.77s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.61s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.90s
 
 
 running 5 tests
@@ -439,12 +451,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 4/20
+PASS · no findings
+PASS (9s)
 cycle 05/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -472,17 +488,17 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 1 test
 .
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.45s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.91s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.76s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.56s
 
 
 running 5 tests
@@ -524,7 +540,7 @@ warning: use of deprecated method `iced_debug::iced_futures::futures::futures_ch
     |                                                                ^^^^^^^^
 
 warning: `iced_winit` (lib) generated 2 warnings
-    Finished `dev` profile [unoptimized] target(s) in 0.25s
+    Finished `dev` profile [unoptimized] target(s) in 0.24s
 THANDY CAPABILITY AUDIT
 =============================================================================
 PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
@@ -566,12 +582,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 5/20
+PASS · no findings
+PASS (8s)
 cycle 06/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -599,17 +619,17 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 1 test
 .
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.56s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.67s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.54s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.64s
 
 
 running 5 tests
@@ -677,11 +697,15 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 6/20
+PASS · no findings
 PASS (10s)
 cycle 07/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
@@ -710,128 +734,17 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 1 test
 .
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
-
-
-running 15 tests
-...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.52s
-
-
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.76s
-
-
-running 5 tests
-.....
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-THANDY CAPABILITY AUDIT
-=============================================================================
-PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
-PASS     Collections, folders and requests    nested folders, rename, duplicate, move, recursive delete
-PASS     Scoped variables                     workspace → collection → folder → request precedence and cycle detection
-PASS     Environments                         create, select, edit environment variables and preview precedence
-PASS     Dynamic variables                    timestamp/date/time, UUID, OS, arch, random, env.*, execution id
-PASS     Runtime input variables              input.text, clipboard, primary selection, selected file and secret.*
-                                              note: Selected text requires wl-paste, xclip or xsel on Linux.
-PASS     Shared HTTP engine                   connection pooling, bounded concurrency, cancellation, timeouts and size caps
-PASS     Preprocessing pipeline               trim, case, prepend/append, replace, truncate, base64, JSON pointer, HTML strip
-PASS     Output actions                       result view, clipboard, files with placeholders, notifications and chains
-PASS     Execution history                    SQLite records with state, status, duration, bytes and error; UI and clear action
-PASS     JSON tree and response filters       virtualized rows with escaped JSON Pointers and persisted response filters
-PARTIAL  Response format previews             pretty JSON/text, headers, binary size and image preview
-                                              note: No dedicated hex viewer or syntax colouring.
-PASS     cURL import                          parse cURL command into a request
-PARTIAL  Clipboard history                    search, favourites, configurable limit, pause and token privacy filter
-                                              note: Text-only history; images, files and rich content are not captured.
-PARTIAL  Screenshot capture and annotation    XDG portal capture, background presets, crop, blur, rectangle and arrow
-                                              note: Portal UI cannot be visually validated in this headless environment.
-PARTIAL  Audio recording                      external Linux recorder producing 16 kHz mono WAV for multipart upload
-                                              note: Requires a real audio session and one of the recorder binaries at runtime.
-PARTIAL  Global shortcuts                     global hotkey registration plus GNOME custom bindings and launchers
-                                              note: Deep GNOME integration; KDE, Windows and macOS are not validated.
-PASS     Command palette                      Ctrl+K palette with ranked search, navigation, sections and clipboard actions
-PARTIAL  Encrypted secret vault               age-encrypted local vault referenced as {{secret.NAME}}
-                                              note: The local vault key is protected by file permissions, not an OS keyring.
-PASS     Encrypted export/import              workspace, collection, folder, request and shortcuts with .thandy envelope
-PASS     SQLite persistence                   versioned migrations, typed settings, actions, executions and backup
-PASS     Local webhooks                       local HTTP endpoints, response editor, retention, history and optional tunnel
-PARTIAL  Background mode and single instance  background launch flag, single Unix socket instance and autostart
-                                              note: Unix-only IPC; no tray icon to restore or quit from the system tray.
-MISSING  System tray                          no tray dependency or StatusNotifierItem implementation
-                                              note: Platform-limited in this milestone: Iced has no native tray; needs AppIndicator.
-MISSING  Internationalisation                 interface strings are compiled in English
-                                              note: A locale catalogue and translated layouts are not implemented.
-MISSING  Light theme                          colour constants define a dark UI
-                                              note: Theme switching requires a design-token refactor.
-MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
-                                              note: No native build or runtime validation was performed.
-PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
-PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
-PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
-=============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (9s)
-cycle 08/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
-   --> vendor/iced_winit/src/lib.rs:562:55
-    |
-562 |         let event = if let Ok(event) = event_receiver.try_next() {
-    |                                                       ^^^^^^^^
-    |
-    = note: `#[warn(deprecated)]` on by default
-
-warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
-   --> vendor/iced_winit/src/lib.rs:281:64
-    |
-281 |                     task::Poll::Pending => match self.receiver.try_next() {
-    |                                                                ^^^^^^^^
-
-
-running 2 tests
-..
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 12 tests
-............
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-
-
-running 1 test
-.
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.60s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.21s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.75s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
 
 
 running 5 tests
@@ -899,13 +812,17 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (11s)
-cycle 09/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 7/20
+PASS · no findings
+PASS (8s)
+cycle 08/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
 562 |         let event = if let Ok(event) = event_receiver.try_next() {
@@ -940,9 +857,9 @@ running 15 tests
 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.63s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.65s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.02s
 
 
 running 5 tests
@@ -1010,12 +927,131 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 8/20
+PASS · no findings
+PASS (9s)
+cycle 09/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
+   --> vendor/iced_winit/src/lib.rs:562:55
+    |
+562 |         let event = if let Ok(event) = event_receiver.try_next() {
+    |                                                       ^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
+   --> vendor/iced_winit/src/lib.rs:281:64
+    |
+281 |                     task::Poll::Pending => match self.receiver.try_next() {
+    |                                                                ^^^^^^^^
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+running 15 tests
+...............
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.72s
+
+
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.16s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+THANDY CAPABILITY AUDIT
+=============================================================================
+PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
+PASS     Collections, folders and requests    nested folders, rename, duplicate, move, recursive delete
+PASS     Scoped variables                     workspace → collection → folder → request precedence and cycle detection
+PASS     Environments                         create, select, edit environment variables and preview precedence
+PASS     Dynamic variables                    timestamp/date/time, UUID, OS, arch, random, env.*, execution id
+PASS     Runtime input variables              input.text, clipboard, primary selection, selected file and secret.*
+                                              note: Selected text requires wl-paste, xclip or xsel on Linux.
+PASS     Shared HTTP engine                   connection pooling, bounded concurrency, cancellation, timeouts and size caps
+PASS     Preprocessing pipeline               trim, case, prepend/append, replace, truncate, base64, JSON pointer, HTML strip
+PASS     Output actions                       result view, clipboard, files with placeholders, notifications and chains
+PASS     Execution history                    SQLite records with state, status, duration, bytes and error; UI and clear action
+PASS     JSON tree and response filters       virtualized rows with escaped JSON Pointers and persisted response filters
+PARTIAL  Response format previews             pretty JSON/text, headers, binary size and image preview
+                                              note: No dedicated hex viewer or syntax colouring.
+PASS     cURL import                          parse cURL command into a request
+PARTIAL  Clipboard history                    search, favourites, configurable limit, pause and token privacy filter
+                                              note: Text-only history; images, files and rich content are not captured.
+PARTIAL  Screenshot capture and annotation    XDG portal capture, background presets, crop, blur, rectangle and arrow
+                                              note: Portal UI cannot be visually validated in this headless environment.
+PARTIAL  Audio recording                      external Linux recorder producing 16 kHz mono WAV for multipart upload
+                                              note: Requires a real audio session and one of the recorder binaries at runtime.
+PARTIAL  Global shortcuts                     global hotkey registration plus GNOME custom bindings and launchers
+                                              note: Deep GNOME integration; KDE, Windows and macOS are not validated.
+PASS     Command palette                      Ctrl+K palette with ranked search, navigation, sections and clipboard actions
+PARTIAL  Encrypted secret vault               age-encrypted local vault referenced as {{secret.NAME}}
+                                              note: The local vault key is protected by file permissions, not an OS keyring.
+PASS     Encrypted export/import              workspace, collection, folder, request and shortcuts with .thandy envelope
+PASS     SQLite persistence                   versioned migrations, typed settings, actions, executions and backup
+PASS     Local webhooks                       local HTTP endpoints, response editor, retention, history and optional tunnel
+PARTIAL  Background mode and single instance  background launch flag, single Unix socket instance and autostart
+                                              note: Unix-only IPC; no tray icon to restore or quit from the system tray.
+MISSING  System tray                          no tray dependency or StatusNotifierItem implementation
+                                              note: Platform-limited in this milestone: Iced has no native tray; needs AppIndicator.
+MISSING  Internationalisation                 interface strings are compiled in English
+                                              note: A locale catalogue and translated layouts are not implemented.
+MISSING  Light theme                          colour constants define a dark UI
+                                              note: Theme switching requires a design-token refactor.
+MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
+                                              note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
+PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
+PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
+PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
+=============================================================================
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 9/20
+PASS · no findings
+PASS (8s)
 cycle 10/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -1043,17 +1079,17 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 1 test
 .
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.57s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.72s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.69s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
 
 
 running 5 tests
@@ -1095,7 +1131,7 @@ warning: use of deprecated method `iced_debug::iced_futures::futures::futures_ch
     |                                                                ^^^^^^^^
 
 warning: `iced_winit` (lib) generated 2 warnings
-    Finished `dev` profile [unoptimized] target(s) in 0.25s
+    Finished `dev` profile [unoptimized] target(s) in 0.21s
 THANDY CAPABILITY AUDIT
 =============================================================================
 PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
@@ -1137,13 +1173,132 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 10/20
+PASS · no findings
 PASS (10s)
 cycle 11/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
+   --> vendor/iced_winit/src/lib.rs:562:55
+    |
+562 |         let event = if let Ok(event) = event_receiver.try_next() {
+    |                                                       ^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
+   --> vendor/iced_winit/src/lib.rs:281:64
+    |
+281 |                     task::Poll::Pending => match self.receiver.try_next() {
+    |                                                                ^^^^^^^^
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+running 15 tests
+...............
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.70s
+
+
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.19s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+THANDY CAPABILITY AUDIT
+=============================================================================
+PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
+PASS     Collections, folders and requests    nested folders, rename, duplicate, move, recursive delete
+PASS     Scoped variables                     workspace → collection → folder → request precedence and cycle detection
+PASS     Environments                         create, select, edit environment variables and preview precedence
+PASS     Dynamic variables                    timestamp/date/time, UUID, OS, arch, random, env.*, execution id
+PASS     Runtime input variables              input.text, clipboard, primary selection, selected file and secret.*
+                                              note: Selected text requires wl-paste, xclip or xsel on Linux.
+PASS     Shared HTTP engine                   connection pooling, bounded concurrency, cancellation, timeouts and size caps
+PASS     Preprocessing pipeline               trim, case, prepend/append, replace, truncate, base64, JSON pointer, HTML strip
+PASS     Output actions                       result view, clipboard, files with placeholders, notifications and chains
+PASS     Execution history                    SQLite records with state, status, duration, bytes and error; UI and clear action
+PASS     JSON tree and response filters       virtualized rows with escaped JSON Pointers and persisted response filters
+PARTIAL  Response format previews             pretty JSON/text, headers, binary size and image preview
+                                              note: No dedicated hex viewer or syntax colouring.
+PASS     cURL import                          parse cURL command into a request
+PARTIAL  Clipboard history                    search, favourites, configurable limit, pause and token privacy filter
+                                              note: Text-only history; images, files and rich content are not captured.
+PARTIAL  Screenshot capture and annotation    XDG portal capture, background presets, crop, blur, rectangle and arrow
+                                              note: Portal UI cannot be visually validated in this headless environment.
+PARTIAL  Audio recording                      external Linux recorder producing 16 kHz mono WAV for multipart upload
+                                              note: Requires a real audio session and one of the recorder binaries at runtime.
+PARTIAL  Global shortcuts                     global hotkey registration plus GNOME custom bindings and launchers
+                                              note: Deep GNOME integration; KDE, Windows and macOS are not validated.
+PASS     Command palette                      Ctrl+K palette with ranked search, navigation, sections and clipboard actions
+PARTIAL  Encrypted secret vault               age-encrypted local vault referenced as {{secret.NAME}}
+                                              note: The local vault key is protected by file permissions, not an OS keyring.
+PASS     Encrypted export/import              workspace, collection, folder, request and shortcuts with .thandy envelope
+PASS     SQLite persistence                   versioned migrations, typed settings, actions, executions and backup
+PASS     Local webhooks                       local HTTP endpoints, response editor, retention, history and optional tunnel
+PARTIAL  Background mode and single instance  background launch flag, single Unix socket instance and autostart
+                                              note: Unix-only IPC; no tray icon to restore or quit from the system tray.
+MISSING  System tray                          no tray dependency or StatusNotifierItem implementation
+                                              note: Platform-limited in this milestone: Iced has no native tray; needs AppIndicator.
+MISSING  Internationalisation                 interface strings are compiled in English
+                                              note: A locale catalogue and translated layouts are not implemented.
+MISSING  Light theme                          colour constants define a dark UI
+                                              note: Theme switching requires a design-token refactor.
+MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
+                                              note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
+PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
+PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
+PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
+=============================================================================
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 11/20
+PASS · no findings
+PASS (9s)
+cycle 12/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
 562 |         let event = if let Ok(event) = event_receiver.try_next() {
@@ -1175,123 +1330,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.59s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.79s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.73s
-
-
-running 5 tests
-.....
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-THANDY CAPABILITY AUDIT
-=============================================================================
-PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
-PASS     Collections, folders and requests    nested folders, rename, duplicate, move, recursive delete
-PASS     Scoped variables                     workspace → collection → folder → request precedence and cycle detection
-PASS     Environments                         create, select, edit environment variables and preview precedence
-PASS     Dynamic variables                    timestamp/date/time, UUID, OS, arch, random, env.*, execution id
-PASS     Runtime input variables              input.text, clipboard, primary selection, selected file and secret.*
-                                              note: Selected text requires wl-paste, xclip or xsel on Linux.
-PASS     Shared HTTP engine                   connection pooling, bounded concurrency, cancellation, timeouts and size caps
-PASS     Preprocessing pipeline               trim, case, prepend/append, replace, truncate, base64, JSON pointer, HTML strip
-PASS     Output actions                       result view, clipboard, files with placeholders, notifications and chains
-PASS     Execution history                    SQLite records with state, status, duration, bytes and error; UI and clear action
-PASS     JSON tree and response filters       virtualized rows with escaped JSON Pointers and persisted response filters
-PARTIAL  Response format previews             pretty JSON/text, headers, binary size and image preview
-                                              note: No dedicated hex viewer or syntax colouring.
-PASS     cURL import                          parse cURL command into a request
-PARTIAL  Clipboard history                    search, favourites, configurable limit, pause and token privacy filter
-                                              note: Text-only history; images, files and rich content are not captured.
-PARTIAL  Screenshot capture and annotation    XDG portal capture, background presets, crop, blur, rectangle and arrow
-                                              note: Portal UI cannot be visually validated in this headless environment.
-PARTIAL  Audio recording                      external Linux recorder producing 16 kHz mono WAV for multipart upload
-                                              note: Requires a real audio session and one of the recorder binaries at runtime.
-PARTIAL  Global shortcuts                     global hotkey registration plus GNOME custom bindings and launchers
-                                              note: Deep GNOME integration; KDE, Windows and macOS are not validated.
-PASS     Command palette                      Ctrl+K palette with ranked search, navigation, sections and clipboard actions
-PARTIAL  Encrypted secret vault               age-encrypted local vault referenced as {{secret.NAME}}
-                                              note: The local vault key is protected by file permissions, not an OS keyring.
-PASS     Encrypted export/import              workspace, collection, folder, request and shortcuts with .thandy envelope
-PASS     SQLite persistence                   versioned migrations, typed settings, actions, executions and backup
-PASS     Local webhooks                       local HTTP endpoints, response editor, retention, history and optional tunnel
-PARTIAL  Background mode and single instance  background launch flag, single Unix socket instance and autostart
-                                              note: Unix-only IPC; no tray icon to restore or quit from the system tray.
-MISSING  System tray                          no tray dependency or StatusNotifierItem implementation
-                                              note: Platform-limited in this milestone: Iced has no native tray; needs AppIndicator.
-MISSING  Internationalisation                 interface strings are compiled in English
-                                              note: A locale catalogue and translated layouts are not implemented.
-MISSING  Light theme                          colour constants define a dark UI
-                                              note: Theme switching requires a design-token refactor.
-MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
-                                              note: No native build or runtime validation was performed.
-PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
-PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
-PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
-=============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (11s)
-cycle 12/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
-   --> vendor/iced_winit/src/lib.rs:562:55
-    |
-562 |         let event = if let Ok(event) = event_receiver.try_next() {
-    |                                                       ^^^^^^^^
-    |
-    = note: `#[warn(deprecated)]` on by default
-
-warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
-   --> vendor/iced_winit/src/lib.rs:281:64
-    |
-281 |                     task::Poll::Pending => match self.receiver.try_next() {
-    |                                                                ^^^^^^^^
-
-
-running 2 tests
-..
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 12 tests
-............
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
-
-
-running 1 test
-.
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
-
-
-running 15 tests
-...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.57s
-
-
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.68s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.59s
 
 
 running 5 tests
@@ -1359,12 +1403,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 12/20
+PASS · no findings
+PASS (7s)
 cycle 13/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -1397,12 +1445,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.58s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.60s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.69s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.72s
 
 
 running 5 tests
@@ -1470,13 +1518,132 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 13/20
+PASS · no findings
 PASS (10s)
 cycle 14/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
+   --> vendor/iced_winit/src/lib.rs:562:55
+    |
+562 |         let event = if let Ok(event) = event_receiver.try_next() {
+    |                                                       ^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
+   --> vendor/iced_winit/src/lib.rs:281:64
+    |
+281 |                     task::Poll::Pending => match self.receiver.try_next() {
+    |                                                                ^^^^^^^^
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+running 15 tests
+...............
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.78s
+
+
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.85s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+THANDY CAPABILITY AUDIT
+=============================================================================
+PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
+PASS     Collections, folders and requests    nested folders, rename, duplicate, move, recursive delete
+PASS     Scoped variables                     workspace → collection → folder → request precedence and cycle detection
+PASS     Environments                         create, select, edit environment variables and preview precedence
+PASS     Dynamic variables                    timestamp/date/time, UUID, OS, arch, random, env.*, execution id
+PASS     Runtime input variables              input.text, clipboard, primary selection, selected file and secret.*
+                                              note: Selected text requires wl-paste, xclip or xsel on Linux.
+PASS     Shared HTTP engine                   connection pooling, bounded concurrency, cancellation, timeouts and size caps
+PASS     Preprocessing pipeline               trim, case, prepend/append, replace, truncate, base64, JSON pointer, HTML strip
+PASS     Output actions                       result view, clipboard, files with placeholders, notifications and chains
+PASS     Execution history                    SQLite records with state, status, duration, bytes and error; UI and clear action
+PASS     JSON tree and response filters       virtualized rows with escaped JSON Pointers and persisted response filters
+PARTIAL  Response format previews             pretty JSON/text, headers, binary size and image preview
+                                              note: No dedicated hex viewer or syntax colouring.
+PASS     cURL import                          parse cURL command into a request
+PARTIAL  Clipboard history                    search, favourites, configurable limit, pause and token privacy filter
+                                              note: Text-only history; images, files and rich content are not captured.
+PARTIAL  Screenshot capture and annotation    XDG portal capture, background presets, crop, blur, rectangle and arrow
+                                              note: Portal UI cannot be visually validated in this headless environment.
+PARTIAL  Audio recording                      external Linux recorder producing 16 kHz mono WAV for multipart upload
+                                              note: Requires a real audio session and one of the recorder binaries at runtime.
+PARTIAL  Global shortcuts                     global hotkey registration plus GNOME custom bindings and launchers
+                                              note: Deep GNOME integration; KDE, Windows and macOS are not validated.
+PASS     Command palette                      Ctrl+K palette with ranked search, navigation, sections and clipboard actions
+PARTIAL  Encrypted secret vault               age-encrypted local vault referenced as {{secret.NAME}}
+                                              note: The local vault key is protected by file permissions, not an OS keyring.
+PASS     Encrypted export/import              workspace, collection, folder, request and shortcuts with .thandy envelope
+PASS     SQLite persistence                   versioned migrations, typed settings, actions, executions and backup
+PASS     Local webhooks                       local HTTP endpoints, response editor, retention, history and optional tunnel
+PARTIAL  Background mode and single instance  background launch flag, single Unix socket instance and autostart
+                                              note: Unix-only IPC; no tray icon to restore or quit from the system tray.
+MISSING  System tray                          no tray dependency or StatusNotifierItem implementation
+                                              note: Platform-limited in this milestone: Iced has no native tray; needs AppIndicator.
+MISSING  Internationalisation                 interface strings are compiled in English
+                                              note: A locale catalogue and translated layouts are not implemented.
+MISSING  Light theme                          colour constants define a dark UI
+                                              note: Theme switching requires a design-token refactor.
+MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
+                                              note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
+PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
+PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
+PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
+=============================================================================
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 14/20
+PASS · no findings
+PASS (11s)
+cycle 15/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
 562 |         let event = if let Ok(event) = event_receiver.try_next() {
@@ -1508,123 +1675,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.44s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.60s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.59s
-
-
-running 5 tests
-.....
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-THANDY CAPABILITY AUDIT
-=============================================================================
-PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
-PASS     Collections, folders and requests    nested folders, rename, duplicate, move, recursive delete
-PASS     Scoped variables                     workspace → collection → folder → request precedence and cycle detection
-PASS     Environments                         create, select, edit environment variables and preview precedence
-PASS     Dynamic variables                    timestamp/date/time, UUID, OS, arch, random, env.*, execution id
-PASS     Runtime input variables              input.text, clipboard, primary selection, selected file and secret.*
-                                              note: Selected text requires wl-paste, xclip or xsel on Linux.
-PASS     Shared HTTP engine                   connection pooling, bounded concurrency, cancellation, timeouts and size caps
-PASS     Preprocessing pipeline               trim, case, prepend/append, replace, truncate, base64, JSON pointer, HTML strip
-PASS     Output actions                       result view, clipboard, files with placeholders, notifications and chains
-PASS     Execution history                    SQLite records with state, status, duration, bytes and error; UI and clear action
-PASS     JSON tree and response filters       virtualized rows with escaped JSON Pointers and persisted response filters
-PARTIAL  Response format previews             pretty JSON/text, headers, binary size and image preview
-                                              note: No dedicated hex viewer or syntax colouring.
-PASS     cURL import                          parse cURL command into a request
-PARTIAL  Clipboard history                    search, favourites, configurable limit, pause and token privacy filter
-                                              note: Text-only history; images, files and rich content are not captured.
-PARTIAL  Screenshot capture and annotation    XDG portal capture, background presets, crop, blur, rectangle and arrow
-                                              note: Portal UI cannot be visually validated in this headless environment.
-PARTIAL  Audio recording                      external Linux recorder producing 16 kHz mono WAV for multipart upload
-                                              note: Requires a real audio session and one of the recorder binaries at runtime.
-PARTIAL  Global shortcuts                     global hotkey registration plus GNOME custom bindings and launchers
-                                              note: Deep GNOME integration; KDE, Windows and macOS are not validated.
-PASS     Command palette                      Ctrl+K palette with ranked search, navigation, sections and clipboard actions
-PARTIAL  Encrypted secret vault               age-encrypted local vault referenced as {{secret.NAME}}
-                                              note: The local vault key is protected by file permissions, not an OS keyring.
-PASS     Encrypted export/import              workspace, collection, folder, request and shortcuts with .thandy envelope
-PASS     SQLite persistence                   versioned migrations, typed settings, actions, executions and backup
-PASS     Local webhooks                       local HTTP endpoints, response editor, retention, history and optional tunnel
-PARTIAL  Background mode and single instance  background launch flag, single Unix socket instance and autostart
-                                              note: Unix-only IPC; no tray icon to restore or quit from the system tray.
-MISSING  System tray                          no tray dependency or StatusNotifierItem implementation
-                                              note: Platform-limited in this milestone: Iced has no native tray; needs AppIndicator.
-MISSING  Internationalisation                 interface strings are compiled in English
-                                              note: A locale catalogue and translated layouts are not implemented.
-MISSING  Light theme                          colour constants define a dark UI
-                                              note: Theme switching requires a design-token refactor.
-MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
-                                              note: No native build or runtime validation was performed.
-PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
-PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
-PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
-=============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
-cycle 15/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
-   --> vendor/iced_winit/src/lib.rs:562:55
-    |
-562 |         let event = if let Ok(event) = event_receiver.try_next() {
-    |                                                       ^^^^^^^^
-    |
-    = note: `#[warn(deprecated)]` on by default
-
-warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
-   --> vendor/iced_winit/src/lib.rs:281:64
-    |
-281 |                     task::Poll::Pending => match self.receiver.try_next() {
-    |                                                                ^^^^^^^^
-
-
-running 2 tests
-..
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-
-running 12 tests
-............
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-
-
-running 1 test
-.
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
-
-
-running 15 tests
-...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.81s
-
-
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.82s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.99s
 
 
 running 5 tests
@@ -1666,7 +1722,7 @@ warning: use of deprecated method `iced_debug::iced_futures::futures::futures_ch
     |                                                                ^^^^^^^^
 
 warning: `iced_winit` (lib) generated 2 warnings
-    Finished `dev` profile [unoptimized] target(s) in 0.25s
+    Finished `dev` profile [unoptimized] target(s) in 0.22s
 THANDY CAPABILITY AUDIT
 =============================================================================
 PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
@@ -1708,12 +1764,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 15/20
+PASS · no findings
+PASS (8s)
 cycle 16/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -1746,12 +1806,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.54s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.60s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.68s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.93s
 
 
 running 5 tests
@@ -1819,11 +1879,15 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 16/20
+PASS · no findings
 PASS (10s)
 cycle 17/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
@@ -1852,17 +1916,17 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 1 test
 .
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.66s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.89s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.75s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.29s
 
 
 running 5 tests
@@ -1930,12 +1994,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 17/20
+PASS · no findings
+PASS (6s)
 cycle 18/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -1968,12 +2036,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.05s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.92s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.69s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.88s
 
 
 running 5 tests
@@ -2041,12 +2109,16 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (11s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 18/20
+PASS · no findings
+PASS (9s)
 cycle 19/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
     |
@@ -2074,17 +2146,17 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 1 test
 .
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.65s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.90s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.74s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.97s
 
 
 running 5 tests
@@ -2152,11 +2224,15 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 19/20
+PASS · no findings
 PASS (10s)
 cycle 20/20 ... warning: use of deprecated method `iced_debug::iced_futures::futures::futures_channel::mpsc::UnboundedReceiver::<T>::try_next`: please use `try_recv` instead
    --> vendor/iced_winit/src/lib.rs:562:55
@@ -2190,12 +2266,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 15 tests
 ...............
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.95s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.39s
 
 
-running 20 tests
-....................
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.03s
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.19s
 
 
 running 5 tests
@@ -2237,7 +2313,7 @@ warning: use of deprecated method `iced_debug::iced_futures::futures::futures_ch
     |                                                                ^^^^^^^^
 
 warning: `iced_winit` (lib) generated 2 warnings
-    Finished `dev` profile [unoptimized] target(s) in 0.27s
+    Finished `dev` profile [unoptimized] target(s) in 0.20s
 THANDY CAPABILITY AUDIT
 =============================================================================
 PASS     HTTP request builder                 methods, params, headers, auth, JSON/text/form/multipart/binary bodies
@@ -2279,11 +2355,15 @@ MISSING  Light theme                          colour constants define a dark UI
                                               note: Theme switching requires a design-token refactor.
 MISSING  Windows/macOS support                Linux-first crates and external Linux recorder/selection helpers
                                               note: No native build or runtime validation was performed.
+PASS     Live GUI and IPC smoke test          real binary startup, SQLite creation and single-instance socket forwarding
+                                              note: Requires a display; the script skips cleanly on headless CI.
 PASS     Performance smoke tests              loopback HTTP budget and 5,000-item JSON flattening budget
 PASS     Automated verification               fmt, clippy, tests, audit, review runner and package checks
 PASS     CI and Linux packaging               GitHub Actions plus reproducible Linux tar.gz packaging
 =============================================================================
-PASS 19 · PARTIAL 7 · MISSING 4 · TOTAL 30
-PASS (10s)
+PASS 20 · PARTIAL 7 · MISSING 4 · TOTAL 31
+REVIEWER CYCLE 20/20
+PASS · no findings
+PASS (9s)
 
-finished=2026-12-06T13:18:34Z failures=0
+finished=2026-12-08T15:17:13Z failures=0

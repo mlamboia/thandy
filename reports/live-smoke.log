@@ -1,0 +1,4 @@
+debug build:
+PASS: GUI started, SQLite initialized and IPC forwarding succeeded
+release build:
+PASS: GUI started, SQLite initialized and IPC forwarding succeeded
