@@ -48,6 +48,27 @@ pub fn gnome_binding(display: &str) -> Result<String, String> {
     Ok(format!("{}{key}", modifiers.join("")))
 }
 
+/// Builds the command GNOME will run for a global shortcut.
+///
+/// Prefer the tiny `thandy-ctl` client; fall back to the GUI binary with its
+/// long-form flag when the client is not installed next to it.
+#[cfg(target_os = "linux")]
+fn shortcut_command(control_arguments: &str, desktop_argument: &str) -> String {
+    match crate::desktop_integration::control_executable() {
+        Some(control) => format!(
+            "{} {control_arguments}",
+            crate::desktop_integration::desktop_quote(&control)
+        ),
+        None => {
+            let executable = std::env::current_exe().unwrap_or_default();
+            format!(
+                "{} {desktop_argument}",
+                crate::desktop_integration::desktop_quote(&executable)
+            )
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn configure_gnome_action_shortcut(id: Uuid, name: &str, display: &str) -> Result<(), String> {
     use std::process::Command;
@@ -95,7 +116,10 @@ pub fn configure_gnome_action_shortcut(id: Uuid, name: &str, display: &str) -> R
     set_gsetting(
         &schema,
         "command",
-        &gvariant_string(&format!("/usr/bin/gtk-launch thandy-action-{id}")),
+        &gvariant_string(&shortcut_command(
+            &format!("run-action {id}"),
+            &format!("--run-action {id}"),
+        )),
     )?;
     set_gsetting(&schema, "binding", &gvariant_string(&binding))?;
     set_gsetting(ROOT_SCHEMA, "custom-keybindings", &path_array)
@@ -327,19 +351,19 @@ pub fn configure_gnome_shortcuts() -> Result<(), String> {
         (
             CLIPBOARD_PATH,
             "Thandy · Clipboard history",
-            "/usr/bin/gtk-launch thandy-history".to_owned(),
+            shortcut_command("toggle-clipboard-history", "--toggle-clipboard-history"),
             "<Control><Alt>h",
         ),
         (
             MAIN_PATH,
             "Thandy · Show or hide",
-            "/usr/bin/gtk-launch thandy-toggle".to_owned(),
+            shortcut_command("toggle-main-window", "--toggle-main-window"),
             "<Control><Alt>k",
         ),
         (
             FAVORITE_PATH,
             "Thandy · Favorite last clipboard item",
-            "/usr/bin/gtk-launch thandy-favorite".to_owned(),
+            shortcut_command("favorite-clipboard-history", "--favorite-clipboard-history"),
             "<Control><Alt>f",
         ),
     ];

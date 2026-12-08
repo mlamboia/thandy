@@ -2,9 +2,9 @@
 Type=Application
 Name=Thandy
 Comment=Local API workbench, shortcuts and clipboard history
-Exec=thandy-desktop
+Exec=thandy-ctl show-main-window
 Icon=thandy
 Terminal=false
 Categories=Development;Utility;
 Keywords=api;http;rest;clipboard;webhook;
-StartupWMClass=thandy-desktop
+StartupWMClass=thandy

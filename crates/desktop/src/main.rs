@@ -68,39 +68,13 @@ const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD",
 fn main() -> Result<(), Box<dyn Error>> {
     let project_dirs = ProjectDirs::from("com", "Thandy", "Thandy")
         .ok_or("could not determine the operating-system data directory")?;
-    fs::create_dir_all(project_dirs.data_dir())?;
-    let storage = Rc::new(RefCell::new(Storage::open(
-        project_dirs.data_dir().join("thandy.sqlite3"),
-    )?));
-    let (workspaces, active_workspace_id) = {
-        let database = storage.borrow();
-        let mut workspaces = match database.get_setting::<Vec<ApiWorkspace>>(WORKSPACES_SETTING)? {
-            Some(workspaces) => workspaces,
-            None => database
-                .get_setting::<ApiWorkspace>(WORKSPACE_SETTING)?
-                .map(|workspace| vec![workspace])
-                .unwrap_or_default(),
-        };
-        if workspaces.is_empty() {
-            let mut workspace = ApiWorkspace::new("Default workspace");
-            workspace.add_collection("My APIs");
-            workspaces.push(workspace);
-        }
-        for workspace in &mut workspaces {
-            if workspace.collections.is_empty() {
-                workspace.add_collection("My APIs");
-            }
-        }
-        let preferred = database.get_setting::<Uuid>(ACTIVE_WORKSPACE_SETTING)?;
-        let active_id = preferred
-            .filter(|id| workspaces.iter().any(|workspace| workspace.id == *id))
-            .unwrap_or(workspaces[0].id);
-        (workspaces, active_id)
-    };
-    let app_storage = Rc::clone(&storage);
-    let actions = storage.borrow().list_actions()?;
+    let data_dir = project_dirs.data_dir().to_path_buf();
+    let socket_path = ipc::socket_path(&data_dir);
 
-    let socket_path = ipc::socket_path(project_dirs.data_dir());
+    // Argument parsing and the single-instance hand-off deliberately happen
+    // before SQLite, the workspace document or the secret vault are opened.
+    // A hotkey invocation can therefore exit in a few milliseconds when Thandy
+    // is already running in the background.
     let mut launch_in_background = false;
     let mut initial_command = None;
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
@@ -134,30 +108,80 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return Ok(());
     }
+
+    fs::create_dir_all(&data_dir)?;
+    let storage = Rc::new(RefCell::new(Storage::open(
+        data_dir.join("thandy.sqlite3"),
+    )?));
+    let (workspaces, active_workspace_id) = {
+        let database = storage.borrow();
+        let mut workspaces = match database.get_setting::<Vec<ApiWorkspace>>(WORKSPACES_SETTING)? {
+            Some(workspaces) => workspaces,
+            None => database
+                .get_setting::<ApiWorkspace>(WORKSPACE_SETTING)?
+                .map(|workspace| vec![workspace])
+                .unwrap_or_default(),
+        };
+        if workspaces.is_empty() {
+            let mut workspace = ApiWorkspace::new("Default workspace");
+            workspace.add_collection("My APIs");
+            workspaces.push(workspace);
+        }
+        for workspace in &mut workspaces {
+            if workspace.collections.is_empty() {
+                workspace.add_collection("My APIs");
+            }
+        }
+        let preferred = database.get_setting::<Uuid>(ACTIVE_WORKSPACE_SETTING)?;
+        let active_id = preferred
+            .filter(|id| workspaces.iter().any(|workspace| workspace.id == *id))
+            .unwrap_or(workspaces[0].id);
+        (workspaces, active_id)
+    };
+    let app_storage = Rc::clone(&storage);
+    let actions = storage.borrow().list_actions()?;
+
     match ipc::start_server(&socket_path) {
         Ok(()) => {}
         Err(error) if error == "Another Thandy instance is already running." => return Ok(()),
         Err(error) => return Err(std::io::Error::other(error).into()),
     }
-    let _ = desktop_integration::install();
-    for action in &actions {
-        if action.trigger.kind != "global_shortcut" {
-            continue;
-        }
-        let Some(hotkey) = action
-            .trigger
-            .config
-            .get("hotkey")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-        if let Err(error) = desktop_integration::install_action_launcher(action.id)
-            .and_then(|_| hotkeys::configure_gnome_action_shortcut(action.id, &action.name, hotkey))
-        {
-            eprintln!("Could not restore shortcut '{}': {error}", action.name);
-        }
+
+    // Icon/desktop-entry installation and GNOME shortcut repair spawn several
+    // subprocesses and resize nine PNGs. None of that is needed before the
+    // first frame, so it runs in the background after the socket is live.
+    let integration_actions = actions.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("thandy-desktop-integration".to_owned())
+        .spawn(move || {
+            if let Err(error) = desktop_integration::install() {
+                eprintln!("Could not install desktop integration: {error}");
+            }
+            for action in &integration_actions {
+                if action.trigger.kind != "global_shortcut" {
+                    continue;
+                }
+                let Some(hotkey) = action
+                    .trigger
+                    .config
+                    .get("hotkey")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                if let Err(error) = desktop_integration::install_action_launcher(action.id)
+                    .and_then(|_| {
+                        hotkeys::configure_gnome_action_shortcut(action.id, &action.name, hotkey)
+                    })
+                {
+                    eprintln!("Could not restore shortcut '{}': {error}", action.name);
+                }
+            }
+        })
+    {
+        eprintln!("Could not start desktop integration worker: {error}");
     }
+
     if let Some(command) = &initial_command {
         launch_in_background = matches!(
             command,

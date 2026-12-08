@@ -7,7 +7,8 @@ The desktop shell is a three-pane HTTP workbench: a collection tree, a request e
 1. `thandy-api-workbench` owns workspaces, collections, nested folders, requests, environments, auth/body settings, variable scopes, request preparation, JSON tree flattening, and encrypted export packages.
 2. `thandy-action-engine` builds and executes HTTP requests with one reusable Reqwest client, bounded concurrency, cancellation, response interpretation, and response size limits.
 3. `thandy-storage` persists action shortcuts, webhook settings/history, execution history, and generic JSON settings in SQLite with versioned migrations and backup support.
-4. `thandy-desktop` presents API Studio, request shortcuts, execution history, settings, command palette, and webhook controls. A small Axum listener accepts local webhook traffic; `cloudflared` can expose it through a temporary public Quick Tunnel.
+4. `thandy-ctl` is the dependency-light hotkey client. It forwards one command to the running instance through the Unix socket and starts the desktop binary in background mode only when no instance is alive.
+5. `thandy-desktop` presents API Studio, request shortcuts, execution history, settings, command palette, and webhook controls. A small Axum listener accepts local webhook traffic; `cloudflared` can expose it through a temporary public Quick Tunnel.
 
 Multiple workspaces are stored together as a serde document in the `settings` table, with the active workspace ID stored separately. A legacy single-workspace setting is read and migrated on the next save. Workspace, collection, folder, and request values survive application restarts. Editing is intentionally compact: query parameters, headers, variables, and URL encoded forms use `name=value` lines; a leading `#` disables a line. Multipart uses `name=@/path/to/file` for file parts.
 

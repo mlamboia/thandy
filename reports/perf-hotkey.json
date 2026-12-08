@@ -1,0 +1,29 @@
+{
+  "binary_bytes": 29431288,
+  "ctl_bytes": 433112,
+  "warm_ipc": {
+    "count": 20,
+    "min_ms": 1.22,
+    "p50_ms": 1.38,
+    "p95_ms": 2.37,
+    "max_ms": 3.63
+  },
+  "warm_window": {
+    "count": 20,
+    "min_ms": 25.03,
+    "p50_ms": 28.91,
+    "p95_ms": 33.8,
+    "max_ms": 35.59
+  },
+  "cold_window": {
+    "count": 5,
+    "min_ms": 45.03,
+    "p50_ms": 45.6,
+    "p95_ms": 46.7,
+    "max_ms": 46.7
+  },
+  "memory": {
+    "background_kb": 26196,
+    "clipboard_kb": 55380
+  }
+}

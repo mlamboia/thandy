@@ -39,6 +39,20 @@ loopback server. `json_tree::tests::flattens_large_documents_within_budget`
 flattens a 15,002-row JSON document. Both tests use generous ceilings: they are
 regression guards, not micro-benchmarks.
 
+For end-to-end hotkey latency and memory, build the release binaries and run:
+
+```sh
+cargo build --release -p thandy-desktop -p thandy-ctl
+python3 scripts/bench-hotkey.py --check
+```
+
+The benchmark forces X11 for window detection, uses isolated XDG directories
+and records warm IPC, warm clipboard window, cold start, background/clipboard
+RSS and binary sizes in `reports/perf-hotkey.json`. Window metrics are skipped
+when no X11 display or `xdotool` is available. The latest milestone run
+measured a warm IPC p95 under 5 ms, a warm clipboard window p95 under 40 ms and
+a cold start to the clipboard window under 60 ms on the available session.
+
 ## 4. Capability audit
 
 ```sh
@@ -66,16 +80,30 @@ every fifth cycle and on the final cycle. The console log is written to
 ## 6. Live GUI and IPC smoke test
 
 ```sh
-cargo build -p thandy-desktop
+cargo build -p thandy-desktop -p thandy-ctl
 ./scripts/smoke-gui.sh
 ```
 
 The script starts the real binary with an isolated HOME/XDG data directory,
 waits for the single-instance Unix socket, verifies that SQLite was created,
-forwards a clipboard-window IPC command from a second process and stops the app.
-It skips cleanly when no `DISPLAY` or `WAYLAND_DISPLAY` is available. The
-milestone run validated GUI startup, database initialization and IPC forwarding
-on the available Linux session.
+forwards a clipboard-window command through the installed `thandy-ctl` client
+and stops the app. It skips cleanly when no `DISPLAY` or `WAYLAND_DISPLAY` is
+available. The milestone run validated GUI startup, database initialization and
+IPC forwarding on the available Linux session.
+
+## 7. Installer test
+
+```sh
+./install.sh --source . --prefix /tmp/thandy-install
+/tmp/thandy-install/bin/thandy-desktop --background
+/tmp/thandy-install/bin/thandy-ctl toggle-clipboard-history
+./install.sh --uninstall --prefix /tmp/thandy-install
+```
+
+The installer supports both a local checkout and the curl path used in the
+README. It builds with `--release --locked`, installs `thandy-desktop` and
+`thandy-ctl` side by side, writes an absolute desktop entry and keeps user data
+outside the prefix.
 
 ## Remaining runtime limitations
 

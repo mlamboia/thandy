@@ -14,6 +14,11 @@ if [[ ! -x "$BINARY" ]]; then
     echo "SKIP: binary not found at $BINARY (build with cargo build -p thandy-desktop)" >&2
     exit 0
 fi
+CTL="$(dirname "$BINARY")/thandy-ctl"
+if [[ ! -x "$CTL" ]]; then
+    echo "SKIP: hotkey client not found at $CTL (build with cargo build -p thandy-ctl)" >&2
+    exit 0
+fi
 if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
     echo "SKIP: no DISPLAY or WAYLAND_DISPLAY is set" >&2
     exit 0
@@ -59,7 +64,7 @@ if [[ ! -S "$SOCKET" ]]; then
     exit 1
 fi
 
-if ! "$BINARY" --toggle-clipboard-history >>"$APP_LOG" 2>&1; then
+if ! "$CTL" toggle-clipboard-history >>"$APP_LOG" 2>&1; then
     echo "FAIL: second instance could not forward an IPC command" >&2
     cat "$APP_LOG" >&2
     exit 1

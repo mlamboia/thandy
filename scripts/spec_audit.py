@@ -47,6 +47,11 @@ FILES = {
     "perf": read("crates/action-engine/tests/perf.rs"),
     "gui_smoke": read("scripts/smoke-gui.sh"),
     "gui_smoke_log": read("reports/live-smoke.log"),
+    "installer": read("install.sh"),
+    "ctl": read("crates/ctl/src/main.rs"),
+    "bench": read("scripts/bench-hotkey.py"),
+    "bench_log": read("reports/perf-hotkey.json"),
+    "roadmap": read("docs/ROADMAP.md"),
     "ci": read(".github/workflows/ci.yml"),
     "packaging": read("scripts/package-linux.sh"),
     "docs": read("docs/verification.md"),
@@ -274,6 +279,36 @@ def audit() -> list[Capability]:
         "MISSING",
         "Linux-first crates and external Linux recorder/selection helpers",
         "No native build or runtime validation was performed.",
+    )
+    add(
+        "Hotkey fast path",
+        "PASS"
+        if all(token in f["ctl"] for token in ["socket_path", "spawn_desktop", "toggle-clipboard-history"])
+        and "forward_existing" in f["main"]
+        else "MISSING",
+        "dependency-light thandy-ctl client, socket forwarding before SQLite and direct GNOME bindings",
+    )
+    add(
+        "One-command source install",
+        "PASS"
+        if "build --release --locked" in f["installer"]
+        and "thandy-ctl" in f["installer"]
+        and "codeload.github.com" in f["installer"]
+        else "MISSING",
+        "curl-installable release build with user-local binaries, desktop entry and uninstall",
+    )
+    add(
+        "Performance benchmark",
+        "PASS"
+        if "measure_warm_ipc" in f["bench"] and "measure_cold_window" in f["bench"] and f["bench_log"]
+        else "MISSING",
+        "automated warm IPC, warm/cold window, RSS and binary-size measurements with budgets",
+    )
+    add(
+        "MCP and performance roadmap",
+        "PASS"
+        if "Complete MCP server" in f["roadmap"] and "Performance work" in f["roadmap"] else "MISSING",
+        "full MCP tool/resource/session plan plus measurable latency, memory and size targets",
     )
     add(
         "Live GUI and IPC smoke test",

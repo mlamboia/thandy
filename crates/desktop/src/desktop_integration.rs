@@ -1,3 +1,29 @@
+/// Path to the small hotkey client that ships next to the GUI binary.
+///
+/// Launching the GUI process just to forward one socket command is wasteful;
+/// `thandy-ctl` links neither Iced nor SQLite and exits in a few milliseconds.
+pub fn control_executable() -> Option<std::path::PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let control = current.with_file_name("thandy-ctl");
+    control.is_file().then_some(control)
+}
+
+#[cfg(target_os = "linux")]
+fn launcher_commands() -> (String, String, String, String) {
+    let executable = std::env::current_exe().unwrap_or_default();
+    let ctl = control_executable();
+    let command = |ctl_args: &str, desktop_args: &str| match &ctl {
+        Some(ctl) => format!("{} {ctl_args}", desktop_quote(ctl)),
+        None => format!("{} {desktop_args}", desktop_quote(&executable)),
+    };
+    (
+        command("show-main-window", "--show-main-window"),
+        command("toggle-main-window", "--toggle-main-window"),
+        command("favorite-clipboard-history", "--favorite-clipboard-history"),
+        command("toggle-clipboard-history", "--toggle-clipboard-history"),
+    )
+}
+
 #[cfg(target_os = "linux")]
 pub fn install() -> Result<(), String> {
     use directories::BaseDirs;
@@ -24,26 +50,22 @@ pub fn install() -> Result<(), String> {
         fs::write(path.join("thandy.png"), png.into_inner()).map_err(|error| error.to_string())?;
     }
 
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let icon = data_dir.join("icons/hicolor/512x512/apps/thandy.png");
+    let (main_command, toggle_command, favorite_command, history_command) = launcher_commands();
     let desktop_entry = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy\nComment=Desktop productivity and API workspace\nExec={} --show-main-window\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Development;Utility;\n",
-        desktop_quote(&executable),
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy\nComment=Desktop productivity and API workspace\nExec={main_command}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Development;Utility;\n",
         desktop_escape(&icon),
     );
     let toggle_entry = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy Toggle\nComment=Show or hide Thandy\nExec={} --toggle-main-window\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Development;Utility;\n",
-        desktop_quote(&executable),
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy Toggle\nComment=Show or hide Thandy\nExec={toggle_command}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Development;Utility;\n",
         desktop_escape(&icon),
     );
     let favorite_entry = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Favorite Last Clipboard Item\nComment=Save the last used clipboard item as a favorite\nExec={} --favorite-clipboard-history\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Utility;\n",
-        desktop_quote(&executable),
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Favorite Last Clipboard Item\nComment=Save the last used clipboard item as a favorite\nExec={favorite_command}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Utility;\n",
         desktop_escape(&icon),
     );
     let history_entry = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy Clipboard History\nComment=Thandy clipboard history window\nExec={} --toggle-clipboard-history\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy-history\nCategories=Utility;\n",
-        desktop_quote(&executable),
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy Clipboard History\nComment=Thandy clipboard history window\nExec={history_command}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy-history\nCategories=Utility;\n",
         desktop_escape(&icon),
     );
     let applications = data_dir.join("applications");
@@ -74,11 +96,13 @@ pub fn install_action_launcher(id: uuid::Uuid) -> Result<(), String> {
         .data_local_dir()
         .to_path_buf();
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let command = match control_executable() {
+        Some(control) => format!("{} run-action {id}", desktop_quote(&control)),
+        None => format!("{} --run-action {id}", desktop_quote(&executable)),
+    };
     let icon = data_dir.join("icons/hicolor/512x512/apps/thandy.png");
     let desktop_entry = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy Action {id}\nComment=Run a saved Thandy shortcut\nExec={} --run-action {}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Utility;\n",
-        desktop_quote(&executable),
-        id,
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=Thandy Action {id}\nComment=Run a saved Thandy shortcut\nExec={command}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass=thandy\nCategories=Utility;\n",
         desktop_escape(&icon),
     );
     let applications = data_dir.join("applications");
@@ -120,7 +144,7 @@ pub fn remove_action_launcher(_id: uuid::Uuid) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn desktop_quote(path: &std::path::Path) -> String {
+pub(crate) fn desktop_quote(path: &std::path::Path) -> String {
     let value = path.to_string_lossy();
     format!(
         "\"{}\"",

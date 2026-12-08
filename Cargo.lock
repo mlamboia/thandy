@@ -5268,6 +5268,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "thandy-ctl"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "uuid",
+]
+
+[[package]]
 name = "thandy-desktop"
 version = "0.1.0"
 dependencies = [
