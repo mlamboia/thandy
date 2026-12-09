@@ -4408,19 +4408,9 @@ impl App {
         else {
             return;
         };
-        let mut number = variable.options.len() + 1;
-        loop {
-            let candidate = format!("option{number}");
-            if !variable
-                .options
-                .iter()
-                .any(|option| option.trim() == candidate)
-            {
-                variable.options.push(candidate);
-                break;
-            }
-            number += 1;
-        }
+        // Start empty: a placeholder value could be saved and silently sent to
+        // the request. The inline warning asks the user to fill it in.
+        variable.options.push(String::new());
         variable.ensure_select_value();
     }
 
@@ -5856,7 +5846,7 @@ impl App {
             row![
                 text("MY SHORTCUTS").size(11).color(MUTED_COLOR),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋")
+                button("＋ New shortcut")
                     .style(accent_button_style)
                     .on_press(Message::CreateRequestShortcut),
             ]
@@ -5994,7 +5984,7 @@ impl App {
                     text("Trigger key").size(12).color(MUTED_COLOR),
                     row![
                         button(if self.shortcut_capture_active {
-                            "Listening… press the combination now"
+                            "Listening… press the combination (click to stop)"
                         } else if self.shortcut_hotkey.is_empty() {
                             "Click here, then press the combination"
                         } else {
@@ -6008,7 +5998,11 @@ impl App {
                             selected_button_style
                         })
                         .padding([8, 12])
-                        .on_press(Message::StartShortcutKeyCapture),
+                        .on_press(if self.shortcut_capture_active {
+                            Message::CancelShortcutKeyCapture
+                        } else {
+                            Message::StartShortcutKeyCapture
+                        }),
                         clear_key,
                         iced::widget::Space::new().width(Length::Fill),
                     ]
@@ -8284,7 +8278,7 @@ impl App {
                     column![
                         text("No variables yet").size(14).color(TEXT_COLOR),
                         text("Add a key and value, then reference it as {{key}}.").size(12).color(MUTED_COLOR),
-                        text("Choose Select to restrict the value to options defined here, in this request.")
+                        text("Choose Select to restrict the value to options defined here, in this scope.")
                             .size(11)
                             .color(MUTED_COLOR),
                     ]

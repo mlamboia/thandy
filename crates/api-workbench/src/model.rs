@@ -651,6 +651,15 @@ mod tests {
     }
 
     #[test]
+    fn select_variables_survive_serialization_roundtrips() {
+        let variable = Variable::select("region", "eu", ["us", "eu"]);
+        let encoded = serde_json::to_string(&variable).expect("serialize");
+        let decoded: Variable = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, variable);
+        assert_eq!(decoded.resolved_value(), "eu");
+    }
+
+    #[test]
     fn select_variables_keep_the_chosen_option_valid() {
         let mut variable = Variable::select("region", "apac", ["us", "eu"]);
         assert_eq!(variable.value, "us");
