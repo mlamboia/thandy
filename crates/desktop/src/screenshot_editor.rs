@@ -1,55 +1,78 @@
 use std::path::{Path, PathBuf};
 
-use image::{ImageBuffer, Rgba, RgbaImage};
+use image::{Rgba, RgbaImage};
 use uuid::Uuid;
 
-const MAX_HISTORY: usize = 24;
+const MAX_HISTORY: usize = 48;
 pub const ANNOTATION_COLOR: [u8; 4] = [214, 91, 255, 255];
+#[cfg(test)]
 pub const CROP_COLOR: [u8; 4] = [83, 221, 184, 255];
 
-/// Non-destructive-ish screenshot annotator: every mutation stores the previous
-/// bitmap so undo and redo are explicit and bounded in memory.
-#[allow(dead_code)]
-pub struct ScreenshotEditor {
-    image: RgbaImage,
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
-    source: Option<PathBuf>,
+/// A drawing the user made on top of the screenshot. Coordinates are in image
+/// pixels so the shapes survive window resizes and can be replayed at any zoom.
+#[derive(Debug, Clone)]
+pub enum Shape {
+    Stroke {
+        points: Vec<(f32, f32)>,
+        color: [u8; 4],
+        width: u32,
+    },
+    Line {
+        start: (f32, f32),
+        end: (f32, f32),
+        color: [u8; 4],
+        width: u32,
+    },
+    Arrow {
+        start: (f32, f32),
+        end: (f32, f32),
+        color: [u8; 4],
+        width: u32,
+    },
+    Rectangle {
+        start: (f32, f32),
+        end: (f32, f32),
+        color: [u8; 4],
+        width: u32,
+    },
 }
 
-#[allow(dead_code)]
-impl ScreenshotEditor {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let image = image::open(path)
-            .map_err(|error| format!("could not open screenshot: {error}"))?
-            .into_rgba8();
-        Ok(Self {
-            image,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            source: Some(path.to_path_buf()),
-        })
-    }
+enum Change {
+    Shape(Shape),
+    Shapes(Vec<Shape>),
+    Base {
+        previous: RgbaImage,
+        previous_shapes: Vec<Shape>,
+    },
+}
 
+/// Non-destructive screenshot annotator: the base bitmap stays untouched while
+/// every drawing is kept as a shape. Rendering replays the shapes on demand, so
+/// undo/redo is cheap and a background change does not erase annotations.
+pub struct ScreenshotEditor {
+    base: RgbaImage,
+    shapes: Vec<Shape>,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+}
+
+impl ScreenshotEditor {
     pub fn from_image(image: RgbaImage) -> Self {
         Self {
-            image,
+            base: image,
+            shapes: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
-            source: None,
         }
     }
 
-    pub fn image(&self) -> &RgbaImage {
-        &self.image
-    }
-
     pub fn dimensions(&self) -> (u32, u32) {
-        self.image.dimensions()
+        self.base.dimensions()
     }
 
-    pub fn source(&self) -> Option<&Path> {
-        self.source.as_deref()
+    #[cfg(test)]
+    pub fn shapes(&self) -> &[Shape] {
+        &self.shapes
     }
 
     pub fn can_undo(&self) -> bool {
@@ -60,63 +83,106 @@ impl ScreenshotEditor {
         !self.redo.is_empty()
     }
 
+    pub fn add_shape(&mut self, shape: Shape) {
+        self.undo.push(Change::Shape(shape.clone()));
+        if self.undo.len() > MAX_HISTORY {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.shapes.push(shape);
+    }
+
+    pub fn clear_shapes(&mut self) {
+        if self.shapes.is_empty() {
+            return;
+        }
+        let previous = std::mem::take(&mut self.shapes);
+        self.undo.push(Change::Shapes(previous));
+        if self.undo.len() > MAX_HISTORY {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.undo.pop() else {
+        let Some(change) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(std::mem::replace(&mut self.image, previous));
+        match change {
+            Change::Shape(_) => {
+                if let Some(removed) = self.shapes.pop() {
+                    self.redo.push(Change::Shape(removed));
+                } else {
+                    return false;
+                }
+            }
+            Change::Shapes(previous) => {
+                let current = std::mem::replace(&mut self.shapes, previous);
+                self.redo.push(Change::Shapes(current));
+            }
+            Change::Base {
+                previous,
+                previous_shapes,
+            } => {
+                let current_base = std::mem::replace(&mut self.base, previous);
+                let current_shapes = std::mem::replace(&mut self.shapes, previous_shapes);
+                self.redo.push(Change::Base {
+                    previous: current_base,
+                    previous_shapes: current_shapes,
+                });
+            }
+        }
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else {
+        let Some(change) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(std::mem::replace(&mut self.image, next));
+        match change {
+            Change::Shape(shape) => {
+                self.undo.push(Change::Shape(shape.clone()));
+                self.shapes.push(shape);
+            }
+            Change::Shapes(previous) => {
+                let current = std::mem::replace(&mut self.shapes, previous);
+                self.undo.push(Change::Shapes(current));
+            }
+            Change::Base {
+                previous,
+                previous_shapes,
+            } => {
+                let current_base = std::mem::replace(&mut self.base, previous);
+                let current_shapes = std::mem::replace(&mut self.shapes, previous_shapes);
+                self.undo.push(Change::Base {
+                    previous: current_base,
+                    previous_shapes: current_shapes,
+                });
+            }
+        }
         true
     }
 
-    /// Adds a gradient background and padding. `background` receives normalized
-    /// coordinates so the same operation backs every preset.
-    pub fn add_background(&mut self, padding: u32, background: impl Fn(f32, f32) -> Rgba<u8>) {
-        self.mutate(|image| {
-            let (width, height) = image.dimensions();
-            let canvas_width = width.saturating_add(padding * 2).max(1);
-            let canvas_height = height.saturating_add(padding * 2).max(1);
-            let mut canvas = ImageBuffer::new(canvas_width, canvas_height);
-            for y in 0..canvas_height {
-                let y_ratio = if canvas_height > 1 {
-                    y as f32 / (canvas_height - 1) as f32
-                } else {
-                    0.0
-                };
-                for x in 0..canvas_width {
-                    let x_ratio = if canvas_width > 1 {
-                        x as f32 / (canvas_width - 1) as f32
-                    } else {
-                        0.0
-                    };
-                    canvas.put_pixel(x, y, background(x_ratio, y_ratio));
-                }
-            }
-            image::imageops::overlay(&mut canvas, &image, padding.into(), padding.into());
-            canvas
-        });
+    /// Replaces the composed base (for example after switching the background)
+    /// while keeping the annotations already drawn on top of it.
+    pub fn replace_base(&mut self, base: RgbaImage) {
+        self.base = base;
+        self.undo.clear();
+        self.redo.clear();
     }
 
     /// Crops a centered square, the most common screenshot-editor operation.
     pub fn crop_center_square(&mut self) {
-        self.mutate(|image| {
-            let (width, height) = image.dimensions();
-            let side = width.min(height).max(1);
-            let x = (width - side) / 2;
-            let y = (height - side) / 2;
-            image::imageops::crop_imm(&image, x, y, side, side).to_image()
-        });
+        let (width, height) = self.base.dimensions();
+        let side = width.min(height).max(1);
+        let x = (width - side) / 2;
+        let y = (height - side) / 2;
+        self.crop(x, y, side, side)
+            .expect("the centered square always fits the image");
     }
 
     pub fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
-        let (image_width, image_height) = self.image.dimensions();
+        let (image_width, image_height) = self.base.dimensions();
         if width == 0
             || height == 0
             || x.saturating_add(width) > image_width
@@ -124,78 +190,33 @@ impl ScreenshotEditor {
         {
             return Err("crop rectangle is outside the screenshot".to_owned());
         }
-        self.mutate(|image| image::imageops::crop_imm(&image, x, y, width, height).to_image());
+        self.record_base_change();
+        self.base = image::imageops::crop_imm(&self.base, x, y, width, height).to_image();
+        // Annotations were positioned against the previous frame; dropping them
+        // keeps the canvas honest, and undo restores both the base and the shapes.
+        self.shapes.clear();
         Ok(())
     }
 
     pub fn blur(&mut self, sigma: f32) {
         let sigma = sigma.clamp(0.5, 20.0);
-        self.mutate(|image| image::imageops::blur(&image, sigma));
+        self.record_base_change();
+        self.base = image::imageops::blur(&self.base, sigma);
     }
 
-    pub fn draw_rectangle(&mut self, margin: u32, color: Rgba<u8>, thickness: u32) {
-        self.mutate(|mut image| {
-            let (width, height) = image.dimensions();
-            let margin = margin
-                .min(width.saturating_sub(2) / 2)
-                .min(height.saturating_sub(2) / 2);
-            let thickness = thickness.max(1).min(width.min(height) / 2).max(1);
-            let left = margin;
-            let top = margin;
-            let right = width.saturating_sub(1 + margin);
-            let bottom = height.saturating_sub(1 + margin);
-            for offset in 0..thickness {
-                let left = left.saturating_add(offset);
-                let right = right.saturating_sub(offset);
-                let top = top.saturating_add(offset);
-                let bottom = bottom.saturating_sub(offset);
-                for x in left..=right {
-                    image.put_pixel(x, top, color);
-                    image.put_pixel(x, bottom, color);
-                }
-                for y in top..=bottom {
-                    image.put_pixel(left, y, color);
-                    image.put_pixel(right, y, color);
-                }
-            }
-            image
-        });
+    /// Composes the base bitmap with every annotation, in draw order.
+    pub fn render(&self) -> RgbaImage {
+        let mut image = self.base.clone();
+        for shape in &self.shapes {
+            draw_shape_on(&mut image, shape);
+        }
+        image
     }
 
-    pub fn draw_arrow(
-        &mut self,
-        start: (u32, u32),
-        end: (u32, u32),
-        color: Rgba<u8>,
-        thickness: u32,
-    ) {
-        self.mutate(|mut image| {
-            draw_line(&mut image, start, end, color, thickness.max(1));
-            let (width, height) = image.dimensions();
-            let length = ((end.0 as f32 - start.0 as f32).powi(2)
-                + (end.1 as f32 - start.1 as f32).powi(2))
-            .sqrt()
-            .max(1.0);
-            let head = (length * 0.22).clamp(8.0, 42.0);
-            let angle =
-                ((end.1 as f32 - start.1 as f32).atan2(end.0 as f32 - start.0 as f32)).to_degrees();
-            for offset in [-150.0_f32, 150.0] {
-                let radians = (angle + offset).to_radians();
-                let x = (end.0 as f32 + head * radians.cos())
-                    .round()
-                    .clamp(0.0, width.saturating_sub(1) as f32) as u32;
-                let y = (end.1 as f32 + head * radians.sin())
-                    .round()
-                    .clamp(0.0, height.saturating_sub(1) as f32) as u32;
-                draw_line(&mut image, end, (x, y), color, thickness.max(1));
-            }
-            image
-        });
-    }
-
+    #[cfg(test)]
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
         let mut bytes = std::io::Cursor::new(Vec::new());
-        self.image
+        self.render()
             .write_to(&mut bytes, image::ImageFormat::Png)
             .map_err(|error| format!("could not encode screenshot: {error}"))?;
         Ok(bytes.into_inner())
@@ -205,49 +226,124 @@ impl ScreenshotEditor {
         std::fs::create_dir_all(directory)
             .map_err(|error| format!("could not create screenshot folder: {error}"))?;
         let path = directory.join(format!("thandy-screenshot-{}.png", Uuid::new_v4()));
-        self.image
-            .save(&path)
-            .map_err(|error| format!("could not save screenshot: {error}"))?;
+        self.save_png_to(&path)?;
         Ok(path)
     }
 
     pub fn save_png_to(&self, path: &Path) -> Result<(), String> {
-        self.image
+        self.render()
             .save(path)
             .map_err(|error| format!("could not save screenshot: {error}"))
     }
 
-    fn mutate(&mut self, operation: impl FnOnce(RgbaImage) -> RgbaImage) {
-        let previous = self.image.clone();
-        let next = operation(previous.clone());
-        self.undo.push(previous);
+    fn record_base_change(&mut self) {
+        self.undo.push(Change::Base {
+            previous: self.base.clone(),
+            previous_shapes: self.shapes.clone(),
+        });
         if self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
         }
         self.redo.clear();
-        self.image = next;
+    }
+}
+
+/// Paints a shape over an existing bitmap. Used for committed annotations and
+/// for the live draft preview while the user is still dragging.
+pub fn draw_shape_on(image: &mut RgbaImage, shape: &Shape) {
+    apply_shape(image, shape);
+}
+
+fn apply_shape(image: &mut RgbaImage, shape: &Shape) {
+    match shape {
+        Shape::Stroke {
+            points,
+            color,
+            width,
+        } => {
+            if points.len() == 1 {
+                stamp(
+                    image,
+                    points[0].0.round() as i64,
+                    points[0].1.round() as i64,
+                    *color,
+                    *width,
+                );
+            }
+            for pair in points.windows(2) {
+                draw_line(image, pair[0], pair[1], *color, *width);
+            }
+        }
+        Shape::Line {
+            start,
+            end,
+            color,
+            width,
+        } => draw_line(image, *start, *end, *color, *width),
+        Shape::Arrow {
+            start,
+            end,
+            color,
+            width,
+        } => {
+            draw_line(image, *start, *end, *color, *width);
+            draw_arrow_head(image, *start, *end, *color, *width);
+        }
+        Shape::Rectangle {
+            start,
+            end,
+            color,
+            width,
+        } => {
+            let left = start.0.min(end.0);
+            let right = start.0.max(end.0);
+            let top = start.1.min(end.1);
+            let bottom = start.1.max(end.1);
+            draw_line(image, (left, top), (right, top), *color, *width);
+            draw_line(image, (right, top), (right, bottom), *color, *width);
+            draw_line(image, (right, bottom), (left, bottom), *color, *width);
+            draw_line(image, (left, bottom), (left, top), *color, *width);
+        }
+    }
+}
+
+fn draw_arrow_head(
+    image: &mut RgbaImage,
+    start: (f32, f32),
+    end: (f32, f32),
+    color: [u8; 4],
+    thickness: u32,
+) {
+    let length = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2))
+        .sqrt()
+        .max(1.0);
+    let head = (length * 0.22).clamp(8.0, 42.0);
+    let angle = (end.1 - start.1).atan2(end.0 - start.0).to_degrees();
+    for offset in [-150.0_f32, 150.0] {
+        let radians = (angle + offset).to_radians();
+        let point = (end.0 + head * radians.cos(), end.1 + head * radians.sin());
+        draw_line(image, end, point, color, thickness);
     }
 }
 
 fn draw_line(
     image: &mut RgbaImage,
-    start: (u32, u32),
-    end: (u32, u32),
-    color: Rgba<u8>,
+    start: (f32, f32),
+    end: (f32, f32),
+    color: [u8; 4],
     thickness: u32,
 ) {
-    let (width, height) = image.dimensions();
-    let mut x0 = start.0 as i64;
-    let mut y0 = start.1 as i64;
-    let x1 = end.0 as i64;
-    let y1 = end.1 as i64;
+    let mut x0 = start.0.round() as i64;
+    let mut y0 = start.1.round() as i64;
+    let x1 = end.0.round() as i64;
+    let y1 = end.1.round() as i64;
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut error = dx + dy;
     loop {
-        stamp(image, x0, y0, color, thickness, width, height);
+        stamp(image, x0, y0, color, thickness);
         if x0 == x1 && y0 == y1 {
             break;
         }
@@ -263,22 +359,15 @@ fn draw_line(
     }
 }
 
-fn stamp(
-    image: &mut RgbaImage,
-    x: i64,
-    y: i64,
-    color: Rgba<u8>,
-    thickness: u32,
-    width: u32,
-    height: u32,
-) {
-    let radius = thickness / 2;
+fn stamp(image: &mut RgbaImage, x: i64, y: i64, color: [u8; 4], thickness: u32) {
+    let (width, height) = image.dimensions();
+    let radius = thickness.max(1) / 2;
     for offset_y in -(radius as i64)..=(radius as i64) {
         for offset_x in -(radius as i64)..=(radius as i64) {
             let px = x + offset_x;
             let py = y + offset_y;
             if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
-                image.put_pixel(px as u32, py as u32, color);
+                image.put_pixel(px as u32, py as u32, Rgba(color));
             }
         }
     }
@@ -295,6 +384,15 @@ mod tests {
         ScreenshotEditor::from_image(image)
     }
 
+    fn red_rectangle() -> Shape {
+        Shape::Rectangle {
+            start: (2.0, 2.0),
+            end: (100.0, 60.0),
+            color: [255, 0, 0, 255],
+            width: 3,
+        }
+    }
+
     #[test]
     fn crop_and_undo_redo_restore_dimensions() {
         let mut editor = sample();
@@ -309,27 +407,65 @@ mod tests {
     }
 
     #[test]
-    fn background_and_blur_change_pixels_without_changing_undo_contract() {
+    fn blur_preserves_annotations_and_undo_keeps_shapes() {
         let mut editor = sample();
-        editor.add_background(10, |x, y| {
-            Rgba([(x * 255.0) as u8, (y * 255.0) as u8, 40, 255])
-        });
-        assert_eq!(editor.dimensions(), (140, 100));
+        editor.add_shape(red_rectangle());
         editor.blur(2.0);
+        assert_eq!(editor.shapes().len(), 1);
         assert!(editor.can_undo());
+        assert!(editor.undo());
+        assert_eq!(editor.shapes().len(), 1);
         let bytes = editor.to_png_bytes().expect("encode png");
         assert!(bytes.starts_with(b"\x89PNG"));
     }
 
     #[test]
-    fn annotations_change_pixels_and_validates_crop() {
+    fn shapes_change_pixels_and_clear_is_undoable() {
         let mut editor = sample();
-        let before = editor.image().get_pixel(0, 0).0;
-        editor.draw_rectangle(0, Rgba(ANNOTATION_COLOR), 2);
-        assert_ne!(editor.image().get_pixel(0, 0).0, before);
-        editor.draw_arrow((10, 10), (80, 50), Rgba(CROP_COLOR), 3);
+        let before = editor.render().get_pixel(0, 0).0;
+        editor.add_shape(red_rectangle());
+        let after = editor.render().get_pixel(4, 2).0;
+        assert_ne!(before, after);
+        assert_eq!(after, [255, 0, 0, 255]);
+        editor.clear_shapes();
+        assert!(editor.shapes().is_empty());
+        assert!(editor.undo());
+        assert_eq!(editor.shapes().len(), 1);
+    }
+
+    #[test]
+    fn annotations_survive_a_background_swap_and_crop_validates() {
+        let mut editor = sample();
+        editor.add_shape(red_rectangle());
+        editor.replace_base(RgbaImage::from_pixel(120, 80, Rgba([0, 0, 0, 255])));
+        assert_eq!(editor.shapes().len(), 1);
         assert!(editor.crop(0, 0, 20, 20).is_ok());
         assert!(editor.crop(10, 10, 20, 20).is_err());
+    }
+
+    #[test]
+    fn every_tool_renders_without_panicking() {
+        let mut editor = sample();
+        editor.add_shape(Shape::Stroke {
+            points: vec![(10.0, 10.0), (20.0, 22.0), (40.0, 18.0)],
+            color: ANNOTATION_COLOR,
+            width: 4,
+        });
+        editor.add_shape(Shape::Line {
+            start: (5.0, 70.0),
+            end: (115.0, 70.0),
+            color: CROP_COLOR,
+            width: 2,
+        });
+        editor.add_shape(Shape::Arrow {
+            start: (10.0, 10.0),
+            end: (80.0, 50.0),
+            color: CROP_COLOR,
+            width: 3,
+        });
+        editor.add_shape(red_rectangle());
+        assert_eq!(editor.shapes().len(), 4);
+        assert_eq!(editor.render().dimensions(), (120, 80));
     }
 
     #[test]

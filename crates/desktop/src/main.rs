@@ -270,6 +270,39 @@ impl std::fmt::Display for ScreenshotBackground {
     }
 }
 
+/// Annotation tools available on the screenshot canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScreenshotTool {
+    #[default]
+    Pen,
+    Line,
+    Arrow,
+    Rectangle,
+}
+
+impl ScreenshotTool {
+    const ALL: &'static [Self] = &[Self::Pen, Self::Line, Self::Arrow, Self::Rectangle];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pen => "Pen",
+            Self::Line => "Line",
+            Self::Arrow => "Arrow",
+            Self::Rectangle => "Square",
+        }
+    }
+}
+
+/// Swatches offered by the annotator. The first one matches the app accent.
+const SCREENSHOT_COLORS: [[u8; 4]; 6] = [
+    screenshot_editor::ANNOTATION_COLOR,
+    [255, 92, 122, 255],
+    [62, 224, 176, 255],
+    [255, 200, 87, 255],
+    [255, 255, 255, 255],
+    [10, 12, 20, 255],
+];
+
 impl ShortcutInputKind {
     const ALL: &'static [Self] = &[
         Self::Screenshot,
@@ -523,7 +556,13 @@ struct App {
     shortcut_screenshot_original: Option<PathBuf>,
     shortcut_screenshot_preview: Option<PathBuf>,
     shortcut_screenshot_background: ScreenshotBackground,
-    shortcut_screenshot_square: bool,
+    screenshot_tool: ScreenshotTool,
+    screenshot_color: [u8; 4],
+    screenshot_thickness: u32,
+    screenshot_preview_handle: Option<iced::widget::image::Handle>,
+    screenshot_canvas_size: iced::Size,
+    screenshot_pointer: Option<iced::Point>,
+    screenshot_drag: Option<ScreenshotDrag>,
     temporary_upload_files: Vec<PathBuf>,
     startup_prompt_pending: bool,
     clipboard_items: Vec<ClipboardItem>,
@@ -742,7 +781,13 @@ impl App {
             shortcut_screenshot_original: None,
             shortcut_screenshot_preview: None,
             shortcut_screenshot_background: ScreenshotBackground::Aurora,
-            shortcut_screenshot_square: false,
+            screenshot_tool: ScreenshotTool::default(),
+            screenshot_color: SCREENSHOT_COLORS[0],
+            screenshot_thickness: 4,
+            screenshot_preview_handle: None,
+            screenshot_canvas_size: iced::Size::new(780.0, 300.0),
+            screenshot_pointer: None,
+            screenshot_drag: None,
             temporary_upload_files: Vec::new(),
             startup_prompt_pending: !startup_prompt_dismissed && !startup_enabled,
             clipboard_items,
@@ -1028,11 +1073,15 @@ impl App {
                 Ok(path) => {
                     self.shortcut_screenshot_original = Some(path);
                     self.shortcut_screenshot_background = ScreenshotBackground::Aurora;
-                    self.shortcut_screenshot_square = false;
-                    if let Err(error) = self.refresh_screenshot_preview() {
+                    self.screenshot_tool = ScreenshotTool::default();
+                    self.screenshot_color = SCREENSHOT_COLORS[0];
+                    self.screenshot_thickness = 4;
+                    self.screenshot_drag = None;
+                    self.screenshot_pointer = None;
+                    if let Err(error) = self.reset_screenshot_editor() {
                         self.status = format!("Could not prepare screenshot editor: {error}");
                     } else {
-                        self.status = "Screenshot captured. Add a square or choose a background, then send it with the API request.".to_owned();
+                        self.status = "Screenshot captured. Pick a tool and drag on the preview to draw, or send it as is.".to_owned();
                         return self.open_shortcut_input_window(action_id);
                     }
                 }
@@ -1040,16 +1089,89 @@ impl App {
             },
             Message::ScreenshotBackgroundChanged(background) => {
                 self.shortcut_screenshot_background = background;
-                if let Err(error) = self.refresh_screenshot_preview() {
+                if let Err(error) = self.rebuild_screenshot_base() {
                     self.status = format!("Could not update screenshot preview: {error}");
+                } else {
+                    self.status = "Background updated. Your annotations were kept.".to_owned();
                 }
             }
-            Message::ScreenshotSquareToggled => {
-                self.shortcut_screenshot_square = !self.shortcut_screenshot_square;
-                if let Err(error) = self.refresh_screenshot_preview() {
-                    self.status = format!("Could not update screenshot preview: {error}");
+            Message::ScreenshotToolChanged(tool) => {
+                self.screenshot_tool = tool;
+                self.status = match tool {
+                    ScreenshotTool::Pen => {
+                        "Pen selected. Drag on the preview to draw freehand.".to_owned()
+                    }
+                    ScreenshotTool::Line => {
+                        "Line selected. Drag from where the line starts to where it ends."
+                            .to_owned()
+                    }
+                    ScreenshotTool::Arrow => {
+                        "Arrow selected. Drag from the tail to the point the arrow should hit."
+                            .to_owned()
+                    }
+                    ScreenshotTool::Rectangle => {
+                        "Square selected. Drag from one corner to the opposite corner.".to_owned()
+                    }
+                };
+            }
+            Message::ScreenshotColorChanged(color) => self.screenshot_color = color,
+            Message::ScreenshotThicknessChanged(thickness) => {
+                self.screenshot_thickness = thickness;
+            }
+            Message::ScreenshotCanvasResized(size) => self.screenshot_canvas_size = size,
+            Message::ScreenshotPointerMoved(position) => {
+                self.screenshot_pointer = Some(position);
+                if self.screenshot_drag.is_some() {
+                    let point = self.screenshot_clamped_point(position);
+                    if let Some(drag) = self.screenshot_drag.as_mut() {
+                        drag.current = point;
+                        if self.screenshot_tool == ScreenshotTool::Pen {
+                            drag.points.push(point);
+                        }
+                    }
+                    self.refresh_screenshot_handle_with_draft();
                 }
             }
+            Message::ScreenshotPointerPressed => {
+                if let Some(position) = self.screenshot_pointer
+                    && let Some(start) = self.screenshot_image_point(position)
+                {
+                    self.screenshot_drag = Some(ScreenshotDrag {
+                        start,
+                        current: start,
+                        points: vec![start],
+                    });
+                    self.status = "Drawing… release the mouse button to commit.".to_owned();
+                }
+            }
+            Message::ScreenshotPointerReleased => {
+                let Some(drag) = self.screenshot_drag.take() else {
+                    return Task::none();
+                };
+                let shape = screenshot_drag_shape(
+                    self.screenshot_tool,
+                    self.screenshot_color,
+                    self.screenshot_thickness,
+                    &drag,
+                );
+                let Some(shape) = shape else {
+                    self.status =
+                        "Keep the button pressed while you move to draw a shape.".to_owned();
+                    self.refresh_screenshot_handle_with_draft();
+                    return Task::none();
+                };
+                if let Some(editor) = self.screenshot_editor.as_mut() {
+                    editor.add_shape(shape);
+                }
+                match self.sync_screenshot_preview() {
+                    Ok(()) => {
+                        self.status =
+                            "Drawing added. Drag again for another mark, or send it.".to_owned()
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Message::ScreenshotPointerExited => self.screenshot_pointer = None,
             Message::PickShortcutFile => {
                 return Task::perform(
                     async {
@@ -2175,40 +2297,35 @@ impl App {
                 }
             }
             Message::ScreenshotUndo => {
-                return self.edit_screenshot(|editor| {
+                return self.edit_screenshot("Last action undone.", |editor| {
                     editor.undo();
                 });
             }
             Message::ScreenshotRedo => {
-                return self.edit_screenshot(|editor| {
+                return self.edit_screenshot("Action restored.", |editor| {
                     editor.redo();
                 });
             }
+            Message::ScreenshotClear => {
+                return self.edit_screenshot(
+                    "Drawings cleared. Undo brings them back.",
+                    |editor| {
+                        editor.clear_shapes();
+                    },
+                );
+            }
             Message::ScreenshotBlur => {
-                return self.edit_screenshot(|editor| {
+                return self.edit_screenshot("Background blurred.", |editor| {
                     editor.blur(6.0);
                 });
             }
-            Message::ScreenshotRectangle => {
-                return self.edit_screenshot(|editor| {
-                    editor.draw_rectangle(24, image::Rgba(screenshot_editor::ANNOTATION_COLOR), 5);
-                });
-            }
-            Message::ScreenshotArrow => {
-                return self.edit_screenshot(|editor| {
-                    let (width, height) = editor.dimensions();
-                    editor.draw_arrow(
-                        (width / 5, height / 5),
-                        (width.saturating_mul(4) / 5, height.saturating_mul(4) / 5),
-                        image::Rgba(screenshot_editor::CROP_COLOR),
-                        5,
-                    );
-                });
-            }
             Message::ScreenshotCropSquare => {
-                return self.edit_screenshot(|editor| {
-                    editor.crop_center_square();
-                });
+                return self.edit_screenshot(
+                    "Cropped to a centered square. Drawings were cleared so they stay aligned.",
+                    |editor| {
+                        editor.crop_center_square();
+                    },
+                );
             }
             Message::ScreenshotSave => {
                 if let Some(editor) = &self.screenshot_editor {
@@ -2425,6 +2542,7 @@ impl App {
             clipboard_monitor::subscription().map(Message::ClipboardEvent),
             iced::event::listen_with(history_keyboard_event),
             iced::event::listen_with(shortcut_capture_event),
+            iced::event::listen_with(screenshot_release_event),
             iced::window::events().map(|(id, event)| Message::WindowEvent(id, event)),
             iced::Subscription::run(boot_stream).map(|()| Message::BootFinished),
             iced::window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
@@ -2633,8 +2751,14 @@ impl App {
             if let Some(path) = self.shortcut_screenshot_preview.take() {
                 let _ = fs::remove_file(path);
             }
-            self.shortcut_screenshot_square = false;
+            self.screenshot_editor = None;
+            self.screenshot_preview_handle = None;
+            self.screenshot_drag = None;
+            self.screenshot_pointer = None;
             self.shortcut_screenshot_background = ScreenshotBackground::Aurora;
+            self.screenshot_tool = ScreenshotTool::default();
+            self.screenshot_color = SCREENSHOT_COLORS[0];
+            self.screenshot_thickness = 4;
         }
     }
 
@@ -3281,22 +3405,125 @@ impl App {
         Task::batch([run, close])
     }
 
-    fn refresh_screenshot_preview(&mut self) -> Result<(), String> {
+    fn reset_screenshot_editor(&mut self) -> Result<(), String> {
         let original = self
             .shortcut_screenshot_original
-            .as_ref()
+            .clone()
             .ok_or_else(|| "No screenshot is open in the editor.".to_owned())?;
-        let preview = render_screenshot_preview(
-            original,
-            self.shortcut_screenshot_background,
-            self.shortcut_screenshot_square,
-        )?;
-        if let Some(previous) = self.shortcut_screenshot_preview.replace(preview)
-            && previous != *original
-        {
+        if let Some(previous) = self.shortcut_screenshot_preview.take() {
             let _ = fs::remove_file(previous);
         }
+        let base = render_screenshot_base(&original, self.shortcut_screenshot_background)?;
+        self.screenshot_editor = Some(screenshot_editor::ScreenshotEditor::from_image(base));
+        self.shortcut_screenshot_preview = Some(screenshot_preview_path()?);
+        self.sync_screenshot_preview()
+    }
+
+    /// Rebuilds the background composition from the untouched capture while
+    /// keeping the drawings the user already added on top of it.
+    fn rebuild_screenshot_base(&mut self) -> Result<(), String> {
+        let original = self
+            .shortcut_screenshot_original
+            .clone()
+            .ok_or_else(|| "No screenshot is open in the editor.".to_owned())?;
+        let base = render_screenshot_base(&original, self.shortcut_screenshot_background)?;
+        if let Some(editor) = self.screenshot_editor.as_mut() {
+            editor.replace_base(base);
+        } else {
+            self.screenshot_editor = Some(screenshot_editor::ScreenshotEditor::from_image(base));
+        }
+        if self.shortcut_screenshot_preview.is_none() {
+            self.shortcut_screenshot_preview = Some(screenshot_preview_path()?);
+        }
+        self.sync_screenshot_preview()
+    }
+
+    /// Writes the current composition to the upload file and refreshes the
+    /// in-memory handle so the preview repaints without decoding the PNG again.
+    fn sync_screenshot_preview(&mut self) -> Result<(), String> {
+        let editor = self
+            .screenshot_editor
+            .as_ref()
+            .ok_or_else(|| "There is no screenshot to edit.".to_owned())?;
+        let path = self
+            .shortcut_screenshot_preview
+            .as_ref()
+            .ok_or_else(|| "The screenshot preview file is missing.".to_owned())?
+            .clone();
+        editor.save_png_to(&path)?;
+        let image = editor.render();
+        let (width, height) = image.dimensions();
+        self.screenshot_preview_handle = Some(iced::widget::image::Handle::from_rgba(
+            width,
+            height,
+            image.into_raw(),
+        ));
         Ok(())
+    }
+
+    fn screenshot_image_rect(&self) -> iced::Rectangle {
+        let image = self
+            .screenshot_editor
+            .as_ref()
+            .map(|editor| editor.dimensions())
+            .unwrap_or((1, 1));
+        fit_image_rect(self.screenshot_canvas_size, image)
+    }
+
+    fn screenshot_image_point(&self, position: iced::Point) -> Option<(f32, f32)> {
+        let rect = self.screenshot_image_rect();
+        if !rect.contains(position) {
+            return None;
+        }
+        let (width, height) = self
+            .screenshot_editor
+            .as_ref()
+            .map(|editor| editor.dimensions())
+            .unwrap_or((1, 1));
+        let scale = rect.width / width.max(1) as f32;
+        Some((
+            ((position.x - rect.x) / scale).clamp(0.0, width.saturating_sub(1) as f32),
+            ((position.y - rect.y) / scale).clamp(0.0, height.saturating_sub(1) as f32),
+        ))
+    }
+
+    fn screenshot_clamped_point(&self, position: iced::Point) -> (f32, f32) {
+        let rect = self.screenshot_image_rect();
+        let (width, height) = self
+            .screenshot_editor
+            .as_ref()
+            .map(|editor| editor.dimensions())
+            .unwrap_or((1, 1));
+        let scale = rect.width / width.max(1) as f32;
+        (
+            ((position.x - rect.x) / scale).clamp(0.0, width.saturating_sub(1) as f32),
+            ((position.y - rect.y) / scale).clamp(0.0, height.saturating_sub(1) as f32),
+        )
+    }
+
+    /// Live preview: composes committed shapes plus the shape still being
+    /// dragged, without touching the upload file until the drag ends.
+    fn refresh_screenshot_handle_with_draft(&mut self) {
+        let Some(editor) = self.screenshot_editor.as_ref() else {
+            return;
+        };
+        let mut image = editor.render();
+        if let Some(drag) = self.screenshot_drag.as_ref()
+            && let Some(shape) = screenshot_drag_shape(
+                self.screenshot_tool,
+                self.screenshot_color,
+                self.screenshot_thickness,
+                drag,
+            )
+        {
+            screenshot_editor::draw_shape_on(&mut image, &shape);
+        }
+        let (width, height) = image.dimensions();
+        self.screenshot_preview_handle = Some(iced::widget::image::Handle::from_rgba(
+            width,
+            height,
+            image.into_raw(),
+        ));
     }
 
     fn create_webhook(&mut self) {
@@ -5079,32 +5306,17 @@ impl App {
 
     fn edit_screenshot(
         &mut self,
+        success: &'static str,
         operation: impl FnOnce(&mut screenshot_editor::ScreenshotEditor),
     ) -> Task<Message> {
-        if self.screenshot_editor.is_none()
-            && let Some(path) = &self.shortcut_screenshot_preview
-        {
-            match screenshot_editor::ScreenshotEditor::open(path) {
-                Ok(editor) => self.screenshot_editor = Some(editor),
-                Err(error) => {
-                    self.status = error;
-                    return Task::none();
-                }
-            }
-        }
         let Some(editor) = self.screenshot_editor.as_mut() else {
             self.status = "There is no screenshot to edit.".to_owned();
             return Task::none();
         };
         operation(editor);
-        if let Some(path) = self.shortcut_screenshot_preview.clone() {
-            match editor.save_png_to(&path) {
-                Ok(()) => {
-                    self.status =
-                        "Screenshot updated. The annotated image will be uploaded.".to_owned()
-                }
-                Err(error) => self.status = error,
-            }
+        match self.sync_screenshot_preview() {
+            Ok(()) => self.status = success.to_owned(),
+            Err(error) => self.status = error,
         }
         Task::none()
     }
@@ -6575,23 +6787,105 @@ impl App {
         }
         let input_details: Element<'_, Message> = match input_kind {
             "screenshot" => {
-                let preview: Element<'_, Message> = self
-                    .shortcut_screenshot_preview
-                    .as_ref()
-                    .map(|path| {
-                        iced::widget::image(iced::widget::image::Handle::from_path(path.clone()))
+                let annotator: Element<'_, Message> = match self.screenshot_preview_handle.clone()
+                {
+                    Some(handle) => {
+                        let preview = iced::widget::image(handle)
                             .content_fit(iced::ContentFit::Contain)
                             .width(Length::Fill)
-                            .height(Length::Fixed(250.0))
+                            .height(Length::Fixed(300.0));
+                        let measured = sensor(preview)
+                            .on_show(Message::ScreenshotCanvasResized)
+                            .on_resize(Message::ScreenshotCanvasResized);
+                        mouse_area(measured)
+                            .on_press(Message::ScreenshotPointerPressed)
+                            .on_release(Message::ScreenshotPointerReleased)
+                            .on_move(Message::ScreenshotPointerMoved)
+                            .on_exit(Message::ScreenshotPointerExited)
+                            .interaction(iced::mouse::Interaction::Crosshair)
                             .into()
-                    })
-                    .unwrap_or_else(|| {
-                        container(text("Screenshot preview unavailable").color(MUTED_COLOR))
-                            .height(Length::Fixed(250.0))
-                            .center_x(Length::Fill)
-                            .center_y(Length::Fill)
-                            .into()
-                    });
+                    }
+                    None => container(text("Screenshot preview unavailable").color(MUTED_COLOR))
+                        .height(Length::Fixed(300.0))
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .into(),
+                };
+
+                let mut tool_buttons: Vec<Element<'_, Message>> = Vec::new();
+                tool_buttons.push(text("Draw").size(12).color(MUTED_COLOR).into());
+                for tool in ScreenshotTool::ALL {
+                    tool_buttons.push(
+                        button(tool.label())
+                            .style(if self.screenshot_tool == *tool {
+                                selected_button_style
+                            } else {
+                                neutral_button_style
+                            })
+                            .on_press(Message::ScreenshotToolChanged(*tool))
+                            .into(),
+                    );
+                }
+                tool_buttons.push(text("Size").size(12).color(MUTED_COLOR).into());
+                for (label, value) in [("Thin", 2_u32), ("Medium", 4), ("Thick", 8)] {
+                    tool_buttons.push(
+                        button(label)
+                            .style(if self.screenshot_thickness == value {
+                                selected_button_style
+                            } else {
+                                neutral_button_style
+                            })
+                            .on_press(Message::ScreenshotThicknessChanged(value))
+                            .into(),
+                    );
+                }
+                tool_buttons.push(iced::widget::Space::new().width(16).into());
+                for rgba in SCREENSHOT_COLORS {
+                    let selected = self.screenshot_color == rgba;
+                    tool_buttons.push(
+                        button("")
+                            .width(Length::Fixed(22.0))
+                            .height(Length::Fixed(22.0))
+                            .padding(0)
+                            .style(move |_theme, status| {
+                                let width = if selected
+                                    || status == iced::widget::button::Status::Hovered
+                                {
+                                    2.0
+                                } else {
+                                    1.0
+                                };
+                                iced::widget::button::Style {
+                                    background: Some(Background::Color(Color::from_rgba8(
+                                        rgba[0],
+                                        rgba[1],
+                                        rgba[2],
+                                        rgba[3] as f32 / 255.0,
+                                    ))),
+                                    border: Border::default().rounded(11).width(width).color(
+                                        if selected {
+                                            Color::WHITE
+                                        } else {
+                                            Color::from_rgba8(255, 255, 255, 0.30)
+                                        },
+                                    ),
+                                    ..iced::widget::button::Style::default()
+                                }
+                            })
+                            .on_press(Message::ScreenshotColorChanged(rgba))
+                            .into(),
+                    );
+                }
+
+                let can_undo = self
+                    .screenshot_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.can_undo());
+                let can_redo = self
+                    .screenshot_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.can_redo());
+
                 column![
                     row![
                         text("Background").size(12).color(MUTED_COLOR),
@@ -6604,42 +6898,37 @@ impl App {
                         .padding([6, 8])
                         .style(method_pick_style)
                         .menu_style(pick_menu_style),
-                        button(if self.shortcut_screenshot_square {
-                            "✓ Square added"
-                        } else {
-                            "＋ Add square"
-                        })
-                        .style(if self.shortcut_screenshot_square {
-                            selected_button_style
-                        } else {
-                            neutral_button_style
-                        })
-                        .on_press(Message::ScreenshotSquareToggled),
                         iced::widget::Space::new().width(Length::Fill),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    container(preview)
-                        .height(Length::Fixed(270.0))
+                    container(annotator)
+                        .height(Length::Fixed(316.0))
                         .width(Length::Fill)
                         .padding(8)
                         .style(context_menu_style),
-                    text("The original capture stays untouched. Background and square are rendered into the upload copy.")
+                    text("Drag directly on the preview: the tool you pick decides what the drag draws.")
                         .size(11)
                         .color(MUTED_COLOR),
+                    row(tool_buttons)
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .wrap(),
                     row![
-                        text("Annotate").size(12).color(MUTED_COLOR),
-                        button("Undo").on_press(Message::ScreenshotUndo),
-                        button("Redo").on_press(Message::ScreenshotRedo),
+                        text("Edit").size(12).color(MUTED_COLOR),
+                        button("Undo").on_press_maybe(can_undo.then_some(Message::ScreenshotUndo)),
+                        button("Redo").on_press_maybe(can_redo.then_some(Message::ScreenshotRedo)),
                         button("Crop square").on_press(Message::ScreenshotCropSquare),
                         button("Blur").on_press(Message::ScreenshotBlur),
-                        button("Rectangle").on_press(Message::ScreenshotRectangle),
-                        button("Arrow").on_press(Message::ScreenshotArrow),
+                        button("Clear drawings").on_press(Message::ScreenshotClear),
                         iced::widget::Space::new().width(Length::Fill),
                         button("Save copy").on_press(Message::ScreenshotSave),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
+                    text("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded.")
+                        .size(11)
+                        .color(MUTED_COLOR),
                 ]
                 .spacing(8)
                 .into()
@@ -9376,11 +9665,67 @@ fn attach_input_text(prepared: &mut PreparedRequest, text: &str) {
     }
 }
 
-fn render_screenshot_preview(
+/// In-progress drag, in image coordinates.
+struct ScreenshotDrag {
+    start: (f32, f32),
+    current: (f32, f32),
+    points: Vec<(f32, f32)>,
+}
+
+fn fit_image_rect(canvas: iced::Size, image: (u32, u32)) -> iced::Rectangle {
+    let image_width = image.0.max(1) as f32;
+    let image_height = image.1.max(1) as f32;
+    let scale = (canvas.width / image_width).min(canvas.height / image_height);
+    let width = image_width * scale;
+    let height = image_height * scale;
+    iced::Rectangle {
+        x: (canvas.width - width) / 2.0,
+        y: (canvas.height - height) / 2.0,
+        width,
+        height,
+    }
+}
+
+fn screenshot_drag_shape(
+    tool: ScreenshotTool,
+    color: [u8; 4],
+    thickness: u32,
+    drag: &ScreenshotDrag,
+) -> Option<screenshot_editor::Shape> {
+    let distance =
+        ((drag.current.0 - drag.start.0).powi(2) + (drag.current.1 - drag.start.1).powi(2)).sqrt();
+    match tool {
+        ScreenshotTool::Pen if drag.points.len() >= 2 => Some(screenshot_editor::Shape::Stroke {
+            points: drag.points.clone(),
+            color,
+            width: thickness,
+        }),
+        ScreenshotTool::Line if distance >= 2.0 => Some(screenshot_editor::Shape::Line {
+            start: drag.start,
+            end: drag.current,
+            color,
+            width: thickness,
+        }),
+        ScreenshotTool::Arrow if distance >= 2.0 => Some(screenshot_editor::Shape::Arrow {
+            start: drag.start,
+            end: drag.current,
+            color,
+            width: thickness,
+        }),
+        ScreenshotTool::Rectangle if distance >= 2.0 => Some(screenshot_editor::Shape::Rectangle {
+            start: drag.start,
+            end: drag.current,
+            color,
+            width: thickness,
+        }),
+        _ => None,
+    }
+}
+
+fn render_screenshot_base(
     original_path: &std::path::Path,
     background: ScreenshotBackground,
-    add_square: bool,
-) -> Result<PathBuf, String> {
+) -> Result<image::RgbaImage, String> {
     const PADDING: u32 = 48;
     let screenshot = image::open(original_path)
         .map_err(|error| format!("could not open screenshot: {error}"))?
@@ -9422,38 +9767,14 @@ fn render_screenshot_preview(
         }
     }
     image::imageops::overlay(&mut canvas, &screenshot, PADDING.into(), PADDING.into());
+    Ok(canvas)
+}
 
-    if add_square {
-        let side = width.min(height).max(24) / 3;
-        let left = PADDING + width.saturating_sub(side) / 2;
-        let top = PADDING + height.saturating_sub(side) / 2;
-        let stroke = 5_u32.min((side / 6).max(1));
-        let right = left.saturating_add(side.saturating_sub(1));
-        let bottom = top.saturating_add(side.saturating_sub(1));
-        for thickness in 0..stroke {
-            let upper = top + thickness;
-            let lower = bottom.saturating_sub(thickness);
-            let start = left + thickness;
-            let end = right.saturating_sub(thickness);
-            for x in start..=end {
-                canvas.put_pixel(x, upper, image::Rgba([214, 91, 255, 255]));
-                canvas.put_pixel(x, lower, image::Rgba([214, 91, 255, 255]));
-            }
-            for y in upper..=lower {
-                canvas.put_pixel(start, y, image::Rgba([214, 91, 255, 255]));
-                canvas.put_pixel(end, y, image::Rgba([214, 91, 255, 255]));
-            }
-        }
-    }
-
+fn screenshot_preview_path() -> Result<PathBuf, String> {
     let output_dir = std::env::temp_dir().join("thandy");
     fs::create_dir_all(&output_dir)
         .map_err(|error| format!("could not create screenshot preview folder: {error}"))?;
-    let output_path = output_dir.join(format!("screenshot-preview-{}.png", Uuid::new_v4()));
-    canvas
-        .save(&output_path)
-        .map_err(|error| format!("could not render screenshot preview: {error}"))?;
-    Ok(output_path)
+    Ok(output_dir.join(format!("screenshot-preview-{}.png", Uuid::new_v4())))
 }
 
 fn blend_rgb(start: [u8; 3], end: [u8; 3], ratio: f32) -> [u8; 3] {
@@ -9932,7 +10253,15 @@ enum Message {
     ShortcutInputKindChanged(ShortcutInputKind),
     ScreenshotCaptured(Uuid, Result<PathBuf, String>),
     ScreenshotBackgroundChanged(ScreenshotBackground),
-    ScreenshotSquareToggled,
+    ScreenshotToolChanged(ScreenshotTool),
+    ScreenshotColorChanged([u8; 4]),
+    ScreenshotThicknessChanged(u32),
+    ScreenshotCanvasResized(iced::Size),
+    ScreenshotPointerMoved(iced::Point),
+    ScreenshotPointerPressed,
+    ScreenshotPointerReleased,
+    ScreenshotPointerExited,
+    ScreenshotClear,
     PickShortcutFile,
     ShortcutFilePicked(Option<PathBuf>),
     ClearShortcutFile,
@@ -10055,8 +10384,6 @@ enum Message {
     ScreenshotUndo,
     ScreenshotRedo,
     ScreenshotBlur,
-    ScreenshotRectangle,
-    ScreenshotArrow,
     ScreenshotCropSquare,
     ScreenshotSave,
     PaletteToggle,
@@ -10201,6 +10528,19 @@ fn shortcut_key_label(
     character
         .is_ascii_alphanumeric()
         .then(|| character.to_ascii_uppercase().to_string())
+}
+
+fn screenshot_release_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window_id: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            Some(Message::ScreenshotPointerReleased)
+        }
+        _ => None,
+    }
 }
 
 fn shortcut_capture_event(
@@ -10504,6 +10844,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn screenshot_pointer_drag_adds_annotation_and_writes_the_upload_copy() {
+        let mut app = test_app();
+        let image = image::RgbaImage::from_pixel(200, 100, image::Rgba([30, 30, 30, 255]));
+        let directory = std::env::temp_dir().join(format!("thandy-drag-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let preview = directory.join("preview.png");
+
+        app.screenshot_editor = Some(screenshot_editor::ScreenshotEditor::from_image(image));
+        app.shortcut_screenshot_preview = Some(preview.clone());
+        app.screenshot_canvas_size = iced::Size::new(400.0, 200.0);
+        app.screenshot_pointer = Some(iced::Point::new(100.0, 100.0));
+
+        let _ = app.update(Message::ScreenshotPointerPressed);
+        let _ = app.update(Message::ScreenshotPointerMoved(iced::Point::new(
+            300.0, 180.0,
+        )));
+        let _ = app.update(Message::ScreenshotPointerReleased);
+
+        let editor = app.screenshot_editor.as_ref().expect("editor");
+        assert_eq!(editor.shapes().len(), 1);
+        assert!(preview.exists());
+
+        let _ = app.update(Message::ScreenshotUndo);
+        assert!(
+            app.screenshot_editor
+                .as_ref()
+                .expect("editor")
+                .shapes()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     fn test_app() -> App {
         let storage = Rc::new(RefCell::new(
             Storage::in_memory().expect("open in-memory DB"),
@@ -10788,5 +11162,38 @@ mod tests {
             capture(event),
             Some(Message::CancelShortcutKeyCapture)
         ));
+    }
+
+    #[test]
+    fn screenshot_canvas_maps_points_and_builds_dragged_shapes() {
+        let canvas = iced::Size::new(400.0, 300.0);
+        let rect = fit_image_rect(canvas, (800, 400));
+        assert!((rect.x - 0.0).abs() < 0.01);
+        assert!((rect.y - 50.0).abs() < 0.01);
+        assert!((rect.width - 400.0).abs() < 0.01);
+        assert!((rect.height - 200.0).abs() < 0.01);
+
+        let drag = ScreenshotDrag {
+            start: (10.0, 10.0),
+            current: (110.0, 60.0),
+            points: vec![(10.0, 10.0), (50.0, 40.0), (110.0, 60.0)],
+        };
+        assert!(matches!(
+            screenshot_drag_shape(ScreenshotTool::Rectangle, [1, 2, 3, 255], 4, &drag),
+            Some(screenshot_editor::Shape::Rectangle { start, end, width, .. })
+                if start == (10.0, 10.0) && end == (110.0, 60.0) && width == 4
+        ));
+        assert!(matches!(
+            screenshot_drag_shape(ScreenshotTool::Pen, [1, 2, 3, 255], 2, &drag),
+            Some(screenshot_editor::Shape::Stroke { points, .. }) if points.len() == 3
+        ));
+
+        let still = ScreenshotDrag {
+            start: (5.0, 5.0),
+            current: (5.0, 5.0),
+            points: vec![(5.0, 5.0)],
+        };
+        assert!(screenshot_drag_shape(ScreenshotTool::Line, [1, 2, 3, 255], 4, &still).is_none());
+        assert!(screenshot_drag_shape(ScreenshotTool::Pen, [1, 2, 3, 255], 4, &still).is_none());
     }
 }
