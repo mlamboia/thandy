@@ -412,6 +412,32 @@ impl KeyValue {
     }
 }
 
+/// How a variable value is authored.
+///
+/// `Text` is a free-form value. `Select` keeps a list of allowed options next to
+/// the variable (and therefore inside the workspace/request that owns it), so
+/// the value can only be one of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VariableKind {
+    #[default]
+    Text,
+    Select,
+}
+
+impl VariableKind {
+    pub const ALL: &'static [Self] = &[Self::Text, Self::Select];
+}
+
+impl std::fmt::Display for VariableKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Text => "Text",
+            Self::Select => "Select",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Variable {
     pub id: Uuid,
@@ -422,6 +448,10 @@ pub struct Variable {
     pub enabled: bool,
     #[serde(default)]
     pub secret: bool,
+    #[serde(default)]
+    pub kind: VariableKind,
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 impl Variable {
@@ -432,6 +462,51 @@ impl Variable {
             value: value.into(),
             enabled: true,
             secret: false,
+            kind: VariableKind::Text,
+            options: Vec::new(),
+        }
+    }
+
+    /// Creates a select variable, defaulting to the first option when the
+    /// provided value is not part of the list.
+    pub fn select(
+        name: impl Into<String>,
+        value: impl Into<String>,
+        options: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let mut variable = Self::new(name, value);
+        variable.kind = VariableKind::Select;
+        variable.options = options.into_iter().map(Into::into).collect();
+        variable.ensure_select_value();
+        variable
+    }
+
+    /// Value produced when the variable is resolved. Select variables keep
+    /// their chosen option; if it is missing, the first option is used so a
+    /// half-edited variable never leaks an arbitrary value into a request.
+    pub fn resolved_value(&self) -> String {
+        if self.kind != VariableKind::Select {
+            return self.value.clone();
+        }
+        let selected = self.value.trim();
+        if self.options.iter().any(|option| option.trim() == selected) {
+            return selected.to_owned();
+        }
+        self.options
+            .first()
+            .map(|option| option.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Keeps a select variable pointing at one of its options. Has no effect for
+    /// text variables and does not create options on its own.
+    pub fn ensure_select_value(&mut self) {
+        if self.kind != VariableKind::Select || self.options.is_empty() {
+            return;
+        }
+        let selected = self.value.trim();
+        if !self.options.iter().any(|option| option.trim() == selected) {
+            self.value = self.options[0].clone();
         }
     }
 }
@@ -560,6 +635,33 @@ fn default_content_type() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_variables_load_as_text_and_keep_their_value() {
+        let variable: Variable = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": "host",
+            "value": "https://api.test"
+        }))
+        .expect("legacy variable");
+
+        assert_eq!(variable.kind, VariableKind::Text);
+        assert!(variable.options.is_empty());
+        assert_eq!(variable.resolved_value(), "https://api.test");
+    }
+
+    #[test]
+    fn select_variables_keep_the_chosen_option_valid() {
+        let mut variable = Variable::select("region", "apac", ["us", "eu"]);
+        assert_eq!(variable.value, "us");
+        variable.value = "eu".to_owned();
+        variable.ensure_select_value();
+        assert_eq!(variable.value, "eu");
+        variable.value = "not-an-option".to_owned();
+        variable.ensure_select_value();
+        assert_eq!(variable.value, "us");
+        assert_eq!(variable.resolved_value(), "us");
+    }
 
     #[test]
     fn collections_support_nested_folders_requests_and_recursive_delete() {

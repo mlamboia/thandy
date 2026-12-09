@@ -9,7 +9,7 @@ pub use export::{
 pub use json_tree::{JsonKind, JsonRow, flatten, pointer_for};
 pub use model::{
     ApiBody, ApiCollection, ApiEnvironment, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace,
-    AuthConfig, CollectionEntry, KeyValue, MultipartField, Variable,
+    AuthConfig, CollectionEntry, KeyValue, MultipartField, Variable, VariableKind,
 };
 pub use variables::{VariableError, effective_variables, resolve_variables};
 

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{ApiWorkspace, CollectionEntry, Variable};
+use crate::{ApiWorkspace, CollectionEntry, Variable, VariableKind};
 
 /// Resolve global, collection, nested-folder, and request variables in increasing
 /// specificity. A variable in a deeper scope overrides the same name above it.
@@ -78,9 +78,56 @@ fn apply_scope(
                 name: key.to_owned(),
             });
         }
-        destination.insert(key.to_owned(), variable.value.clone());
+        let value = match variable.kind {
+            VariableKind::Text => variable.value.clone(),
+            VariableKind::Select => select_value(variable, key, scope)?,
+        };
+        destination.insert(key.to_owned(), value);
     }
     Ok(())
+}
+
+/// Validates the option list of a select variable and returns the chosen
+/// option. Values are trimmed so a stray space never reaches the request.
+fn select_value(
+    variable: &Variable,
+    name: &str,
+    scope: &'static str,
+) -> Result<String, VariableError> {
+    let mut options = BTreeSet::new();
+    for option in &variable.options {
+        let option = option.trim();
+        if option.is_empty() {
+            return Err(VariableError::EmptyOption {
+                scope,
+                name: name.to_owned(),
+            });
+        }
+        if !options.insert(option.to_owned()) {
+            return Err(VariableError::DuplicateOption {
+                scope,
+                name: name.to_owned(),
+                option: option.to_owned(),
+            });
+        }
+    }
+    if options.is_empty() {
+        return Err(VariableError::EmptyOptions {
+            scope,
+            name: name.to_owned(),
+        });
+    }
+    let selected = variable.value.trim();
+    let option = variable
+        .options
+        .iter()
+        .map(|option| option.trim())
+        .find(|option| *option == selected)
+        .ok_or_else(|| VariableError::InvalidOption {
+            scope,
+            name: name.to_owned(),
+        })?;
+    Ok(option.to_owned())
 }
 
 fn resolve_one(
@@ -166,6 +213,18 @@ pub enum VariableError {
     EmptyName(&'static str),
     #[error("duplicate variable '{name}' in {scope} scope")]
     DuplicateName { scope: &'static str, name: String },
+    #[error("select variable '{name}' in {scope} scope needs at least one option")]
+    EmptyOptions { scope: &'static str, name: String },
+    #[error("select variable '{name}' in {scope} scope has an empty option")]
+    EmptyOption { scope: &'static str, name: String },
+    #[error("select variable '{name}' in {scope} scope repeats the option '{option}'")]
+    DuplicateOption {
+        scope: &'static str,
+        name: String,
+        option: String,
+    },
+    #[error("select variable '{name}' in {scope} scope must use one of its options")]
+    InvalidOption { scope: &'static str, name: String },
     #[error("variable '{0}' is not defined")]
     MissingVariable(String),
     #[error("variable reference cycle: {0}")]
@@ -273,6 +332,73 @@ mod tests {
         let resolved = effective_variables(&workspace, collection_id, &[], request_id)
             .expect("resolve collection override");
         assert_eq!(resolved["host"], "collection");
+    }
+
+    #[test]
+    fn select_variables_resolve_to_one_of_their_options() {
+        let mut workspace = ApiWorkspace::new("Test");
+        workspace
+            .variables
+            .push(Variable::select("region", "eu", ["us", " eu ", "br"]));
+        let collection_id = workspace.add_collection("Users");
+        let request_id = workspace
+            .find_collection_mut(collection_id)
+            .expect("collection")
+            .add_request(None, "List")
+            .expect("request");
+
+        let resolved = effective_variables(&workspace, collection_id, &[], request_id)
+            .expect("resolve select variable");
+        assert_eq!(resolved["region"], "eu");
+    }
+
+    #[test]
+    fn select_variables_reject_unusable_definitions() {
+        let cases = [
+            (
+                Variable::select("region", "us", Vec::<String>::new()),
+                "at least one option",
+            ),
+            (
+                Variable::select("region", "us", ["us", " "]),
+                "empty option",
+            ),
+            (
+                Variable::select("region", "us", ["us", "eu", " us "]),
+                "repeats",
+            ),
+        ];
+        for (variable, expected) in cases {
+            let mut workspace = ApiWorkspace::new("Test");
+            workspace.variables.push(variable);
+            let collection_id = workspace.add_collection("Users");
+            let request_id = workspace
+                .find_collection_mut(collection_id)
+                .expect("collection")
+                .add_request(None, "List")
+                .expect("request");
+            let error = effective_variables(&workspace, collection_id, &[], request_id)
+                .expect_err("invalid select variable");
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error: {error}"
+            );
+        }
+
+        let mut workspace = ApiWorkspace::new("Test");
+        let mut variable = Variable::select("region", "us", ["us", "eu"]);
+        variable.value = "apac".to_owned();
+        workspace.variables.push(variable);
+        let collection_id = workspace.add_collection("Users");
+        let request_id = workspace
+            .find_collection_mut(collection_id)
+            .expect("collection")
+            .add_request(None, "List")
+            .expect("request");
+        assert!(matches!(
+            effective_variables(&workspace, collection_id, &[], request_id),
+            Err(VariableError::InvalidOption { .. })
+        ));
     }
 
     #[test]

@@ -26,8 +26,8 @@ use std::{
 use directories::ProjectDirs;
 use iced::futures::sink::SinkExt;
 use iced::widget::{
-    button as iced_button, checkbox, column, container, mouse_area, row, rule, scrollable, text,
-    text_editor, text_input,
+    button as iced_button, checkbox, column, container, mouse_area, row, rule, scrollable, sensor,
+    text, text_editor, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Task, Theme};
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,8 @@ use thandy_action_engine::{ActionEngine, ExecutionResult, plan_outputs};
 use thandy_api_workbench::{
     ApiBody, ApiCollection, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace, AuthConfig,
     CollectionEntry, ExportContent, ExportPackage, KeyValue, MultipartField, PreparedRequest,
-    Variable, decrypt_export, effective_variables, encrypt_export, flatten as flatten_json,
-    pointer_for,
+    Variable, VariableKind, decrypt_export, effective_variables, encrypt_export,
+    flatten as flatten_json, pointer_for,
 };
 use thandy_storage::{ExecutionRecord, Storage};
 use tokio::runtime::{Builder, Runtime};
@@ -60,6 +60,10 @@ const WEBHOOK_RETENTION_SETTING: &str = "webhooks.retention";
 const DEFAULT_CLIPBOARD_HISTORY_LIMIT: usize = 100;
 const CLIPBOARD_HISTORY_MIN: usize = 10;
 const CLIPBOARD_HISTORY_MAX: usize = 1_000;
+const CLIPBOARD_ROW_HEIGHT: f32 = 58.0;
+const CLIPBOARD_ROW_SPACING: f32 = 3.0;
+/// Keys Thandy already uses for its own global actions.
+const RESERVED_SHORTCUTS: [&str; 3] = ["Ctrl+Alt+H", "Ctrl+Alt+K", "Ctrl+Alt+F"];
 const EXECUTION_HISTORY_LIMIT: usize = 500;
 const MAX_JSON_TREE_ROWS: usize = 600;
 const WEBHOOK_REQUEST_LIMIT: usize = 20;
@@ -297,6 +301,27 @@ impl ShortcutInputKind {
             _ => Self::TextFile,
         }
     }
+
+    /// One-line explanation shown under the input picker so the choice is
+    /// understandable without reading documentation.
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Screenshot => {
+                "opens the screenshot editor so you can crop or annotate before sending."
+            }
+            Self::AudioRecording => {
+                "records your voice (or lets you attach an audio file) and sends it as an attachment."
+            }
+            Self::TextFile => "opens a window to type text or attach files.",
+            Self::Clipboard => {
+                "sends the text that is already on the clipboard, without opening a window."
+            }
+            Self::SelectedText => {
+                "sends the text currently selected in another app (primary selection)."
+            }
+            Self::SelectedFile => "sends the file copied in your file manager.",
+        }
+    }
 }
 
 impl std::fmt::Display for ShortcutInputKind {
@@ -348,6 +373,7 @@ enum InputTarget {
     WorkspaceName,
     RowName(EditableRows, usize),
     RowValue(EditableRows, usize),
+    VariableOption(usize, usize),
     MultipartName(usize),
     MultipartValue(usize),
     BodyContentType,
@@ -504,6 +530,8 @@ struct App {
     clipboard_search: String,
     clipboard_feedback: String,
     clipboard_scroll_id: iced::widget::Id,
+    clipboard_scroll_start: usize,
+    clipboard_visible_rows: usize,
     selected_clipboard_text: Option<String>,
     last_used_clipboard_text: Option<String>,
     clipboard_window_focused: bool,
@@ -522,7 +550,9 @@ struct App {
     shortcut_upload_files: Vec<PathBuf>,
     shortcut_upload_text: Option<String>,
     shortcut_hotkey: String,
+    shortcut_hotkey_feedback: String,
     shortcut_capture_active: bool,
+    shortcut_show_advanced: bool,
     shortcut_request_id: Option<Uuid>,
     shortcut_editing_id: Option<Uuid>,
     shortcut_picker_open: bool,
@@ -719,6 +749,8 @@ impl App {
             clipboard_search: String::new(),
             clipboard_feedback: String::new(),
             clipboard_scroll_id: iced::widget::Id::unique(),
+            clipboard_scroll_start: 0,
+            clipboard_visible_rows: 7,
             selected_clipboard_text: None,
             last_used_clipboard_text,
             clipboard_window_focused: false,
@@ -737,7 +769,9 @@ impl App {
             shortcut_upload_files: Vec::new(),
             shortcut_upload_text: None,
             shortcut_hotkey: String::new(),
+            shortcut_hotkey_feedback: String::new(),
             shortcut_capture_active: false,
+            shortcut_show_advanced: false,
             shortcut_request_id: None,
             shortcut_editing_id: None,
             shortcut_picker_open: false,
@@ -846,6 +880,10 @@ impl App {
                 self.section = section;
                 self.context_menu_target = None;
                 self.confirm_delete = false;
+                // Leaving the shortcuts section must stop listening for a key,
+                // otherwise the next keystroke elsewhere would be captured.
+                self.shortcut_capture_active = false;
+                self.shortcut_hotkey_feedback.clear();
             }
             Message::WindowResized(id, size) => {
                 if self.main_window_id == Some(id) {
@@ -978,7 +1016,9 @@ impl App {
                 self.shortcut_name.clear();
                 self.shortcut_file_path.clear();
                 self.shortcut_hotkey.clear();
+                self.shortcut_hotkey_feedback.clear();
                 self.shortcut_capture_active = false;
+                self.shortcut_show_advanced = false;
                 self.shortcut_request_id = None;
                 self.shortcut_picker_open = false;
             }
@@ -1068,15 +1108,31 @@ impl App {
                     return self.close_window(id);
                 }
             }
-            Message::StartShortcutKeyCapture => self.shortcut_capture_active = true,
-            Message::CancelShortcutKeyCapture => self.shortcut_capture_active = false,
+            Message::StartShortcutKeyCapture => {
+                self.shortcut_capture_active = true;
+                self.shortcut_hotkey_feedback.clear();
+            }
+            Message::CancelShortcutKeyCapture => {
+                self.shortcut_capture_active = false;
+                self.shortcut_hotkey_feedback.clear();
+            }
+            Message::ShortcutKeyRejected(reason) => {
+                if self.shortcut_capture_active {
+                    self.shortcut_hotkey_feedback = reason;
+                }
+            }
+            Message::ToggleShortcutAdvanced => {
+                self.shortcut_show_advanced = !self.shortcut_show_advanced;
+            }
             Message::ShortcutKeyCaptured(value) if self.shortcut_capture_active => {
                 self.shortcut_hotkey = value;
+                self.shortcut_hotkey_feedback.clear();
                 self.shortcut_capture_active = false;
             }
             Message::ShortcutKeyCaptured(_) => {}
             Message::ClearShortcutKey => {
                 self.shortcut_hotkey.clear();
+                self.shortcut_hotkey_feedback.clear();
                 self.shortcut_capture_active = false;
             }
             Message::ShortcutRequestFilterChanged(value) => self.shortcut_request_filter = value,
@@ -1213,6 +1269,9 @@ impl App {
                 }
                 hotkeys::Event::FavoriteClipboardHistory => {
                     self.favorite_last_clipboard_item();
+                    if self.clipboard_window_id.is_some() {
+                        return self.scroll_to_clipboard_selection();
+                    }
                 }
                 hotkeys::Event::ToggleMainWindow => return self.toggle_main_window(),
                 hotkeys::Event::Unavailable(error) => {
@@ -1232,6 +1291,9 @@ impl App {
                     ipc::Command::FavoriteClipboardHistory => {
                         self.pending_activation_token = None;
                         self.favorite_last_clipboard_item();
+                        if self.clipboard_window_id.is_some() {
+                            return self.scroll_to_clipboard_selection();
+                        }
                     }
                     ipc::Command::ToggleMainWindow => {
                         self.pending_activation_token = activation_token;
@@ -1336,12 +1398,30 @@ impl App {
                     Err(error) => format!("Could not register shortcuts: {error}"),
                 };
             }
-            Message::ClipboardSearchChanged(value) => self.set_clipboard_search(value),
+            Message::ClipboardSearchChanged(value) => {
+                self.set_clipboard_search(value);
+                return self.scroll_to_clipboard_selection();
+            }
             Message::ClipboardItemSelected(index) => {
                 return self.select_clipboard_item(index);
             }
             Message::ClipboardFavoriteToggled(index) => {
                 self.toggle_clipboard_favorite(index);
+                return self.scroll_to_clipboard_selection();
+            }
+            Message::ClipboardListResized(height) => {
+                let rows = (height / Self::clipboard_row_step()).floor().max(1.0) as usize;
+                self.clipboard_visible_rows = rows;
+                return self.scroll_to_clipboard_selection();
+            }
+            Message::ClipboardScrolled(offset_y) => {
+                if self.clipboard_window_id.is_some() {
+                    let step = Self::clipboard_row_step();
+                    let count = self.matching_clipboard_indices().len();
+                    let max_start = count.saturating_sub(self.clipboard_visible_rows.max(1));
+                    let start = (offset_y / step).round().max(0.0) as usize;
+                    self.clipboard_scroll_start = start.min(max_start);
+                }
             }
             Message::ClearClipboardHistory => {
                 self.clipboard_items.retain(|item| item.favorite);
@@ -1354,6 +1434,7 @@ impl App {
                 }
                 self.set_clipboard_search(String::new());
                 self.persist_clipboard_history();
+                return self.scroll_to_clipboard_selection();
             }
             Message::TreeFilterChanged(value) => self.tree_filter = value,
             Message::ResponseTab(tab) => self.response_tab = tab,
@@ -1529,6 +1610,22 @@ impl App {
             }
             Message::RowEnabledChanged(target, index, enabled) => {
                 self.edit_row_enabled(target, index, enabled);
+                self.persist_workspace("Changes saved.");
+            }
+            Message::VariableKindChanged(index, kind) => {
+                self.edit_variable_kind(index, kind);
+                self.persist_workspace("Changes saved.");
+            }
+            Message::VariableOptionChanged(index, option, value) => {
+                self.edit_variable_option(index, option, value);
+                self.persist_workspace("Changes saved.");
+            }
+            Message::VariableOptionAdded(index) => {
+                self.add_variable_option(index);
+                self.persist_workspace("Changes saved.");
+            }
+            Message::VariableOptionRemoved(index, option) => {
+                self.remove_variable_option(index, option);
                 self.persist_workspace("Changes saved.");
             }
             Message::AddRow(target) => {
@@ -2432,13 +2529,56 @@ impl App {
         }
     }
 
+    /// Reads the system clipboard right before the history window opens, so the
+    /// item the user just copied is present and selected even if the 450 ms
+    /// polling loop has not seen it yet.
+    fn sync_clipboard_from_system(&mut self) {
+        if self.clipboard_paused {
+            return;
+        }
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            return;
+        };
+        let Ok(value) = clipboard.get_text() else {
+            return;
+        };
+        if value.trim().is_empty() || value.len() > 1_000_000 {
+            return;
+        }
+        if self.clipboard_skip_sensitive && clipboard_monitor::looks_sensitive(&value) {
+            return;
+        }
+        if self.last_used_clipboard_text.as_deref() == Some(value.as_str()) {
+            return;
+        }
+        self.record_clipboard_text(value);
+    }
+
+    fn initial_clipboard_selection(&self) -> Option<String> {
+        self.last_used_clipboard_text
+            .as_ref()
+            .filter(|text| self.clipboard_items.iter().any(|item| &item.text == *text))
+            .cloned()
+            .or_else(|| {
+                self.clipboard_items
+                    .iter()
+                    .max_by_key(|item| item.copied_at)
+                    .map(|item| item.text.clone())
+            })
+    }
+
     fn toggle_clipboard_window(&mut self) -> Task<Message> {
         if let Some(id) = self.clipboard_window_id {
             self.pending_activation_token = None;
             return self.close_window(id);
         }
-        self.set_clipboard_search(String::new());
-        self.selected_clipboard_text = None;
+        self.sync_clipboard_from_system();
+        self.clipboard_search.clear();
+        // Start on the item that is currently in the clipboard (the one the user
+        // just copied), not on the first row, which may be an older favorite.
+        self.selected_clipboard_text = self.initial_clipboard_selection();
+        self.clipboard_scroll_start = 0;
+        self.ensure_clipboard_selection_visible();
         self.clipboard_window_focused = true;
         let (id, task) = iced::window::open(Self::clipboard_window_settings(
             self.pending_activation_token.take(),
@@ -2752,6 +2892,8 @@ impl App {
         self.shortcut_input_kind = input_kind;
         self.shortcut_file_path.clear();
         self.shortcut_capture_active = false;
+        self.shortcut_hotkey_feedback.clear();
+        self.shortcut_show_advanced = false;
         self.shortcut_hotkey.clear();
         self.shortcut_request_id = match self.selection {
             Selection::Request(id) => Some(id),
@@ -2791,6 +2933,8 @@ impl App {
             .unwrap_or_default()
             .to_owned();
         self.shortcut_capture_active = false;
+        self.shortcut_hotkey_feedback.clear();
+        self.shortcut_show_advanced = false;
         self.shortcut_request_id = request_id;
         self.shortcut_picker_open = false;
         self.shortcut_preprocess_trim = action.preprocessing.iter().any(|step| step.kind == "trim");
@@ -2821,6 +2965,44 @@ impl App {
             .to_owned();
     }
 
+    /// Returns the reasons why the shortcut form cannot be saved yet, in the
+    /// same order as the numbered steps. Used for the inline checklist so the
+    /// user never has to guess why the save button does nothing.
+    fn shortcut_form_issues(&self) -> Vec<String> {
+        let mut issues = Vec::new();
+        let request_missing = match self.shortcut_request_id {
+            Some(id) => self.workspace.find_request(id).is_none(),
+            None => true,
+        };
+        if request_missing {
+            issues.push("Step 2: choose the request that will receive the capture.".to_owned());
+        } else if let Some(issue) = self
+            .shortcut_request_id
+            .and_then(|id| self.workspace.find_request(id))
+            .and_then(|request| request.variables.iter().find_map(variable_issue))
+        {
+            issues.push(format!("Step 2: fix the request variables — {issue}"));
+        }
+        if self.shortcut_name.trim().is_empty() {
+            issues.push("Step 3: give the shortcut a name.".to_owned());
+        }
+        let hotkey = self.shortcut_hotkey.trim();
+        if hotkey.is_empty() {
+            issues.push(
+                "Step 3: capture a trigger key with Ctrl, Alt, Shift or Super plus a letter, number or F1–F12."
+                    .to_owned(),
+            );
+        } else if let Err(error) = hotkeys::gnome_binding(hotkey) {
+            issues.push(format!("Step 3: {error}"));
+        } else if shortcut_hotkey_conflict(hotkey, self.shortcut_editing_id, &self.actions) {
+            issues.push(
+                "Step 3: that combination is already used by Thandy or another shortcut. Capture a different one."
+                    .to_owned(),
+            );
+        }
+        issues
+    }
+
     fn save_request_shortcut(&mut self) {
         let name = self.shortcut_name.trim().to_owned();
         let hotkey = self.shortcut_hotkey.trim().to_owned();
@@ -2844,21 +3026,7 @@ impl App {
             self.status = format!("That keyboard shortcut is not supported: {error}");
             return;
         }
-        let editing_id = self.shortcut_editing_id;
-        let reserved = ["Ctrl+Alt+H", "Ctrl+Alt+F", "Ctrl+Alt+K"];
-        if reserved
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(&hotkey))
-            || self.actions.iter().any(|action| {
-                Some(action.id) != editing_id
-                    && action
-                        .trigger
-                        .config
-                        .get("hotkey")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|existing| existing.eq_ignore_ascii_case(&hotkey))
-            })
-        {
+        if shortcut_hotkey_conflict(&hotkey, self.shortcut_editing_id, &self.actions) {
             self.status =
                 "That key combination is already assigned. Choose another one.".to_owned();
             return;
@@ -3480,6 +3648,9 @@ impl App {
                 .then_with(|| right.copied_at.cmp(&left.copied_at))
         });
         self.trim_clipboard_history();
+        // Favoriting moves the item to the top: keep the selection and the
+        // scroll window in sync with the new order.
+        self.set_clipboard_search(self.clipboard_search.clone());
     }
 
     fn trim_clipboard_history(&mut self) {
@@ -3510,6 +3681,11 @@ impl App {
                 .first()
                 .map(|index| self.clipboard_items[*index].text.clone());
         }
+        self.ensure_clipboard_selection_visible();
+    }
+
+    fn clipboard_row_step() -> f32 {
+        CLIPBOARD_ROW_HEIGHT + CLIPBOARD_ROW_SPACING
     }
 
     fn matching_clipboard_indices(&self) -> Vec<usize> {
@@ -3522,10 +3698,36 @@ impl App {
             .collect()
     }
 
+    fn selected_clipboard_position(&self) -> Option<usize> {
+        let selected = self.selected_clipboard_text.as_ref()?;
+        self.matching_clipboard_indices()
+            .iter()
+            .position(|index| self.clipboard_items[*index].text == *selected)
+    }
+
+    /// Keeps the scroll window around the selection using fixed-height rows, so
+    /// one arrow key press always moves exactly one row on screen.
+    fn ensure_clipboard_selection_visible(&mut self) {
+        let rows = self.clipboard_visible_rows.max(1);
+        let count = self.matching_clipboard_indices().len();
+        let max_start = count.saturating_sub(rows);
+        let Some(position) = self.selected_clipboard_position() else {
+            self.clipboard_scroll_start = self.clipboard_scroll_start.min(max_start);
+            return;
+        };
+        if position < self.clipboard_scroll_start {
+            self.clipboard_scroll_start = position;
+        } else if position >= self.clipboard_scroll_start + rows {
+            self.clipboard_scroll_start = position + 1 - rows;
+        }
+        self.clipboard_scroll_start = self.clipboard_scroll_start.min(max_start);
+    }
+
     fn move_clipboard_selection(&mut self, direction: isize) {
         let matching = self.matching_clipboard_indices();
         if matching.is_empty() {
             self.selected_clipboard_text = None;
+            self.clipboard_scroll_start = 0;
             return;
         }
         let current = self.selected_clipboard_text.as_ref().and_then(|selected| {
@@ -3541,23 +3743,15 @@ impl App {
             None => 0,
         };
         self.selected_clipboard_text = Some(self.clipboard_items[matching[position]].text.clone());
+        self.ensure_clipboard_selection_visible();
     }
 
+    /// Scrolls the list to the exact pixel offset of the first visible row.
     fn scroll_to_clipboard_selection(&self) -> Task<Message> {
-        let matching = self.matching_clipboard_indices();
-        let position = self.selected_clipboard_text.as_ref().and_then(|selected| {
-            matching
-                .iter()
-                .position(|index| self.clipboard_items[*index].text == *selected)
-        });
-        let y = match (position, matching.len()) {
-            (Some(_), 1) => 0.0,
-            (Some(position), count) if count > 1 => position as f32 / (count - 1) as f32,
-            _ => return Task::none(),
-        };
-        iced::widget::operation::snap_to(
+        let y = self.clipboard_scroll_start as f32 * Self::clipboard_row_step();
+        iced::widget::operation::scroll_to(
             self.clipboard_scroll_id.clone(),
-            iced::widget::scrollable::RelativeOffset { x: 0.0, y },
+            iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
         )
     }
 
@@ -3574,7 +3768,7 @@ impl App {
             && physical_key == iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyF)
         {
             self.favorite_last_clipboard_item();
-            return Task::none();
+            return self.scroll_to_clipboard_selection();
         }
 
         match key.as_ref() {
@@ -3603,12 +3797,14 @@ impl App {
                     }
                 } else {
                     self.set_clipboard_search(String::new());
+                    return self.scroll_to_clipboard_selection();
                 }
             }
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace) if !captured => {
                 let mut search = self.clipboard_search.clone();
                 search.pop();
                 self.set_clipboard_search(search);
+                return self.scroll_to_clipboard_selection();
             }
             iced::keyboard::Key::Character(_)
                 if !captured && !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
@@ -3622,6 +3818,7 @@ impl App {
                         let mut search = self.clipboard_search.clone();
                         search.push_str(&typed);
                         self.set_clipboard_search(search);
+                        return self.scroll_to_clipboard_selection();
                     }
                 }
             }
@@ -3828,6 +4025,11 @@ impl App {
                 InputTarget::WorkspaceName => Some(self.workspace.name.clone()),
                 InputTarget::RowName(kind, index) => self.row_input_value(kind, index, true),
                 InputTarget::RowValue(kind, index) => self.row_input_value(kind, index, false),
+                InputTarget::VariableOption(index, option) => self
+                    .selected_variables()
+                    .get(index)
+                    .and_then(|variable| variable.options.get(option))
+                    .cloned(),
                 InputTarget::MultipartName(index) => {
                     self.selected_request()
                         .and_then(|request| match &request.body {
@@ -3920,6 +4122,9 @@ impl App {
             InputTarget::WorkspaceName => Message::WorkspaceNameChanged(value),
             InputTarget::RowName(kind, index) => Message::RowNameChanged(kind, index, value),
             InputTarget::RowValue(kind, index) => Message::RowValueChanged(kind, index, value),
+            InputTarget::VariableOption(index, option) => {
+                Message::VariableOptionChanged(index, option, value)
+            }
             InputTarget::MultipartName(index) => Message::MultipartNameChanged(index, value),
             InputTarget::MultipartValue(index) => Message::MultipartValueChanged(index, value),
             InputTarget::BodyContentType => Message::BodyContentTypeChanged(value),
@@ -4153,6 +4358,83 @@ impl App {
         if target == EditableRows::Form {
             self.refresh_selection_editors();
         }
+    }
+
+    fn edit_variable_kind(&mut self, index: usize, kind: VariableKind) {
+        let Some(variable) = self
+            .selected_variables_mut()
+            .and_then(|variables| variables.get_mut(index))
+        else {
+            return;
+        };
+        variable.kind = kind;
+        if kind == VariableKind::Select {
+            let current = variable.value.trim().to_owned();
+            if !current.is_empty()
+                && !variable
+                    .options
+                    .iter()
+                    .any(|option| option.trim() == current)
+            {
+                variable.options.push(current);
+            }
+            variable.ensure_select_value();
+        }
+    }
+
+    fn edit_variable_option(&mut self, index: usize, option: usize, value: String) {
+        let Some(variable) = self
+            .selected_variables_mut()
+            .and_then(|variables| variables.get_mut(index))
+        else {
+            return;
+        };
+        let Some(slot) = variable.options.get_mut(option) else {
+            return;
+        };
+        let was_selected = variable.value.trim() == slot.trim();
+        *slot = value.clone();
+        if was_selected {
+            variable.value = value;
+        } else {
+            variable.ensure_select_value();
+        }
+    }
+
+    fn add_variable_option(&mut self, index: usize) {
+        let Some(variable) = self
+            .selected_variables_mut()
+            .and_then(|variables| variables.get_mut(index))
+        else {
+            return;
+        };
+        let mut number = variable.options.len() + 1;
+        loop {
+            let candidate = format!("option{number}");
+            if !variable
+                .options
+                .iter()
+                .any(|option| option.trim() == candidate)
+            {
+                variable.options.push(candidate);
+                break;
+            }
+            number += 1;
+        }
+        variable.ensure_select_value();
+    }
+
+    fn remove_variable_option(&mut self, index: usize, option: usize) {
+        let Some(variable) = self
+            .selected_variables_mut()
+            .and_then(|variables| variables.get_mut(index))
+        else {
+            return;
+        };
+        if option < variable.options.len() {
+            variable.options.remove(option);
+        }
+        variable.ensure_select_value();
     }
 
     fn edit_row_enabled(&mut self, target: EditableRows, index: usize, enabled: bool) {
@@ -4875,12 +5157,12 @@ impl App {
                     let mut variables = std::collections::BTreeMap::new();
                     for variable in &self.workspace.variables {
                         if variable.enabled {
-                            variables.insert(variable.name.clone(), variable.value.clone());
+                            variables.insert(variable.name.clone(), variable.resolved_value());
                         }
                     }
                     for variable in &request.variables {
                         if variable.enabled {
-                            variables.insert(variable.name.clone(), variable.value.clone());
+                            variables.insert(variable.name.clone(), variable.resolved_value());
                         }
                     }
                     variables
@@ -5536,15 +5818,24 @@ impl App {
         } else {
             for action in shortcuts {
                 let active = self.selection == Selection::Shortcut(action.id);
+                let hotkey = action
+                    .trigger
+                    .config
+                    .get("hotkey")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let meta = if hotkey.is_empty() {
+                    shortcut_input_label(&action.input.kind).to_owned()
+                } else {
+                    format!("{hotkey}  ·  {}", shortcut_input_label(&action.input.kind))
+                };
                 list = list.push(
                     button(
                         row![
                             text("↗").size(13).color(ACCENT_COLOR),
                             column![
                                 text(&action.name).size(12).color(TEXT_COLOR),
-                                text(shortcut_input_label(&action.input.kind))
-                                    .size(10)
-                                    .color(MUTED_COLOR),
+                                text(meta).size(10).color(MUTED_COLOR),
                             ]
                             .spacing(2),
                         ]
@@ -5585,80 +5876,183 @@ impl App {
                 .shortcut_request_id
                 .and_then(|id| self.workspace.find_request(id));
             let request_label = selected_request.map_or_else(
-                || "Choose a saved request".to_owned(),
+                || "No request chosen yet".to_owned(),
                 |request| format!("{}  ·  {} {}", request.name, request.method, request.url),
             );
-            let mut form = column![
-                text(if editing_existing {
-                    "Edit shortcut"
-                } else {
-                    "New shortcut"
-                })
-                .size(23)
-                .color(TEXT_COLOR),
-                text("Choose an input type, then link the API request that should receive it.")
-                    .size(12)
-                    .color(MUTED_COLOR),
-                text("Input type").size(12).color(MUTED_COLOR),
-                iced::widget::pick_list(
-                    ShortcutInputKind::ALL,
-                    Some(self.shortcut_input_kind),
-                    Message::ShortcutInputKindChanged,
+            let input_label = shortcut_input_label(self.shortcut_input_kind.provider_kind());
+            let request_phrase = selected_request.map_or_else(
+                || "the request you pick in step 2".to_owned(),
+                |request| format!("{} ({} {})", request.name, request.method, request.url),
+            );
+            let summary_line = if self.shortcut_hotkey.is_empty() {
+                format!(
+                    "Capture {input_label}, send it to {request_phrase} — the trigger key is still missing."
                 )
-                .text_size(13)
-                .padding([7, 9])
-                .style(method_pick_style)
-                .width(Length::Fixed(250.0)),
-                text("Name").size(12).color(MUTED_COLOR),
-                input(
-                    InputTarget::ShortcutName,
-                    "e.g. Check service status",
-                    &self.shortcut_name,
-                ),
-                text("Keyboard shortcut").size(12).color(MUTED_COLOR),
-                row![
-                    button(if self.shortcut_capture_active {
-                        "Press a key combination…  ·  Esc cancels"
-                    } else if self.shortcut_hotkey.is_empty() {
-                        "Click here, then press keys"
-                    } else {
-                        &self.shortcut_hotkey
-                    })
-                    .style(if self.shortcut_capture_active {
+            } else {
+                format!(
+                    "Press {} to capture {input_label} and send it to {request_phrase}.",
+                    self.shortcut_hotkey
+                )
+            };
+
+            let summary = container(
+                column![
+                    text("AT A GLANCE").size(10).color(MUTED_COLOR),
+                    text(summary_line).size(12).color(TEXT_COLOR),
+                    text("The key works from any app while Thandy is running.")
+                        .size(11)
+                        .color(MUTED_COLOR),
+                ]
+                .spacing(4),
+            )
+            .padding([10, 12])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(ACCENT_DARK)),
+                border: Border::default().rounded(6),
+                ..container::Style::default()
+            });
+
+            let capture_step = shortcut_step(
+                "STEP 1",
+                "What should this shortcut capture?",
+                "Pick where the content comes from. Screenshot, audio and text/file open a small window first; clipboard and selected text are collected silently.",
+                column![
+                    iced::widget::pick_list(
+                        ShortcutInputKind::ALL,
+                        Some(self.shortcut_input_kind),
+                        Message::ShortcutInputKindChanged,
+                    )
+                    .text_size(13)
+                    .padding([7, 9])
+                    .style(method_pick_style)
+                    .width(Length::Fill),
+                    text(format!(
+                        "{}: {}",
+                        self.shortcut_input_kind,
+                        self.shortcut_input_kind.explanation()
+                    ))
+                    .size(11)
+                    .color(MUTED_COLOR),
+                ]
+                .spacing(6)
+                .into(),
+            );
+
+            let request_step = shortcut_step(
+                "STEP 2",
+                "Which request receives it?",
+                "The request holds the URL, method, headers and body. Use {{input.text}} in the body to send whatever was captured.",
+                column![
+                    button(
+                        row![
+                            column![
+                                text(request_label).size(13).color(TEXT_COLOR),
+                                text(if selected_request.is_some() {
+                                    "Click to choose another request"
+                                } else {
+                                    "Choose from the requests saved in API Studio"
+                                })
+                                .size(10)
+                                .color(MUTED_COLOR),
+                            ]
+                            .spacing(3),
+                            iced::widget::Space::new().width(Length::Fill),
+                            text("⌕").size(20).color(ACCENT_COLOR),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .style(if selected_request.is_some() {
                         selected_button_style
                     } else {
                         neutral_button_style
                     })
-                    .on_press(Message::StartShortcutKeyCapture),
-                    button("Clear").on_press(Message::ClearShortcutKey),
-                    iced::widget::Space::new().width(Length::Fill),
-                    text("Example: Ctrl + Alt + R").size(11).color(MUTED_COLOR),
+                    .on_press(Message::ToggleShortcutRequestPicker)
+                    .width(Length::Fill)
+                    .padding([8, 10]),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text("File override").size(12).color(MUTED_COLOR),
-                row![
-                    button(
-                        if self.shortcut_file_path.is_empty() {
-                            "No file selected · use the input flow"
+                .spacing(6)
+                .into(),
+            );
+
+            let clear_key: Element<'_, Message> = if self.shortcut_hotkey.is_empty() {
+                iced::widget::Space::new().into()
+            } else {
+                button("Clear").on_press(Message::ClearShortcutKey).into()
+            };
+            let key_step = shortcut_step(
+                "STEP 3",
+                "Name it and choose the trigger key",
+                "The name appears in the list on the left. The key works from any app while Thandy is running.",
+                column![
+                    text("Shortcut name").size(12).color(MUTED_COLOR),
+                    input(
+                        InputTarget::ShortcutName,
+                        "e.g. Send screenshot to support",
+                        &self.shortcut_name,
+                    ),
+                    text("Trigger key").size(12).color(MUTED_COLOR),
+                    row![
+                        button(if self.shortcut_capture_active {
+                            "Listening… press the combination now"
+                        } else if self.shortcut_hotkey.is_empty() {
+                            "Click here, then press the combination"
                         } else {
-                            self.shortcut_file_path.as_str()
-                        }
-                    )
+                            &self.shortcut_hotkey
+                        })
+                        .style(if self.shortcut_capture_active {
+                            selected_button_style
+                        } else if self.shortcut_hotkey.is_empty() {
+                            accent_button_style
+                        } else {
+                            selected_button_style
+                        })
+                        .padding([8, 12])
+                        .on_press(Message::StartShortcutKeyCapture),
+                        clear_key,
+                        iced::widget::Space::new().width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(if !self.shortcut_hotkey_feedback.is_empty() {
+                        self.shortcut_hotkey_feedback.as_str()
+                    } else if self.shortcut_capture_active {
+                        "Listening… hold Ctrl, Alt, Shift or Super and press a letter, number or F1–F12. Esc cancels without changing the key."
+                    } else {
+                        "Click the button, then press the combination (for example Ctrl+Alt+R). It needs at least one of Ctrl, Alt, Shift or Super. Ctrl+Alt+H, Ctrl+Alt+K and Ctrl+Alt+F are reserved by Thandy."
+                    })
+                    .size(11)
+                    .color(if self.shortcut_hotkey_feedback.is_empty() {
+                        MUTED_COLOR
+                    } else {
+                        DANGER_COLOR
+                    }),
+                ]
+                .spacing(7)
+                .into(),
+            );
+
+            let advanced_content: Element<'_, Message> = column![
+                text("Fixed file (optional)").size(12).color(MUTED_COLOR),
+                row![
+                    button(if self.shortcut_file_path.is_empty() {
+                        "No file selected · use the input window instead"
+                    } else {
+                        self.shortcut_file_path.as_str()
+                    })
                     .width(Length::Fill)
                     .on_press(Message::PickShortcutFile),
                     button("Choose file")
                         .style(selected_button_style)
                         .on_press(Message::PickShortcutFile),
-                    button("Clear")
-                        .on_press(Message::ClearShortcutFile),
+                    button("Clear").on_press(Message::ClearShortcutFile),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text("When selected, this file is sent as multipart `file` and bypasses the input window.")
+                text("When set, Thandy always sends this file as multipart `file` and skips the input window.")
                     .size(11)
                     .color(MUTED_COLOR),
-                text("Preprocess input text").size(12).color(MUTED_COLOR),
+                text("Transform the text before sending").size(12).color(MUTED_COLOR),
                 row![
                     checkbox(self.shortcut_preprocess_trim)
                         .label("Trim")
@@ -5695,33 +6089,52 @@ impl App {
                 text("Paths support {timestamp}, {date} and {action}. Relative paths are saved under the Thandy data folder.")
                     .size(11)
                     .color(MUTED_COLOR),
-                text("API request to use").size(12).color(MUTED_COLOR),
-                row![
-                    button(
-                        row![
-                            column![
-                                text(request_label).size(13).color(TEXT_COLOR),
-                                text("Choose from your API collections")
-                                    .size(10)
-                                    .color(MUTED_COLOR),
-                            ]
-                            .spacing(3),
-                            iced::widget::Space::new().width(Length::Fill),
-                            text("⌕").size(20).color(ACCENT_COLOR),
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .style(if selected_request.is_some() {
-                        selected_button_style
-                    } else {
-                        neutral_button_style
-                    })
-                    .on_press(Message::ToggleShortcutRequestPicker),
-                ]
-                .width(Length::Fill)
-                .align_y(Alignment::Center),
             ]
-            .spacing(8);
+            .spacing(8)
+            .into();
+            let advanced_body: Element<'_, Message> = if self.shortcut_show_advanced {
+                advanced_content
+            } else {
+                text("Fixed file, text cleanup, and what to do with the response.")
+                    .size(11)
+                    .color(MUTED_COLOR)
+                    .into()
+            };
+            let advanced = container(
+                column![
+                    button(if self.shortcut_show_advanced {
+                        "▾ Hide advanced options"
+                    } else {
+                        "▸ Show advanced options"
+                    })
+                    .on_press(Message::ToggleShortcutAdvanced),
+                    advanced_body,
+                ]
+                .spacing(8),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(panel_style);
+
+            let mut form = column![
+                text(if editing_existing {
+                    "Edit shortcut"
+                } else {
+                    "New shortcut"
+                })
+                .size(23)
+                .color(TEXT_COLOR),
+                text("Build it in three steps: choose what to capture, the request that receives it, and the key that triggers it.")
+                    .size(12)
+                    .color(MUTED_COLOR),
+                summary,
+                capture_step,
+                request_step,
+                key_step,
+                advanced,
+            ]
+            .spacing(10)
+            .padding([0, 2]);
             if editing_existing {
                 form = form.push(
                     text(selected_action.map_or("", |action| action.description.as_str()))
@@ -5729,6 +6142,53 @@ impl App {
                         .color(MUTED_COLOR),
                 );
             }
+            form = form.push(
+                text("Saved shortcuts appear on the left and keep working even when the main window is closed.")
+                    .size(11)
+                    .color(MUTED_COLOR),
+            );
+            let issues = self.shortcut_form_issues();
+            let validation: Element<'_, Message> = if issues.is_empty() {
+                container(
+                    row![
+                        text("✓").size(13).color(SUCCESS_COLOR),
+                        text("Everything is set. Save to register this key with GNOME.")
+                            .size(11)
+                            .color(SUCCESS_COLOR),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba8(17, 49, 44, 0.85))),
+                    border: Border::default().rounded(6),
+                    ..container::Style::default()
+                })
+                .into()
+            } else {
+                let mut checklist =
+                    column![text("TO FINISH").size(10).color(MUTED_COLOR)].spacing(3);
+                for issue in &issues {
+                    checklist =
+                        checklist.push(text(format!("• {issue}")).size(11).color(TEXT_COLOR));
+                }
+                checklist = checklist.push(
+                    text("Saving now would stop on the first item above.")
+                        .size(10)
+                        .color(MUTED_COLOR),
+                );
+                container(checklist)
+                    .padding([7, 10])
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba8(56, 31, 38, 0.85))),
+                        border: Border::default().rounded(6),
+                        ..container::Style::default()
+                    })
+                    .into()
+            };
             let mut form_actions = row![
                 button("Save shortcut")
                     .style(accent_button_style)
@@ -5776,10 +6236,14 @@ impl App {
                         .color(MUTED_COLOR),
                 );
             }
-            column![scrollable(form).height(Length::Fill), form_actions,]
-                .spacing(8)
-                .height(Length::Fill)
-                .into()
+            column![
+                scrollable(form).height(Length::Fill),
+                validation,
+                form_actions,
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .into()
         } else {
             let selected = match self.selection {
                 Selection::Shortcut(id) => self.actions.iter().find(|item| item.id == id),
@@ -5840,55 +6304,90 @@ impl App {
                 .spacing(12)
                 .into()
             } else {
-                let screenshot_action = shortcut_input_card(
-                    "Screenshot",
-                    "Capture, edit, then send to an API request.",
-                    "Configure",
-                    Some(Message::CreateRequestShortcutWithInput(
+                let cards = [
+                    (
+                        "Screenshot",
+                        "Capture and annotate the screen before sending.",
                         ShortcutInputKind::Screenshot,
-                    )),
-                );
-                let audio_action = shortcut_input_card(
-                    "Audio recording",
-                    "Record speech or send an audio file.",
-                    "Configure",
-                    Some(Message::CreateRequestShortcutWithInput(
+                    ),
+                    (
+                        "Audio recording",
+                        "Record your voice or attach an audio file.",
                         ShortcutInputKind::AudioRecording,
-                    )),
-                );
-                let text_file_action = shortcut_input_card(
-                    "Text / file",
-                    "Enter text, attach files, or set a file override.",
-                    "Configure",
-                    Some(Message::CreateRequestShortcutWithInput(
+                    ),
+                    (
+                        "Text / file",
+                        "Type text or attach files in a small window.",
                         ShortcutInputKind::TextFile,
-                    )),
-                );
-                let input_cards: Element<'_, Message> = if self.window_width < 900.0 {
-                    column![
-                        row![screenshot_action, audio_action]
-                            .spacing(8)
-                            .width(Length::Fill),
-                        text_file_action,
-                    ]
-                    .spacing(8)
-                    .into()
+                    ),
+                    (
+                        "Clipboard text",
+                        "Send what is already copied, instantly.",
+                        ShortcutInputKind::Clipboard,
+                    ),
+                    (
+                        "Selected text",
+                        "Send the text selected in another app.",
+                        ShortcutInputKind::SelectedText,
+                    ),
+                    (
+                        "Selected file",
+                        "Send the file copied in your file manager.",
+                        ShortcutInputKind::SelectedFile,
+                    ),
+                ];
+                let columns = if self.window_width < 760.0 {
+                    1
+                } else if self.window_width < 1100.0 {
+                    2
                 } else {
-                    row![screenshot_action, audio_action, text_file_action]
-                        .spacing(8)
-                        .into()
+                    3
                 };
+                let mut grid = column![].spacing(8).width(Length::Fill);
+                for chunk in cards.chunks(columns) {
+                    grid = grid.push(
+                        row(chunk.iter().map(|(title, description, kind)| {
+                            shortcut_input_card(
+                                title,
+                                description,
+                                "Configure",
+                                Some(Message::CreateRequestShortcutWithInput(*kind)),
+                            )
+                        }))
+                        .spacing(8)
+                        .width(Length::Fill),
+                    );
+                }
+                let input_cards: Element<'_, Message> = grid.into();
                 column![
                     text("Shortcuts").size(25).color(TEXT_COLOR),
-                    text("An action combines an input, a keyboard shortcut, and an API request.")
+                    text("A shortcut is a trigger key + a capture + a saved request. Press the key anywhere and Thandy gathers the input, runs the request, and applies the outputs you chose.")
                         .size(13)
                         .color(MUTED_COLOR),
-                    input_cards,
-                    text(
-                        "Requests live in API Studio and can be reused by multiple input actions."
+                    container(
+                        row![
+                            text("1  Press the key").size(12).color(TEXT_COLOR),
+                            text("→").size(12).color(MUTED_COLOR),
+                            text("2  Capture the input").size(12).color(TEXT_COLOR),
+                            text("→").size(12).color(MUTED_COLOR),
+                            text("3  Run the request").size(12).color(TEXT_COLOR),
+                            text("→").size(12).color(MUTED_COLOR),
+                            text("4  Show, copy or notify").size(12).color(TEXT_COLOR),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .wrap(),
                     )
-                    .size(11)
-                    .color(MUTED_COLOR),
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .style(context_menu_style),
+                    text("Start by choosing what you want to capture:")
+                        .size(12)
+                        .color(MUTED_COLOR),
+                    input_cards,
+                    text("Need a request first? Create one in API Studio and reuse it here.")
+                        .size(11)
+                        .color(MUTED_COLOR),
                 ]
                 .spacing(12)
                 .into()
@@ -6613,7 +7112,7 @@ impl App {
     }
 
     fn clipboard_view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
-        let mut entries = column![].spacing(3);
+        let mut entries = column![].spacing(CLIPBOARD_ROW_SPACING);
         let visible_indices = self.matching_clipboard_indices();
         let visible_count = visible_indices.len();
         for index in visible_indices {
@@ -6650,6 +7149,8 @@ impl App {
                     .spacing(7)
                     .align_y(Alignment::Center),
                 )
+                .height(Length::Fixed(CLIPBOARD_ROW_HEIGHT))
+                .clip(true)
                 .padding([4, 6]),
             );
         }
@@ -6681,21 +7182,24 @@ impl App {
                     column![
                         text("Recent copies").size(18).color(TEXT_COLOR),
                         text(format!(
-                            "{visible_count} items · Type to filter · ↑ ↓ to navigate · Enter to copy"
+                            "{visible_count} {} · Type to filter · ↑ ↓ to navigate · Enter to copy · Esc closes",
+                            if visible_count == 1 { "item" } else { "items" }
                         ))
                         .size(12)
                         .color(MUTED_COLOR),
                     ]
                     .spacing(2),
                     iced::widget::Space::new().width(Length::Fill),
-                    button("Clear recent").on_press(Message::ClearClipboardHistory),
+                    button("Clear recent")
+                        .style(neutral_button_style)
+                        .on_press(Message::ClearClipboardHistory),
                 ]
                 .align_y(Alignment::Center),
-            input(
-                InputTarget::ClipboardSearch,
-                "Search clipboard history",
-                &self.clipboard_search,
-            ),
+                input(
+                    InputTarget::ClipboardSearch,
+                    "Search clipboard history",
+                    &self.clipboard_search,
+                ),
                 text(if self.clipboard_feedback.is_empty() {
                     "Ctrl+Alt+F favorites the last used copy."
                 } else {
@@ -6707,9 +7211,16 @@ impl App {
                 } else {
                     ACCENT_COLOR
                 }),
-                scrollable(entries)
-                    .id(self.clipboard_scroll_id.clone())
-                    .height(Length::Fill),
+                sensor(
+                    scrollable(entries)
+                        .id(self.clipboard_scroll_id.clone())
+                        .on_scroll(|viewport| {
+                            Message::ClipboardScrolled(viewport.absolute_offset().y)
+                        })
+                        .height(Length::Fill),
+                )
+                .on_show(|size| Message::ClipboardListResized(size.height))
+                .on_resize(|size| Message::ClipboardListResized(size.height)),
             ]
             .spacing(8)
             .padding(8)
@@ -7772,8 +8283,9 @@ impl App {
                 container(
                     column![
                         text("No variables yet").size(14).color(TEXT_COLOR),
-                        text("Add a key and value, then reference it as {{key}}.")
-                            .size(12)
+                        text("Add a key and value, then reference it as {{key}}.").size(12).color(MUTED_COLOR),
+                        text("Choose Select to restrict the value to options defined here, in this request.")
+                            .size(11)
                             .color(MUTED_COLOR),
                     ]
                     .spacing(5),
@@ -7783,7 +8295,31 @@ impl App {
             );
         } else {
             for (index, variable) in variables.iter().enumerate() {
-                let row = row![
+                let value_control: Element<'_, Message> = if variable.kind == VariableKind::Select {
+                    let selected = variable
+                        .options
+                        .iter()
+                        .find(|option| option.trim() == variable.value.trim())
+                        .cloned();
+                    iced::widget::pick_list(variable.options.clone(), selected, move |value| {
+                        Message::RowValueChanged(EditableRows::Variables, index, value)
+                    })
+                    .placeholder("Choose a value")
+                    .text_size(13)
+                    .padding([7, 9])
+                    .style(method_pick_style)
+                    .width(Length::FillPortion(3))
+                    .into()
+                } else {
+                    input(
+                        InputTarget::RowValue(EditableRows::Variables, index),
+                        "Value",
+                        &variable.value,
+                    )
+                    .width(Length::FillPortion(3))
+                    .into()
+                };
+                let header = row![
                     checkbox(variable.enabled)
                         .on_toggle(move |enabled| Message::RowEnabledChanged(
                             EditableRows::Variables,
@@ -7797,19 +8333,70 @@ impl App {
                         &variable.name,
                     )
                     .width(Length::FillPortion(2)),
-                    input(
-                        InputTarget::RowValue(EditableRows::Variables, index),
-                        "Value",
-                        &variable.value,
-                    )
-                    .width(Length::FillPortion(3)),
+                    value_control,
+                    column![
+                        text("Type").size(10).color(MUTED_COLOR),
+                        iced::widget::pick_list(
+                            VariableKind::ALL,
+                            Some(variable.kind),
+                            move |kind| Message::VariableKindChanged(index, kind),
+                        )
+                        .text_size(12)
+                        .padding([7, 6])
+                        .style(method_pick_style)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fixed(84.0)),
                     button("×")
                         .style(danger_button_style)
                         .on_press(Message::RemoveRow(EditableRows::Variables, index)),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
-                content = content.push(container(row).padding([3, 2]));
+                let mut card = column![header].spacing(6);
+                if variable.kind == VariableKind::Select {
+                    let mut options =
+                        column![text("Allowed values").size(11).color(MUTED_COLOR)].spacing(4);
+                    for (option_index, option) in variable.options.iter().enumerate() {
+                        options = options.push(
+                            row![
+                                input(
+                                    InputTarget::VariableOption(index, option_index),
+                                    "Option",
+                                    option,
+                                )
+                                .width(Length::Fill),
+                                button(text("Remove").size(11))
+                                    .style(neutral_button_style)
+                                    .on_press(Message::VariableOptionRemoved(index, option_index)),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                    options = options.push(
+                        row![
+                            button(text("＋ Add option").size(11))
+                                .style(neutral_button_style)
+                                .on_press(Message::VariableOptionAdded(index)),
+                            text("The request always uses the chosen option.")
+                                .size(11)
+                                .color(MUTED_COLOR),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                    if let Some(issue) = variable_issue(variable) {
+                        options = options.push(
+                            text(format!("Needs attention: {issue}"))
+                                .size(11)
+                                .color(DANGER_COLOR),
+                        );
+                    }
+                    card = card.push(options);
+                }
+                content = content.push(container(card).padding([6, 4]));
             }
         }
         scrollable(content.spacing(8)).height(Length::Fill).into()
@@ -8324,6 +8911,64 @@ fn input<'a>(
     }
 }
 
+fn variable_issue(variable: &Variable) -> Option<String> {
+    if variable.kind != VariableKind::Select {
+        return None;
+    }
+    if variable.options.is_empty() {
+        return Some("add at least one allowed value.".to_owned());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for option in &variable.options {
+        let option = option.trim();
+        if option.is_empty() {
+            return Some("fill in or remove the empty option.".to_owned());
+        }
+        if !seen.insert(option) {
+            return Some(format!("remove the repeated option \"{option}\"."));
+        }
+    }
+    if !variable
+        .options
+        .iter()
+        .any(|option| option.trim() == variable.value.trim())
+    {
+        return Some("choose one of the allowed values.".to_owned());
+    }
+    None
+}
+
+fn shortcut_step<'a>(
+    number: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    container(
+        column![
+            row![
+                container(text(number).size(10).color(ACCENT_COLOR))
+                    .padding([3, 7])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(ACCENT_DARK)),
+                        border: Border::default().rounded(4),
+                        ..container::Style::default()
+                    }),
+                text(title).size(15).color(TEXT_COLOR),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(hint).size(11).color(MUTED_COLOR),
+            body,
+        ]
+        .spacing(7),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .style(context_menu_style)
+    .into()
+}
+
 fn shortcut_input_card(
     title: &'static str,
     description: &'static str,
@@ -8612,6 +9257,25 @@ fn request_id_from_shortcut(action: &ActionDefinition) -> Option<Uuid> {
         .or_else(|| action.input.config.get("request_id"))
         .and_then(serde_json::Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
+}
+
+fn shortcut_hotkey_conflict(
+    hotkey: &str,
+    editing_id: Option<Uuid>,
+    actions: &[ActionDefinition],
+) -> bool {
+    RESERVED_SHORTCUTS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(hotkey))
+        || actions.iter().any(|action| {
+            Some(action.id) != editing_id
+                && action
+                    .trigger
+                    .config
+                    .get("hotkey")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(hotkey))
+        })
 }
 
 fn shortcut_input_label(kind: &str) -> &'static str {
@@ -9213,6 +9877,8 @@ enum Message {
     ShortcutInputCancel,
     StartShortcutKeyCapture,
     ShortcutKeyCaptured(String),
+    ShortcutKeyRejected(String),
+    ToggleShortcutAdvanced,
     CancelShortcutKeyCapture,
     ClearShortcutKey,
     ShortcutRequestFilterChanged(String),
@@ -9254,6 +9920,8 @@ enum Message {
     ClipboardSearchChanged(String),
     ClipboardItemSelected(usize),
     ClipboardFavoriteToggled(usize),
+    ClipboardListResized(f32),
+    ClipboardScrolled(f32),
     ClearClipboardHistory,
     ToggleWorkspaceMenu,
     TreeFilterChanged(String),
@@ -9275,6 +9943,10 @@ enum Message {
     RowNameChanged(EditableRows, usize, String),
     RowValueChanged(EditableRows, usize, String),
     RowEnabledChanged(EditableRows, usize, bool),
+    VariableKindChanged(usize, VariableKind),
+    VariableOptionChanged(usize, usize, String),
+    VariableOptionAdded(usize),
+    VariableOptionRemoved(usize, usize),
     AddRow(EditableRows),
     RemoveRow(EditableRows, usize),
     AuthAction(text_editor::Action),
@@ -9388,6 +10060,82 @@ fn history_keyboard_event(
     })
 }
 
+fn shortcut_key_label(
+    key: &iced::keyboard::Key,
+    physical_key: iced::keyboard::key::Physical,
+) -> Option<String> {
+    use iced::keyboard::key::{Code, Named, Physical};
+
+    if let Physical::Code(code) = physical_key {
+        let letter = match code {
+            Code::KeyA => Some('A'),
+            Code::KeyB => Some('B'),
+            Code::KeyC => Some('C'),
+            Code::KeyD => Some('D'),
+            Code::KeyE => Some('E'),
+            Code::KeyF => Some('F'),
+            Code::KeyG => Some('G'),
+            Code::KeyH => Some('H'),
+            Code::KeyI => Some('I'),
+            Code::KeyJ => Some('J'),
+            Code::KeyK => Some('K'),
+            Code::KeyL => Some('L'),
+            Code::KeyM => Some('M'),
+            Code::KeyN => Some('N'),
+            Code::KeyO => Some('O'),
+            Code::KeyP => Some('P'),
+            Code::KeyQ => Some('Q'),
+            Code::KeyR => Some('R'),
+            Code::KeyS => Some('S'),
+            Code::KeyT => Some('T'),
+            Code::KeyU => Some('U'),
+            Code::KeyV => Some('V'),
+            Code::KeyW => Some('W'),
+            Code::KeyX => Some('X'),
+            Code::KeyY => Some('Y'),
+            Code::KeyZ => Some('Z'),
+            Code::Digit0 => Some('0'),
+            Code::Digit1 => Some('1'),
+            Code::Digit2 => Some('2'),
+            Code::Digit3 => Some('3'),
+            Code::Digit4 => Some('4'),
+            Code::Digit5 => Some('5'),
+            Code::Digit6 => Some('6'),
+            Code::Digit7 => Some('7'),
+            Code::Digit8 => Some('8'),
+            Code::Digit9 => Some('9'),
+            _ => None,
+        };
+        if let Some(letter) = letter {
+            return Some(letter.to_string());
+        }
+    }
+
+    let function_key = match key {
+        iced::keyboard::Key::Named(Named::F1) => Some(1),
+        iced::keyboard::Key::Named(Named::F2) => Some(2),
+        iced::keyboard::Key::Named(Named::F3) => Some(3),
+        iced::keyboard::Key::Named(Named::F4) => Some(4),
+        iced::keyboard::Key::Named(Named::F5) => Some(5),
+        iced::keyboard::Key::Named(Named::F6) => Some(6),
+        iced::keyboard::Key::Named(Named::F7) => Some(7),
+        iced::keyboard::Key::Named(Named::F8) => Some(8),
+        iced::keyboard::Key::Named(Named::F9) => Some(9),
+        iced::keyboard::Key::Named(Named::F10) => Some(10),
+        iced::keyboard::Key::Named(Named::F11) => Some(11),
+        iced::keyboard::Key::Named(Named::F12) => Some(12),
+        _ => None,
+    };
+    if let Some(number) = function_key {
+        return Some(format!("F{number}"));
+    }
+
+    let character = key.to_latin(physical_key)?;
+    character
+        .is_ascii_alphanumeric()
+        .then(|| character.to_ascii_uppercase().to_string())
+}
+
 fn shortcut_capture_event(
     event: iced::Event,
     _status: iced::event::Status,
@@ -9405,10 +10153,27 @@ fn shortcut_capture_event(
     if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
         return Some(Message::CancelShortcutKeyCapture);
     }
-    if !modifiers.control() && !modifiers.alt() && !modifiers.shift() && !modifiers.logo() {
+    if matches!(
+        key,
+        iced::keyboard::Key::Named(
+            iced::keyboard::key::Named::Control
+                | iced::keyboard::key::Named::Alt
+                | iced::keyboard::key::Named::Shift
+                | iced::keyboard::key::Named::Super
+        )
+    ) {
         return None;
     }
-    let key = key.to_latin(physical_key)?.to_ascii_uppercase();
+    let Some(key_label) = shortcut_key_label(&key, physical_key) else {
+        return Some(Message::ShortcutKeyRejected(
+            "Unsupported key. Use a letter, a number or F1–F12.".to_owned(),
+        ));
+    };
+    if !modifiers.control() && !modifiers.alt() && !modifiers.shift() && !modifiers.logo() {
+        return Some(Message::ShortcutKeyRejected(format!(
+            "Hold at least one modifier (Ctrl, Alt, Shift or Super). For example: Ctrl+Alt+{key_label}."
+        )));
+    }
     let mut parts = Vec::with_capacity(5);
     if modifiers.control() {
         parts.push("Ctrl".to_owned());
@@ -9422,8 +10187,23 @@ fn shortcut_capture_event(
     if modifiers.logo() {
         parts.push("Super".to_owned());
     }
-    parts.push(key.to_string());
-    Some(Message::ShortcutKeyCaptured(parts.join("+")))
+    parts.push(key_label);
+    let display = parts.join("+");
+    if RESERVED_SHORTCUTS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(&display))
+    {
+        return Some(Message::ShortcutKeyRejected(
+            "That combination is already used by Thandy: Ctrl+Alt+H opens the clipboard history, Ctrl+Alt+K shows the main window and Ctrl+Alt+F favorites the last item. Choose another one."
+                .to_owned(),
+        ));
+    }
+    if let Err(error) = hotkeys::gnome_binding(&display) {
+        return Some(Message::ShortcutKeyRejected(format!(
+            "Unsupported combination: {error}"
+        )));
+    }
+    Some(Message::ShortcutKeyCaptured(display))
 }
 
 #[cfg(test)]
@@ -9624,5 +10404,322 @@ mod tests {
         assert_eq!(input.values["secret.api_key"], "secret value");
         assert!(!input.values.contains_key("input.selected_text"));
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn shortcut_key_labels_prefer_the_physical_key() {
+        use iced::keyboard::key::{Code, Physical};
+
+        // On layouts where Ctrl+Alt produces a typographic character (AltGr),
+        // the physical key must still win so the captured chord stays usable.
+        let key = iced::keyboard::Key::Character("®".into());
+        assert_eq!(
+            shortcut_key_label(&key, Physical::Code(Code::KeyR)).as_deref(),
+            Some("R")
+        );
+
+        let key = iced::keyboard::Key::Character("7".into());
+        assert_eq!(
+            shortcut_key_label(&key, Physical::Code(Code::Digit7)).as_deref(),
+            Some("7")
+        );
+
+        let key = iced::keyboard::Key::Named(iced::keyboard::key::Named::F5);
+        assert_eq!(
+            shortcut_key_label(&key, Physical::Code(Code::F5)).as_deref(),
+            Some("F5")
+        );
+
+        let key = iced::keyboard::Key::Character(";".into());
+        assert_eq!(
+            shortcut_key_label(&key, Physical::Code(Code::Semicolon)),
+            None
+        );
+    }
+
+    fn test_app() -> App {
+        let storage = Rc::new(RefCell::new(
+            Storage::in_memory().expect("open in-memory DB"),
+        ));
+        let mut workspace = ApiWorkspace::new("Test");
+        workspace.add_collection("API");
+        let workspace_id = workspace.id;
+        App::new(
+            storage,
+            vec![workspace],
+            workspace_id,
+            Vec::new(),
+            None,
+            false,
+            None,
+        )
+    }
+
+    fn clipboard_item(text: &str, copied_at: u64, favorite: bool) -> ClipboardItem {
+        ClipboardItem {
+            text: text.to_owned(),
+            copied_at,
+            favorite,
+        }
+    }
+
+    #[test]
+    fn clipboard_window_starts_on_the_current_item_not_the_first_row() {
+        let mut app = test_app();
+        // Favorites are listed first, but the user just copied the newest item.
+        app.clipboard_items = vec![
+            clipboard_item("pinned favorite", 1, true),
+            clipboard_item("older copy", 2, false),
+            clipboard_item("just copied", 3, false),
+        ];
+
+        app.last_used_clipboard_text = Some("just copied".to_owned());
+        assert_eq!(
+            app.initial_clipboard_selection().as_deref(),
+            Some("just copied")
+        );
+
+        // If the tracked copy vanished (e.g. history cleared), the newest wins.
+        app.last_used_clipboard_text = Some("not stored anymore".to_owned());
+        assert_eq!(
+            app.initial_clipboard_selection().as_deref(),
+            Some("just copied")
+        );
+    }
+
+    #[test]
+    fn select_variables_are_defined_inside_the_request() {
+        let mut app = test_app();
+        let collection_id = app.workspace.collections[0].id;
+        let request_id = app
+            .workspace
+            .find_collection_mut(collection_id)
+            .expect("collection")
+            .add_request(None, "List")
+            .expect("request");
+        app.selection = Selection::Request(request_id);
+
+        let _ = app.update(Message::AddRow(EditableRows::Variables));
+        let _ = app.update(Message::RowNameChanged(
+            EditableRows::Variables,
+            0,
+            "region".to_owned(),
+        ));
+        let _ = app.update(Message::RowValueChanged(
+            EditableRows::Variables,
+            0,
+            "eu".to_owned(),
+        ));
+        let _ = app.update(Message::VariableKindChanged(0, VariableKind::Select));
+        let _ = app.update(Message::VariableOptionAdded(0));
+        let _ = app.update(Message::VariableOptionChanged(0, 1, "us".to_owned()));
+
+        let variable = app
+            .workspace
+            .find_request(request_id)
+            .and_then(|request| request.variables.first())
+            .expect("request variable");
+        assert_eq!(variable.kind, VariableKind::Select);
+        assert_eq!(variable.options, vec!["eu".to_owned(), "us".to_owned()]);
+        assert_eq!(variable.value, "eu");
+
+        // Editing the selected option moves the value with it, and removing it
+        // falls back to the next option instead of keeping a dangling value.
+        let _ = app.update(Message::VariableOptionChanged(0, 0, "br".to_owned()));
+        let _ = app.update(Message::VariableOptionRemoved(0, 0));
+        let variable = app
+            .workspace
+            .find_request(request_id)
+            .and_then(|request| request.variables.first())
+            .expect("request variable");
+        assert_eq!(variable.options, vec!["us".to_owned()]);
+        assert_eq!(variable.value, "us");
+
+        let resolved = effective_variables(&app.workspace, collection_id, &[], request_id)
+            .expect("resolve request variable");
+        assert_eq!(resolved["region"], "us");
+    }
+
+    #[test]
+    fn select_variable_issues_are_explained_before_running() {
+        let mut variable = Variable::select("region", "us", ["us", "eu"]);
+        assert_eq!(variable_issue(&variable), None);
+
+        variable.options.push(" us ".to_owned());
+        assert!(
+            variable_issue(&variable)
+                .expect("duplicate option")
+                .contains("repeated")
+        );
+
+        variable.options = vec![String::new()];
+        assert!(
+            variable_issue(&variable)
+                .expect("empty option")
+                .contains("empty")
+        );
+
+        variable.options.clear();
+        assert!(
+            variable_issue(&variable)
+                .expect("missing options")
+                .contains("at least one")
+        );
+
+        assert_eq!(variable_issue(&Variable::new("host", "")), None);
+    }
+
+    #[test]
+    fn clipboard_navigation_scrolls_one_row_per_keypress() {
+        let mut app = test_app();
+        app.clipboard_items = (0..12)
+            .map(|index| clipboard_item(&format!("item {index}"), 12 - index as u64, false))
+            .collect();
+        app.clipboard_search.clear();
+        app.clipboard_visible_rows = 4;
+        app.selected_clipboard_text = Some("item 4".to_owned());
+        app.clipboard_scroll_start = 0;
+        app.ensure_clipboard_selection_visible();
+        assert_eq!(app.clipboard_scroll_start, 1);
+
+        for expected in 2..=4 {
+            app.move_clipboard_selection(1);
+            assert_eq!(app.clipboard_scroll_start, expected);
+        }
+        assert_eq!(
+            app.selected_clipboard_text.as_deref(),
+            Some("item 7"),
+            "each keypress must move exactly one item"
+        );
+
+        // Moving back up one row keeps the window still while the item is visible.
+        app.move_clipboard_selection(-1);
+        assert_eq!(app.clipboard_scroll_start, 4);
+        assert_eq!(app.selected_clipboard_text.as_deref(), Some("item 6"));
+
+        // Leaving the window from above scrolls exactly one row as well.
+        app.clipboard_scroll_start = 5;
+        app.selected_clipboard_text = Some("item 4".to_owned());
+        app.move_clipboard_selection(-1);
+        assert_eq!(app.clipboard_scroll_start, 3);
+    }
+
+    #[test]
+    fn shortcut_hotkey_conflicts_are_detected_before_saving() {
+        assert!(!shortcut_hotkey_conflict("Ctrl+Alt+R", None, &[]));
+        assert!(shortcut_hotkey_conflict("Ctrl+Alt+H", None, &[]));
+        assert!(shortcut_hotkey_conflict("ctrl+alt+k", None, &[]));
+
+        let mut action = ActionDefinition::new("Existing");
+        action.trigger = ProviderConfig {
+            kind: "global_shortcut".to_owned(),
+            config: json!({"hotkey": "Ctrl+Alt+R"}),
+        };
+        let action_id = action.id;
+        let actions = vec![action];
+        assert!(shortcut_hotkey_conflict("Ctrl+Alt+R", None, &actions));
+        assert!(!shortcut_hotkey_conflict(
+            "Ctrl+Alt+R",
+            Some(action_id),
+            &actions
+        ));
+    }
+
+    fn key_pressed(
+        key: iced::keyboard::Key,
+        physical_key: iced::keyboard::key::Physical,
+        modifiers: iced::keyboard::Modifiers,
+    ) -> iced::Event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key,
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    fn capture(event: iced::Event) -> Option<Message> {
+        shortcut_capture_event(
+            event,
+            iced::event::Status::Ignored,
+            iced::window::Id::unique(),
+        )
+    }
+
+    #[test]
+    fn shortcut_capture_uses_physical_keys_and_function_keys() {
+        use iced::keyboard::Modifiers;
+        use iced::keyboard::key::{Code, Named, Physical};
+
+        // Ctrl+Alt on ABNT2 can produce a typographic character; the physical
+        // key must still produce the chord the user can actually register.
+        let event = key_pressed(
+            iced::keyboard::Key::Character("®".into()),
+            Physical::Code(Code::KeyR),
+            Modifiers::CTRL | Modifiers::ALT,
+        );
+        assert!(matches!(
+            capture(event),
+            Some(Message::ShortcutKeyCaptured(value)) if value == "Ctrl+Alt+R"
+        ));
+
+        let event = key_pressed(
+            iced::keyboard::Key::Named(Named::F5),
+            Physical::Code(Code::F5),
+            Modifiers::SHIFT,
+        );
+        assert!(matches!(
+            capture(event),
+            Some(Message::ShortcutKeyCaptured(value)) if value == "Shift+F5"
+        ));
+    }
+
+    #[test]
+    fn shortcut_capture_explains_why_a_key_was_not_used() {
+        use iced::keyboard::Modifiers;
+        use iced::keyboard::key::{Code, Named, Physical};
+
+        let event = key_pressed(
+            iced::keyboard::Key::Character("r".into()),
+            Physical::Code(Code::KeyR),
+            Modifiers::NONE,
+        );
+        assert!(matches!(
+            capture(event),
+            Some(Message::ShortcutKeyRejected(reason)) if reason.contains("modifier")
+        ));
+
+        let event = key_pressed(
+            iced::keyboard::Key::Character("h".into()),
+            Physical::Code(Code::KeyH),
+            Modifiers::CTRL | Modifiers::ALT,
+        );
+        assert!(matches!(
+            capture(event),
+            Some(Message::ShortcutKeyRejected(reason)) if reason.contains("already used")
+        ));
+
+        let event = key_pressed(
+            iced::keyboard::Key::Named(Named::Enter),
+            Physical::Code(Code::Enter),
+            Modifiers::CTRL,
+        );
+        assert!(matches!(
+            capture(event),
+            Some(Message::ShortcutKeyRejected(reason)) if reason.contains("Unsupported key")
+        ));
+
+        let event = key_pressed(
+            iced::keyboard::Key::Named(Named::Escape),
+            Physical::Code(Code::Escape),
+            Modifiers::NONE,
+        );
+        assert!(matches!(
+            capture(event),
+            Some(Message::CancelShortcutKeyCapture)
+        ));
     }
 }
