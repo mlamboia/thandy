@@ -2906,7 +2906,8 @@ impl App {
             .unwrap_or_else(|| "New shortcut".to_owned());
         self.shortcut_picker_open = false;
         self.section = AppSection::Shortcuts;
-        self.status = "Choose an input type and the API request that will receive it.".to_owned();
+        self.status =
+            "Choose the API request, then click the key button and press a combination.".to_owned();
     }
 
     fn load_request_shortcut(&mut self, id: Uuid) {
@@ -5599,7 +5600,7 @@ impl App {
                     .secure(true)
                     .width(Length::FillPortion(3)),
                 button("Save secret")
-                    .style(accent_button_style)
+                    .style(primary_button_style)
                     .on_press(Message::SaveSecret),
             ]
             .spacing(8),
@@ -5676,7 +5677,7 @@ impl App {
                 } else {
                     "Export selection"
                 })
-                .style(accent_button_style)
+                .style(primary_button_style)
                 .on_press_maybe((!self.export_busy).then_some(Message::Export)),
             ]
             .spacing(8),
@@ -5916,6 +5917,7 @@ impl App {
                     .text_size(13)
                     .padding([7, 9])
                     .style(method_pick_style)
+                    .menu_style(pick_menu_style)
                     .width(Length::Fill),
                     text(format!(
                         "{}: {}",
@@ -5972,15 +5974,9 @@ impl App {
             };
             let key_step = shortcut_step(
                 "STEP 3",
-                "Name it and choose the trigger key",
-                "The name appears in the list on the left. The key works from any app while Thandy is running.",
+                "Choose the trigger key and name it",
+                "The key works from any app while Thandy is running. The name appears in the list on the left.",
                 column![
-                    text("Shortcut name").size(12).color(MUTED_COLOR),
-                    input(
-                        InputTarget::ShortcutName,
-                        "e.g. Send screenshot to support",
-                        &self.shortcut_name,
-                    ),
                     text("Trigger key").size(12).color(MUTED_COLOR),
                     row![
                         button(if self.shortcut_capture_active {
@@ -6016,11 +6012,18 @@ impl App {
                         "Click the button, then press the combination (for example Ctrl+Alt+R). It needs at least one of Ctrl, Alt, Shift or Super. Ctrl+Alt+H, Ctrl+Alt+K and Ctrl+Alt+F are reserved by Thandy."
                     })
                     .size(11)
+                    .width(Length::Fill)
                     .color(if self.shortcut_hotkey_feedback.is_empty() {
                         MUTED_COLOR
                     } else {
                         DANGER_COLOR
                     }),
+                    text("Shortcut name").size(12).color(MUTED_COLOR),
+                    input(
+                        InputTarget::ShortcutName,
+                        "e.g. Send screenshot to support",
+                        &self.shortcut_name,
+                    ),
                 ]
                 .spacing(7)
                 .into(),
@@ -6185,7 +6188,7 @@ impl App {
             };
             let mut form_actions = row![
                 button("Save shortcut")
-                    .style(accent_button_style)
+                    .style(primary_button_style)
                     .on_press(Message::SaveRequestShortcut),
                 button("Cancel").on_press(Message::CancelShortcutEdit),
                 iced::widget::Space::new().width(Length::Fill),
@@ -6599,7 +6602,8 @@ impl App {
                         )
                         .text_size(12)
                         .padding([6, 8])
-                        .style(method_pick_style),
+                        .style(method_pick_style)
+                        .menu_style(pick_menu_style),
                         button(if self.shortcut_screenshot_square {
                             "✓ Square added"
                         } else {
@@ -6719,7 +6723,7 @@ impl App {
                     button("Cancel").on_press(Message::ShortcutInputCancel),
                     iced::widget::Space::new().width(Length::Fill),
                     button(text(format!("Send with {request_name}  →")))
-                        .style(accent_button_style)
+                        .style(primary_button_style)
                         .on_press(Message::ShortcutInputSubmit),
                 ]
                 .spacing(8)
@@ -7010,7 +7014,7 @@ impl App {
                     .size(13)
                     .color(MUTED_COLOR),
                 button("Create webhook")
-                    .style(accent_button_style)
+                    .style(primary_button_style)
                     .on_press(Message::CreateWebhook),
             ]
             .spacing(10)
@@ -7094,7 +7098,7 @@ impl App {
                 iced::widget::Space::new().width(Length::Fill),
                 button("Not now").on_press(Message::StartupPermission(false)),
                 button("Allow startup")
-                    .style(accent_button_style)
+                    .style(primary_button_style)
                     .on_press(Message::StartupPermission(true)),
             ]
             .spacing(8)
@@ -7729,7 +7733,7 @@ impl App {
                     .padding([5, 7])
                     .style(input_style),
                 button("Save name")
-                    .style(accent_button_style)
+                    .style(primary_button_style)
                     .on_press(Message::CommitRename)
                     .width(Length::Fill),
                 button("Cancel").on_press(Message::CancelDelete),
@@ -7758,7 +7762,7 @@ impl App {
             if matches!(selection, Selection::Request(_)) {
                 actions = actions.push(
                     button("Create shortcut")
-                        .style(accent_button_style)
+                        .style(primary_button_style)
                         .on_press(Message::ContextAction(
                             selection,
                             ContextAction::CreateShortcut,
@@ -7850,6 +7854,7 @@ impl App {
                         .text_size(13)
                         .padding([7, 9])
                         .style(method_pick_style)
+                        .menu_style(pick_menu_style)
                         .width(Length::Fixed(if compact {
                             96.0
                         } else {
@@ -7861,7 +7866,7 @@ impl App {
                             .style(if sending {
                                 danger_button_style
                             } else {
-                                accent_button_style
+                                primary_button_style
                             })
                             .on_press(if sending {
                                 Message::CancelRun
@@ -7893,7 +7898,8 @@ impl App {
                             |kind| Message::ResponseKindChanged(kind.to_owned()),
                         )
                         .text_size(11)
-                        .padding([5, 7]),
+                        .padding([5, 7])
+                        .menu_style(pick_menu_style),
                         checkbox(
                             request
                                 .map(|request| request.follow_redirects)
@@ -8045,7 +8051,7 @@ impl App {
                     )
                     .size(13),
                     button("Export selected")
-                        .style(accent_button_style)
+                        .style(primary_button_style)
                         .on_press(Message::Export),
                 ]
                 .spacing(8)
@@ -8302,6 +8308,7 @@ impl App {
                     .text_size(13)
                     .padding([7, 9])
                     .style(method_pick_style)
+                    .menu_style(pick_menu_style)
                     .width(Length::FillPortion(3))
                     .into()
                 } else {
@@ -8338,6 +8345,7 @@ impl App {
                         .text_size(12)
                         .padding([7, 6])
                         .style(method_pick_style)
+                        .menu_style(pick_menu_style)
                         .width(Length::Fill),
                     ]
                     .spacing(2)
@@ -8506,7 +8514,7 @@ impl App {
                                 .style(neutral_button_style)
                                 .on_press(Message::CopyRequestBody),
                             button(text("Prettify").size(11))
-                                .style(accent_button_style)
+                                .style(neutral_button_style)
                                 .on_press(Message::FormatRequestBody(true)),
                             button(text("Minify").size(11))
                                 .style(neutral_button_style)
@@ -8609,9 +8617,15 @@ const INPUT: Color = Color::from_rgba8(14, 20, 27, 0.91);
 const BORDER_COLOR: Color = Color::from_rgba8(75, 90, 112, 0.34);
 const TEXT_COLOR: Color = Color::from_rgb8(232, 239, 246);
 const MUTED_COLOR: Color = Color::from_rgb8(143, 158, 174);
-const ACCENT_COLOR: Color = Color::from_rgb8(168, 85, 247);
-const ACCENT_BUTTON_COLOR: Color = Color::from_rgb8(124, 58, 237);
-const ACCENT_DARK: Color = Color::from_rgb8(35, 16, 57);
+const ACCENT_COLOR: Color = Color::from_rgb8(162, 140, 255);
+const ACCENT_DARK: Color = Color::from_rgba8(44, 34, 72, 0.92);
+/// Quiet violet for compact action chips such as `+ Request`. Opaque on purpose
+/// so the chip keeps the same weight over panels of different tones.
+const ACCENT_SURFACE: Color = Color::from_rgb8(46, 38, 72);
+const ACCENT_SURFACE_HOVER: Color = Color::from_rgb8(56, 46, 88);
+const ACCENT_BORDER: Color = Color::from_rgba8(162, 140, 255, 0.30);
+const ACCENT_BORDER_HOVER: Color = Color::from_rgba8(162, 140, 255, 0.55);
+const ACCENT_TEXT: Color = Color::from_rgb8(219, 210, 255);
 const SUCCESS_COLOR: Color = Color::from_rgb8(83, 221, 184);
 const DANGER_COLOR: Color = Color::from_rgb8(255, 112, 120);
 
@@ -8739,7 +8753,7 @@ fn selected_button_style(
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
     let background = if status == iced::widget::button::Status::Hovered {
-        Color::from_rgb8(59, 28, 91)
+        Color::from_rgba8(58, 46, 92, 0.95)
     } else {
         ACCENT_DARK
     };
@@ -8755,15 +8769,55 @@ fn accent_button_style(
     _theme: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    let background = if status == iced::widget::button::Status::Hovered {
-        Color::from_rgb8(109, 40, 217)
-    } else {
-        ACCENT_BUTTON_COLOR
+    use iced::widget::button::Status;
+
+    let (background, border, text_color) = match status {
+        Status::Hovered => (
+            ACCENT_SURFACE_HOVER,
+            ACCENT_BORDER_HOVER,
+            Color::from_rgb8(238, 233, 255),
+        ),
+        Status::Pressed => (
+            Color::from_rgb8(62, 51, 96),
+            ACCENT_BORDER_HOVER,
+            Color::from_rgb8(238, 233, 255),
+        ),
+        _ => (ACCENT_SURFACE, ACCENT_BORDER, ACCENT_TEXT),
     };
     iced::widget::button::Style {
         background: Some(Background::Color(background)),
-        text_color: Color::WHITE,
-        border: Border::default().rounded(8),
+        text_color,
+        border: Border::default().rounded(7).width(1).color(border),
+        ..iced::widget::button::Style::default()
+    }
+}
+
+/// The one action that commits a screen (send, save). Same hue family as the
+/// quiet chips, but solid enough to read as the primary choice on the row.
+fn primary_button_style(
+    _theme: &Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    use iced::widget::button::Status;
+
+    let (background, border) = match status {
+        Status::Hovered => (
+            Color::from_rgb8(78, 65, 122),
+            Color::from_rgba8(178, 158, 255, 0.62),
+        ),
+        Status::Pressed => (
+            Color::from_rgb8(64, 53, 104),
+            Color::from_rgba8(178, 158, 255, 0.62),
+        ),
+        _ => (
+            Color::from_rgb8(60, 50, 100),
+            Color::from_rgba8(162, 140, 255, 0.42),
+        ),
+    };
+    iced::widget::button::Style {
+        background: Some(Background::Color(background)),
+        text_color: Color::from_rgb8(240, 236, 255),
+        border: Border::default().rounded(7).width(1).color(border),
         ..iced::widget::button::Style::default()
     }
 }
@@ -8845,6 +8899,25 @@ fn request_title_input_style(
         placeholder: MUTED_COLOR,
         value: TEXT_COLOR,
         selection: Color::from_rgb8(91, 33, 182),
+    }
+}
+
+/// Dropdown surface for every `pick_list`.
+///
+/// The iced default menu is translucent, so the form behind it shows through
+/// and two labels overlap. A solid panel keeps the options readable.
+fn pick_menu_style(_theme: &Theme) -> iced::widget::overlay::menu::Style {
+    iced::widget::overlay::menu::Style {
+        background: Background::Color(PANEL_RAISED),
+        border: Border::default().rounded(6).width(1).color(BORDER_COLOR),
+        text_color: TEXT_COLOR,
+        selected_text_color: TEXT_COLOR,
+        selected_background: Background::Color(ACCENT_DARK),
+        shadow: iced::Shadow {
+            color: Color::from_rgba8(3, 5, 10, 0.45),
+            offset: iced::Vector::new(0.0, 6.0),
+            blur_radius: 14.0,
+        },
     }
 }
 
