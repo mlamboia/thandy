@@ -450,6 +450,8 @@ enum InputTarget {
     Url,
     RequestName,
     RequestDescription,
+    AuthName,
+    AuthValue,
     WorkspaceName,
     RowName(EditableRows, usize),
     RowValue(EditableRows, usize),
@@ -478,7 +480,6 @@ impl InputTarget {
 enum EditableTarget {
     Input(InputTarget),
     RequestBody,
-    RequestAuth,
     WebhookResponseBody,
 }
 
@@ -487,7 +488,6 @@ impl EditableTarget {
         match self {
             Self::Input(target) => target.widget_id(),
             Self::RequestBody => iced::widget::Id::new("thandy.editor.request-body"),
-            Self::RequestAuth => iced::widget::Id::new("thandy.editor.request-auth"),
             Self::WebhookResponseBody => {
                 iced::widget::Id::new("thandy.editor.webhook-response-body")
             }
@@ -537,6 +537,59 @@ enum AppSection {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CreateKind {
+    Workspace,
+    Environment,
+    Collection,
+    Folder,
+    Request,
+    Webhook,
+}
+
+impl CreateKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Environment => "environment",
+            Self::Collection => "collection",
+            Self::Folder => "folder",
+            Self::Request => "request",
+            Self::Webhook => "webhook",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Dialog {
+    Create(CreateKind),
+    DeleteItem(Selection),
+    DeleteWebhook(Uuid),
+    ClearExecutions,
+    ClearCopies(WindowKind),
+}
+
+impl Dialog {
+    fn window(self) -> WindowKind {
+        match self {
+            Self::ClearCopies(window) => window,
+            _ => WindowKind::Main,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NamedChoice {
+    id: Option<Uuid>,
+    name: String,
+}
+
+impl std::fmt::Display for NamedChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextAction {
     Export,
@@ -570,11 +623,12 @@ struct App {
     workspace: ApiWorkspace,
     selection: Selection,
     tab: EditorTab,
+    request_options_open: bool,
     response_tab: ResponseTab,
     tree_filter: String,
-    workspace_menu_open: bool,
+    dialog: Option<Dialog>,
+    dialog_name: String,
     body_editor: text_editor::Content,
-    auth_editor: text_editor::Content,
     request_name: String,
     request_description: String,
     method: String,
@@ -590,7 +644,6 @@ struct App {
     runtime: Option<Arc<Runtime>>,
     engine: Option<ActionEngine>,
     active_cancellation: Option<CancellationToken>,
-    confirm_delete: bool,
     export_busy: bool,
     import_busy: bool,
     windows: HashMap<iced::window::Id, WindowKind>,
@@ -796,11 +849,12 @@ impl App {
             workspace,
             selection,
             tab: EditorTab::Params,
+            request_options_open: false,
             response_tab: ResponseTab::Body,
             tree_filter: String::new(),
-            workspace_menu_open: false,
+            dialog: None,
+            dialog_name: String::new(),
             body_editor: text_editor::Content::new(),
-            auth_editor: text_editor::Content::new(),
             request_name: String::new(),
             request_description: String::new(),
             method: "GET".to_owned(),
@@ -816,7 +870,6 @@ impl App {
             runtime: None,
             engine: None,
             active_cancellation: None,
-            confirm_delete: false,
             export_busy: false,
             import_busy: false,
             windows: HashMap::new(),
@@ -961,7 +1014,6 @@ impl App {
                 }
             }
             Message::Select(selection) => {
-                self.confirm_delete = false;
                 self.context_menu_target = None;
                 self.select(selection);
                 if self.section == AppSection::Shortcuts
@@ -973,7 +1025,7 @@ impl App {
             Message::SectionChanged(section) => {
                 self.section = section;
                 self.context_menu_target = None;
-                self.confirm_delete = false;
+                self.shortcut_picker_open = false;
                 // Leaving the shortcuts section must stop listening for a key,
                 // otherwise the next keystroke elsewhere would be captured.
                 self.shortcut_capture_active = false;
@@ -1014,7 +1066,25 @@ impl App {
                 modifiers,
                 captured,
             } => {
+                if self
+                    .dialog
+                    .is_some_and(|dialog| self.windows.get(&window_id) == Some(&dialog.window()))
+                {
+                    if key.as_ref()
+                        == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+                    {
+                        self.dialog = None;
+                    }
+                    return Task::none();
+                }
                 if self.main_window_id == Some(window_id) {
+                    if self.shortcut_picker_open
+                        && !self.palette_open
+                        && key.as_ref()
+                            == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+                    {
+                        return self.update(Message::ToggleShortcutRequestPicker);
+                    }
                     let command_key = modifiers.control()
                         && !modifiers.alt()
                         && physical_key
@@ -1087,7 +1157,6 @@ impl App {
             },
             Message::OpenContextMenu(selection) => {
                 self.context_menu_target = Some(selection);
-                self.confirm_delete = false;
                 self.renaming = None;
             }
             Message::ContextAction(selection, action) => {
@@ -1333,7 +1402,14 @@ impl App {
             }
             Message::ShortcutRequestFilterChanged(value) => self.shortcut_request_filter = value,
             Message::ToggleShortcutRequestPicker => {
-                self.shortcut_picker_open = !self.shortcut_picker_open
+                self.shortcut_picker_open = !self.shortcut_picker_open;
+                if self.shortcut_picker_open {
+                    self.shortcut_capture_active = false;
+                    self.shortcut_request_filter.clear();
+                    return iced::widget::operation::focus(
+                        InputTarget::ShortcutRequestFilter.widget_id(),
+                    );
+                }
             }
             Message::ShortcutRequestSelected(id) => {
                 self.shortcut_request_id = Some(id);
@@ -1342,11 +1418,6 @@ impl App {
             }
             Message::SaveRequestShortcut => self.save_request_shortcut(),
             Message::RunRequestShortcut(id) => return self.run_request_shortcut(id),
-            Message::RequestShortcutDeleteClicked(id) => {
-                self.context_menu_target = Some(Selection::Shortcut(id));
-                self.confirm_delete = true;
-            }
-            Message::CreateWebhook => self.create_webhook(),
             Message::SelectWebhook(id) => self.select_webhook(id),
             Message::WebhookNameChanged(value) => {
                 self.webhook_name = value.clone();
@@ -1395,7 +1466,6 @@ impl App {
             }
             Message::StartWebhook => self.start_selected_webhook(),
             Message::StopWebhook => self.stop_selected_webhook(),
-            Message::DeleteWebhook => self.delete_selected_webhook(),
             Message::InstallTunnelTool => {
                 if self.tunnel_installing {
                     return Task::none();
@@ -1445,9 +1515,6 @@ impl App {
             }
             Message::CopyWebhookUrl => self.copy_selected_webhook_url(),
             Message::SelectWebhookRequest(id) => self.selected_webhook_request = Some(id),
-            Message::ToggleWorkspaceMenu => {
-                self.workspace_menu_open = !self.workspace_menu_open;
-            }
             Message::WindowOpened(id) => {
                 return iced::window::gain_focus(id);
             }
@@ -1634,20 +1701,46 @@ impl App {
             }
             Message::TreeFilterChanged(value) => self.tree_filter = value,
             Message::ResponseTab(tab) => self.response_tab = tab,
-            Message::NewWorkspace => {
-                let name = unique_name(
-                    "New workspace",
-                    self.workspaces
-                        .iter()
-                        .map(|workspace| workspace.name.as_str()),
-                );
-                let mut workspace = ApiWorkspace::new(name);
-                workspace.add_collection("My APIs");
-                self.workspace = workspace.clone();
-                self.workspaces.push(workspace);
-                self.workspace_menu_open = false;
-                self.select(Selection::Workspace);
-                self.persist_workspace("Workspace created.");
+            Message::ToggleRequestOptions => self.request_options_open = !self.request_options_open,
+            Message::OpenDialog(dialog) => {
+                self.context_menu_target = None;
+                self.renaming = None;
+                self.palette_open = false;
+                self.shortcut_capture_active = false;
+                self.dialog = Some(dialog);
+                if matches!(dialog, Dialog::Create(_)) {
+                    self.dialog_name.clear();
+                }
+                // A missing name field on confirmations leaves the background unfocused.
+                return iced::widget::operation::focus(dialog_name_id());
+            }
+            Message::DialogNameChanged(name) => self.dialog_name = name,
+            Message::CloseDialog => self.dialog = None,
+            Message::SubmitDialog => {
+                if matches!(self.dialog, Some(Dialog::Create(_)))
+                    && self.dialog_name.trim().is_empty()
+                {
+                    return Task::none();
+                }
+                match self.dialog.take() {
+                    Some(Dialog::Create(kind)) => {
+                        let name = std::mem::take(&mut self.dialog_name);
+                        self.create_named_item(kind, name.trim());
+                    }
+                    Some(Dialog::DeleteItem(target)) => {
+                        return self.update(Message::ConfirmDelete(target));
+                    }
+                    Some(Dialog::DeleteWebhook(id)) if self.selected_webhook_id == Some(id) => {
+                        self.delete_selected_webhook();
+                    }
+                    Some(Dialog::ClearExecutions) => {
+                        return self.update(Message::ClearExecutionHistory);
+                    }
+                    Some(Dialog::ClearCopies(_)) => {
+                        return self.update(Message::ClearClipboardHistory);
+                    }
+                    _ => {}
+                }
             }
             Message::SwitchWorkspace(id) => {
                 if let Some(workspace) = self
@@ -1657,51 +1750,16 @@ impl App {
                     .cloned()
                 {
                     self.workspace = workspace;
-                    self.workspace_menu_open = false;
                     self.edit_environment_scope = self.workspace.active_environment.is_some();
                     self.select(Selection::Workspace);
                     self.persist_workspace("Workspace switched.");
                 }
             }
-            Message::CreateCollection => {
-                let id = self.workspace.add_collection(unique_name(
-                    "New collection",
-                    self.workspace
-                        .collections
-                        .iter()
-                        .map(|item| item.name.as_str()),
-                ));
-                self.select(Selection::Collection(id));
-                self.persist_workspace("Collection created.");
-            }
-            Message::CreateFolder => {
-                let (collection_id, parent) = self.folder_target();
-                if let Some(collection) = self.workspace.find_collection_mut(collection_id) {
-                    let folder_id = collection.add_folder(parent, "New folder");
-                    if let Some(folder_id) = folder_id {
-                        self.select(Selection::Folder(folder_id));
-                        self.persist_workspace("Folder created.");
-                    }
-                }
-            }
-            Message::CreateRequest => {
-                let (collection_id, parent) = self.folder_target();
-                if let Some(collection) = self.workspace.find_collection_mut(collection_id)
-                    && let Some(request_id) = collection.add_request(parent, "New request")
-                {
-                    self.select(Selection::Request(request_id));
-                    self.tab = EditorTab::Params;
-                    self.persist_workspace("Request created.");
-                }
-            }
-            Message::CancelDelete => {
-                self.confirm_delete = false;
+            Message::CloseContextMenu => {
                 self.context_menu_target = None;
                 self.renaming = None;
             }
-            Message::ConfirmDelete => {
-                self.confirm_delete = false;
-                let target = self.context_menu_target.take().unwrap_or(self.selection);
+            Message::ConfirmDelete(target) => {
                 match target {
                     Selection::Workspace => {
                         if self.workspaces.len() > 1 {
@@ -1902,31 +1960,32 @@ impl App {
                 }
                 self.persist_workspace("Request saved.");
             }
-            Message::AuthAction(action) => {
-                let previous = self.auth_editor.text();
-                self.auth_editor.perform(action);
-                let auth_text = self.auth_editor.text();
-                self.record_edit(EditableTarget::RequestAuth, previous, &auth_text);
-                let auth_pair = parse_auth_pair(&auth_text);
+            Message::AuthFieldChanged(target, value) => {
                 if let Some(request) = self.selected_request_mut() {
-                    match &mut request.auth {
-                        AuthConfig::Bearer { token } => *token = auth_text,
-                        AuthConfig::Basic { username, password } => {
-                            *username = auth_pair.0;
-                            *password = auth_pair.1;
+                    let field = match (&mut request.auth, target) {
+                        (AuthConfig::Bearer { token }, InputTarget::AuthValue) => token,
+                        (AuthConfig::Basic { username, .. }, InputTarget::AuthName)
+                        | (AuthConfig::ApiKey { name: username, .. }, InputTarget::AuthName) => {
+                            username
                         }
-                        AuthConfig::ApiKey { name, value, .. } => {
-                            *name = auth_pair.0;
-                            *value = auth_pair.1;
-                        }
-                        AuthConfig::None => {}
-                    }
+                        (AuthConfig::Basic { password, .. }, InputTarget::AuthValue)
+                        | (
+                            AuthConfig::ApiKey {
+                                value: password, ..
+                            },
+                            InputTarget::AuthValue,
+                        ) => password,
+                        _ => return Task::none(),
+                    };
+                    *field = value;
+                    self.persist_workspace("Authorization saved.");
                 }
-                self.persist_workspace("Request saved.");
             }
             Message::AuthKind(kind) => {
-                self.edit_histories.remove(&EditableTarget::RequestAuth);
                 if let Some(request) = self.selected_request_mut() {
+                    if auth_kind(&request.auth) == kind {
+                        return Task::none();
+                    }
                     request.auth = match kind.as_str() {
                         "Bearer" => AuthConfig::Bearer {
                             token: String::new(),
@@ -1935,23 +1994,39 @@ impl App {
                             username: String::new(),
                             password: String::new(),
                         },
-                        "API key · header" => AuthConfig::ApiKey {
-                            name: String::new(),
-                            value: String::new(),
-                            location: ApiKeyLocation::Header,
-                        },
-                        "API key · query" => AuthConfig::ApiKey {
-                            name: String::new(),
-                            value: String::new(),
-                            location: ApiKeyLocation::Query,
-                        },
+                        "API key · header" | "API key · query" => {
+                            let (name, value) = match &request.auth {
+                                AuthConfig::ApiKey { name, value, .. } => {
+                                    (name.clone(), value.clone())
+                                }
+                                _ => (String::new(), String::new()),
+                            };
+                            AuthConfig::ApiKey {
+                                name,
+                                value,
+                                location: if kind == "API key · header" {
+                                    ApiKeyLocation::Header
+                                } else {
+                                    ApiKeyLocation::Query
+                                },
+                            }
+                        }
                         _ => AuthConfig::None,
                     };
                 }
-                self.refresh_selection_editors();
-                self.persist_workspace("Request saved.");
+                self.edit_histories
+                    .remove(&EditableTarget::Input(InputTarget::AuthName));
+                self.edit_histories
+                    .remove(&EditableTarget::Input(InputTarget::AuthValue));
+                self.persist_workspace("Authorization saved.");
             }
             Message::BodyKind(kind) => {
+                if self
+                    .selected_request()
+                    .is_some_and(|request| body_kind(&request.body) == kind)
+                {
+                    return Task::none();
+                }
                 self.edit_histories.remove(&EditableTarget::RequestBody);
                 let existing = self.body_editor.text();
                 if let Some(request) = self.selected_request_mut() {
@@ -2458,14 +2533,19 @@ impl App {
                             _ => AppSection::Settings,
                         };
                     }
-                    PaletteAction::NewRequest => return self.update(Message::CreateRequest),
+                    PaletteAction::NewRequest => {
+                        self.section = AppSection::Api;
+                        return self
+                            .update(Message::OpenDialog(Dialog::Create(CreateKind::Request)));
+                    }
                     PaletteAction::NewShortcut => self.begin_request_shortcut(),
                     PaletteAction::ClipboardHistory => return self.toggle_clipboard_window(),
                     PaletteAction::ToggleClipboardPause => {
                         return self.update(Message::ToggleClipboardPause);
                     }
                     PaletteAction::ClearClipboard => {
-                        return self.update(Message::ClearClipboardHistory);
+                        return self
+                            .update(Message::OpenDialog(Dialog::ClearCopies(WindowKind::Main)));
                     }
                     PaletteAction::ExportSelection => return self.begin_export(),
                     PaletteAction::CancelRun => return self.update(Message::CancelRun),
@@ -2560,20 +2640,6 @@ impl App {
             }
             Message::ToggleEnvironmentScope => {
                 self.edit_environment_scope = !self.edit_environment_scope;
-            }
-            Message::NewEnvironment => {
-                let name = unique_name(
-                    "Environment",
-                    self.workspace
-                        .environments
-                        .iter()
-                        .map(|environment| environment.name.as_str()),
-                );
-                let id = self.workspace.add_environment(name);
-                self.persist_workspace(
-                    "Environment created. Add variables in the workspace scope.",
-                );
-                let _ = id;
             }
             Message::JsonPointerSelected(pointer) => {
                 self.json_pointer_input = pointer.clone();
@@ -2808,6 +2874,12 @@ impl App {
     }
 
     fn forget_window(&mut self, id: iced::window::Id) {
+        if self
+            .dialog
+            .is_some_and(|dialog| self.windows.get(&id) == Some(&dialog.window()))
+        {
+            self.dialog = None;
+        }
         self.windows.remove(&id);
         if self.main_window_id == Some(id) {
             self.main_window_id = None;
@@ -2860,8 +2932,7 @@ impl App {
     fn context_action(&mut self, selection: Selection, action: ContextAction) -> Task<Message> {
         match action {
             ContextAction::Delete => {
-                self.context_menu_target = Some(selection);
-                self.confirm_delete = true;
+                return self.update(Message::OpenDialog(Dialog::DeleteItem(selection)));
             }
             ContextAction::Export => {
                 self.select(selection);
@@ -2871,12 +2942,12 @@ impl App {
             ContextAction::NewFolder => {
                 self.select(selection);
                 self.context_menu_target = None;
-                return self.update(Message::CreateFolder);
+                return self.update(Message::OpenDialog(Dialog::Create(CreateKind::Folder)));
             }
             ContextAction::NewRequest => {
                 self.select(selection);
                 self.context_menu_target = None;
-                return self.update(Message::CreateRequest);
+                return self.update(Message::OpenDialog(Dialog::Create(CreateKind::Request)));
             }
             ContextAction::CreateShortcut => {
                 self.select(selection);
@@ -3613,13 +3684,69 @@ impl App {
         ));
     }
 
-    fn create_webhook(&mut self) {
+    fn create_named_item(&mut self, kind: CreateKind, name: &str) {
+        let selection = match kind {
+            CreateKind::Workspace => {
+                let mut workspace = ApiWorkspace::new(name);
+                workspace.add_collection("My APIs");
+                self.workspace = workspace.clone();
+                self.workspaces.push(workspace);
+                self.edit_environment_scope = false;
+                Selection::Workspace
+            }
+            CreateKind::Environment => {
+                let id = self.workspace.add_environment(name);
+                self.workspace.active_environment = Some(id);
+                self.edit_environment_scope = true;
+                Selection::Workspace
+            }
+            CreateKind::Collection => Selection::Collection(self.workspace.add_collection(name)),
+            CreateKind::Folder | CreateKind::Request => {
+                let (collection_id, parent) = self.folder_target();
+                let collection_id = if self.workspace.collections.is_empty() {
+                    self.workspace.add_collection("My APIs")
+                } else {
+                    collection_id
+                };
+                let selection =
+                    self.workspace
+                        .find_collection_mut(collection_id)
+                        .and_then(|collection| match kind {
+                            CreateKind::Folder => {
+                                collection.add_folder(parent, name).map(Selection::Folder)
+                            }
+                            _ => collection.add_request(parent, name).map(Selection::Request),
+                        });
+                let Some(selection) = selection else {
+                    self.status =
+                        "Could not create the item. Choose a collection or folder.".to_owned();
+                    return;
+                };
+                if matches!(selection, Selection::Request(_)) {
+                    self.tab = EditorTab::Params;
+                }
+                selection
+            }
+            CreateKind::Webhook => {
+                self.create_webhook(name);
+                return;
+            }
+        };
+        self.select(selection);
+        let status = match kind {
+            CreateKind::Environment => "Environment created. Add its variables here.",
+            CreateKind::Workspace => "Workspace created.",
+            CreateKind::Collection => "Collection created.",
+            CreateKind::Folder => "Folder created.",
+            CreateKind::Request => "Request created.",
+            CreateKind::Webhook => unreachable!(),
+        };
+        self.persist_workspace(status);
+    }
+
+    fn create_webhook(&mut self, name: &str) {
         self.edit_histories
             .remove(&EditableTarget::WebhookResponseBody);
-        let name = unique_name(
-            "Webhook",
-            self.webhooks.iter().map(|webhook| webhook.name.as_str()),
-        );
         let endpoint = WebhookEndpoint::new(name);
         let id = endpoint.id;
         self.webhooks.push(endpoint);
@@ -4202,7 +4329,6 @@ impl App {
                     self.method = request.method.clone();
                     self.url = request.url.clone();
                     self.body_editor = text_editor::Content::with_text(&format_body(&request.body));
-                    self.auth_editor = text_editor::Content::with_text(&format_auth(&request.auth));
                     self.binary_content_type = match &request.body {
                         ApiBody::Binary { content_type, .. } => {
                             content_type.clone().unwrap_or_default()
@@ -4251,6 +4377,8 @@ impl App {
             InputTarget::Url,
             InputTarget::RequestName,
             InputTarget::RequestDescription,
+            InputTarget::AuthName,
+            InputTarget::AuthValue,
             InputTarget::WorkspaceName,
             InputTarget::BodyContentType,
             InputTarget::BinaryPath,
@@ -4298,7 +4426,6 @@ impl App {
         }
         targets.extend([
             EditableTarget::RequestBody,
-            EditableTarget::RequestAuth,
             EditableTarget::WebhookResponseBody,
         ]);
         targets
@@ -4372,10 +4499,20 @@ impl App {
                         })
                 }
                 InputTarget::BinaryContentType => Some(self.binary_content_type.clone()),
+                InputTarget::AuthName => match &self.selected_request()?.auth {
+                    AuthConfig::Basic { username, .. } => Some(username.clone()),
+                    AuthConfig::ApiKey { name, .. } => Some(name.clone()),
+                    _ => None,
+                },
+                InputTarget::AuthValue => match &self.selected_request()?.auth {
+                    AuthConfig::Bearer { token } => Some(token.clone()),
+                    AuthConfig::Basic { password, .. } => Some(password.clone()),
+                    AuthConfig::ApiKey { value, .. } => Some(value.clone()),
+                    AuthConfig::None => None,
+                },
                 InputTarget::RenameBuffer => Some(self.rename_buffer.clone()),
             },
             EditableTarget::RequestBody => self.selected_request().map(|_| self.body_editor.text()),
-            EditableTarget::RequestAuth => self.selected_request().map(|_| self.auth_editor.text()),
             EditableTarget::WebhookResponseBody => self
                 .selected_webhook_id
                 .map(|_| self.webhook_body_editor.text()),
@@ -4434,6 +4571,9 @@ impl App {
             InputTarget::Url => Message::UrlChanged(value),
             InputTarget::RequestName => Message::SelectedNameChanged(value),
             InputTarget::RequestDescription => Message::RequestDescriptionChanged(value),
+            InputTarget::AuthName | InputTarget::AuthValue => {
+                Message::AuthFieldChanged(target, value)
+            }
             InputTarget::WorkspaceName => Message::WorkspaceNameChanged(value),
             InputTarget::RowName(kind, index) => Message::RowNameChanged(kind, index, value),
             InputTarget::RowValue(kind, index) => Message::RowValueChanged(kind, index, value),
@@ -4528,10 +4668,6 @@ impl App {
                 self.set_request_body_editor_text(value);
                 Task::none()
             }
-            EditableTarget::RequestAuth => {
-                self.set_request_auth_editor_text(value);
-                Task::none()
-            }
             EditableTarget::WebhookResponseBody => {
                 self.set_webhook_body_editor_text(value);
                 Task::none()
@@ -4547,26 +4683,6 @@ impl App {
                 ApiBody::FormUrlEncoded { fields } => *fields = parse_key_values(&value),
                 ApiBody::Multipart { fields } => *fields = parse_multipart(&value),
                 ApiBody::None | ApiBody::Binary { .. } => {}
-            }
-        }
-        self.persist_workspace("Request saved.");
-    }
-
-    fn set_request_auth_editor_text(&mut self, value: String) {
-        self.auth_editor = text_editor::Content::with_text(&value);
-        let auth_pair = parse_auth_pair(&value);
-        if let Some(request) = self.selected_request_mut() {
-            match &mut request.auth {
-                AuthConfig::Bearer { token } => *token = value,
-                AuthConfig::Basic { username, password } => {
-                    *username = auth_pair.0;
-                    *password = auth_pair.1;
-                }
-                AuthConfig::ApiKey { name, value, .. } => {
-                    *name = auth_pair.0;
-                    *value = auth_pair.1;
-                }
-                AuthConfig::None => {}
             }
         }
         self.persist_workspace("Request saved.");
@@ -5527,34 +5643,131 @@ impl App {
     }
 
     fn view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
-        match self.windows.get(&window_id) {
-            Some(WindowKind::ClipboardHistory) => self.clipboard_view(window_id),
-            Some(WindowKind::ShortcutInput) => self.shortcut_input_view(window_id),
-            Some(WindowKind::Main) | None => self.main_view(window_id),
+        let kind = self
+            .windows
+            .get(&window_id)
+            .copied()
+            .unwrap_or(WindowKind::Main);
+        let page = match kind {
+            WindowKind::ClipboardHistory => self.clipboard_view(window_id),
+            WindowKind::ShortcutInput => self.shortcut_input_view(window_id),
+            WindowKind::Main => self.main_view(window_id),
+        };
+        match self.dialog {
+            Some(dialog) if dialog.window() == kind => self.dialog_view(page, dialog),
+            _ => iced::widget::stack![page].into(),
         }
+    }
+
+    fn dialog_view<'a>(
+        &'a self,
+        page: Element<'a, Message>,
+        dialog: Dialog,
+    ) -> Element<'a, Message> {
+        let (title, description, action) = match dialog {
+            Dialog::Create(kind) => (
+                format!("New {}", kind.label()),
+                match kind {
+                    CreateKind::Folder | CreateKind::Request => {
+                        let (collection, parent) = self.folder_target();
+                        let destination = parent
+                            .and_then(|id| {
+                                self.workspace
+                                    .find_folder(id)
+                                    .map(|folder| folder.name.as_str())
+                            })
+                            .or_else(|| {
+                                self.workspace
+                                    .find_collection(collection)
+                                    .map(|item| item.name.as_str())
+                            })
+                            .unwrap_or("My APIs");
+                        format!("Add this {} to {destination}.", kind.label())
+                    }
+                    CreateKind::Environment => {
+                        "Use separate values for development, staging, or production.".to_owned()
+                    }
+                    CreateKind::Workspace => {
+                        "Keep a separate set of collections, requests, and environments.".to_owned()
+                    }
+                    CreateKind::Collection => {
+                        "Group related requests and folders in this workspace.".to_owned()
+                    }
+                    CreateKind::Webhook => {
+                        "Set up an endpoint to receive requests and return a response.".to_owned()
+                    }
+                },
+                "Create",
+            ),
+            Dialog::DeleteItem(selection) => (
+                "Delete item?".to_owned(),
+                format!(
+                    "“{}” and any items inside it will be permanently deleted.",
+                    self.selection_name(selection).unwrap_or_default()
+                ),
+                "Delete",
+            ),
+            Dialog::DeleteWebhook(_) => (
+                "Delete webhook?".to_owned(),
+                format!(
+                    "“{}” and its received requests will be permanently deleted.",
+                    self.webhook_name
+                ),
+                "Delete",
+            ),
+            Dialog::ClearExecutions => (
+                "Clear execution history?".to_owned(),
+                "All saved run records will be removed. Your requests and shortcuts will stay."
+                    .to_owned(),
+                "Clear history",
+            ),
+            Dialog::ClearCopies(_) => (
+                "Clear recent copies?".to_owned(),
+                "Thandy will remove recent copies from its history. Favorites will stay."
+                    .to_owned(),
+                "Clear recent copies",
+            ),
+        };
+        let creating = matches!(dialog, Dialog::Create(_));
+        let ready = !creating || !self.dialog_name.trim().is_empty();
+        let mut content = column![
+            text(title).size(22).color(TEXT_COLOR),
+            text(description).size(13).color(MUTED_COLOR),
+        ]
+        .spacing(12);
+        if creating {
+            content = content.push(labeled_control(
+                "Name",
+                text_input("Enter a name", &self.dialog_name)
+                    .id(dialog_name_id())
+                    .on_input(Message::DialogNameChanged)
+                    .on_submit(Message::SubmitDialog)
+                    .padding([8, 10])
+                    .style(input_style)
+                    .width(Length::Fill),
+            ));
+        }
+        let actions = row![
+            iced::widget::Space::new().width(Length::Fill),
+            button("Cancel").on_press(Message::CloseDialog),
+            button(action)
+                .style(if creating {
+                    primary_button_style
+                } else {
+                    danger_button_style
+                })
+                .on_press_maybe(ready.then_some(Message::SubmitDialog)),
+        ]
+        .spacing(8);
+        modal_overlay(page, content.push(actions), 440, Message::CloseDialog)
     }
 
     fn main_view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
         let compact = self.window_width < 1100.0;
         let brand = mouse_area(
-            row![
-                brand_icon(32.0),
-                column![
-                    text("THANDY").size(10).color(MUTED_COLOR),
-                    text(match self.section {
-                        AppSection::Api => "API Studio",
-                        AppSection::Shortcuts => "Shortcuts",
-                        AppSection::Webhooks => "Webhooks",
-                        AppSection::History => "Execution History",
-                        AppSection::Settings => "Settings",
-                    })
-                    .size(15)
-                    .color(TEXT_COLOR),
-                ]
-                .spacing(0),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            row![brand_icon(32.0), text("Thandy").size(15).color(TEXT_COLOR),]
+                .spacing(8)
+                .align_y(Alignment::Center),
         )
         .on_press(Message::DragWindow(window_id))
         .interaction(iced::mouse::Interaction::Grab);
@@ -5629,11 +5842,13 @@ impl App {
                         .height(Length::FillPortion(7))
                         .padding(if compact { 8 } else { 10 })
                         .style(panel_style),
-                    container(self.response_panel())
-                        .width(Length::Fill)
-                        .height(Length::FillPortion(3))
-                        .padding(if compact { 8 } else { 10 })
-                        .style(panel_style),
+                    matches!(self.selection, Selection::Request(_)).then(|| container(
+                        self.response_panel()
+                    )
+                    .width(Length::Fill)
+                    .height(Length::FillPortion(3))
+                    .padding(if compact { 8 } else { 10 })
+                    .style(panel_style)),
                 ]
                 .spacing(8)
                 .width(Length::Fill)
@@ -5670,7 +5885,7 @@ impl App {
             .height(Length::Fill)
             .into();
         if !self.palette_open {
-            return page;
+            return iced::widget::stack![page].into();
         }
         let commands = palette::filter_commands(&self.palette_query);
         let mut list = column![].spacing(2);
@@ -5725,32 +5940,7 @@ impl App {
             text("↑ ↓ navigate · Enter run").size(10).color(MUTED_COLOR),
         ]
         .spacing(9);
-        let modal = container(dialog)
-            .width(if self.window_width < 800.0 {
-                Length::Fill
-            } else {
-                Length::Fixed(620.0)
-            })
-            .padding(16)
-            .style(modal_card_style);
-        let scrim = mouse_area(
-            container(
-                iced::widget::Space::new()
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(modal_scrim_style),
-        )
-        .on_press(Message::PaletteClose);
-        let centered = container(modal)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .padding(24);
-        iced::widget::stack![page, scrim, centered].into()
+        modal_overlay(page, dialog, 620, Message::PaletteClose)
     }
 
     fn history_view(&self) -> Element<'_, Message> {
@@ -5841,7 +6031,10 @@ impl App {
                         ]
                         .spacing(2),
                         iced::widget::Space::new().width(Length::Fill),
-                        button("Clear history").on_press(Message::ClearExecutionHistory),
+                        button("Clear history").on_press_maybe(
+                            (!self.execution_records.is_empty())
+                                .then_some(Message::OpenDialog(Dialog::ClearExecutions))
+                        ),
                     ]
                     .align_y(Alignment::Center),
                     rule::horizontal(1).style(subtle_rule_style),
@@ -5897,16 +6090,16 @@ impl App {
                 .color(MUTED_COLOR),
             secret_rows,
             row![
-                input(InputTarget::SecretName, "Secret name", &self.secret_name)
-                    .width(Length::FillPortion(2)),
-                input(InputTarget::SecretValue, "Secret value", &self.secret_value)
-                    .secure(true)
-                    .width(Length::FillPortion(3)),
+                labeled_control("Secret name",
+                    input(InputTarget::SecretName, "e.g. API_TOKEN", &self.secret_name)),
+                labeled_control("Secret value",
+                    input(InputTarget::SecretValue, "Enter a value", &self.secret_value).secure(true)),
                 button("Save secret")
                     .style(primary_button_style)
                     .on_press(Message::SaveSecret),
             ]
-            .spacing(8),
+            .spacing(8)
+            .align_y(Alignment::End),
             text(if self.secret_feedback.is_empty() {
                 "Values are never written to workspace JSON or SQLite settings."
             } else {
@@ -5927,12 +6120,9 @@ impl App {
                 .size(12)
                 .color(MUTED_COLOR),
             row![
-                input(
-                    InputTarget::ClipboardLimit,
-                    "Recent items · 10–1000",
-                    &self.clipboard_limit_input,
-                )
-                .width(Length::Fixed(220.0)),
+                labeled_control("Recent item limit (10–1,000)",
+                    input(InputTarget::ClipboardLimit, "100", &self.clipboard_limit_input)
+                        .width(Length::Fixed(180.0))),
                 checkbox(self.clipboard_paused)
                     .label("Pause monitoring")
                     .on_toggle(Message::ClipboardPauseToggled),
@@ -5941,9 +6131,13 @@ impl App {
                     .on_toggle(Message::ClipboardSkipSensitiveToggled),
             ]
             .spacing(14)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::End),
             row![
-                button("Clear recent copies").on_press(Message::ClearClipboardHistory),
+                button("Clear recent copies").on_press_maybe(
+                    self.clipboard_items.iter().any(|item| !item.favorite).then_some(
+                        Message::OpenDialog(Dialog::ClearCopies(WindowKind::Main)),
+                    ),
+                ),
                 text(format!("{} items stored", self.clipboard_items.len()))
                     .size(11)
                     .color(MUTED_COLOR),
@@ -5968,13 +6162,15 @@ impl App {
                 .size(12)
                 .color(MUTED_COLOR),
             row![
-                input(
-                    InputTarget::ExportPassword,
+                labeled_control(
                     "Export passphrase",
-                    &self.export_password,
-                )
-                .secure(true)
-                .width(Length::Fill),
+                    input(
+                        InputTarget::ExportPassword,
+                        "Choose a passphrase",
+                        &self.export_password
+                    )
+                    .secure(true)
+                ),
                 button(if self.export_busy {
                     "Encrypting…"
                 } else {
@@ -5983,15 +6179,18 @@ impl App {
                 .style(primary_button_style)
                 .on_press_maybe((!self.export_busy).then_some(Message::Export)),
             ]
-            .spacing(8),
+            .spacing(8)
+            .align_y(Alignment::End),
             row![
-                input(
-                    InputTarget::ImportPassword,
+                labeled_control(
                     "Import passphrase",
-                    &self.import_password,
-                )
-                .secure(true)
-                .width(Length::Fill),
+                    input(
+                        InputTarget::ImportPassword,
+                        "Enter the archive passphrase",
+                        &self.import_password
+                    )
+                    .secure(true)
+                ),
                 button(if self.import_busy {
                     "Opening…"
                 } else {
@@ -5999,7 +6198,8 @@ impl App {
                 })
                 .on_press_maybe((!self.import_busy).then_some(Message::Import)),
             ]
-            .spacing(8),
+            .spacing(8)
+            .align_y(Alignment::End),
         ]
         .spacing(8);
 
@@ -6051,12 +6251,15 @@ impl App {
             text("Choose how many received requests Thandy keeps locally.")
                 .size(12)
                 .color(MUTED_COLOR),
-            input(
-                InputTarget::WebhookRetention,
-                "Requests to retain · 1–1000",
-                &self.webhook_retention_input,
-            )
-            .width(Length::Fixed(230.0)),
+            labeled_control(
+                "Request limit (1–1,000)",
+                input(
+                    InputTarget::WebhookRetention,
+                    "20",
+                    &self.webhook_retention_input
+                )
+                .width(Length::Fixed(180.0))
+            ),
         ]
         .spacing(7);
 
@@ -6084,8 +6287,13 @@ impl App {
                     rule::horizontal(1).style(subtle_rule_style),
                     webhook_history,
                 ]
-                .spacing(10)
-                .padding([6, 4]),
+                .spacing(12)
+                .padding(iced::Padding {
+                    top: 6.0,
+                    right: 16.0,
+                    bottom: 6.0,
+                    left: 4.0,
+                }),
             )
             .height(Length::Fill),
         )
@@ -6150,7 +6358,7 @@ impl App {
             row![
                 text("MY SHORTCUTS").size(11).color(MUTED_COLOR),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋ New shortcut")
+                button(text("＋ New shortcut").size(12))
                     .style(accent_button_style)
                     .on_press(Message::CreateRequestShortcut),
             ]
@@ -6237,7 +6445,19 @@ impl App {
             let request_step = shortcut_step(
                 "STEP 2",
                 "Which request receives it?",
-                "The request holds the URL, method, headers and body. Use {{input.text}} in the body to send whatever was captured.",
+                match self.shortcut_input_kind {
+                    ShortcutInputKind::Screenshot
+                    | ShortcutInputKind::AudioRecording
+                    | ShortcutInputKind::SelectedFile => {
+                        "Choose a saved request with an upload URL. Thandy sends the file as multipart form data."
+                    }
+                    ShortcutInputKind::TextFile => {
+                        "Choose a saved request. Text is available as {{input.text}}; attachments are sent as multipart form data."
+                    }
+                    _ => {
+                        "Choose a saved request. Use {{input.text}} in its body to include the captured text."
+                    }
+                },
                 column![
                     button(
                         row![
@@ -6516,28 +6736,9 @@ impl App {
                         Selection::Shortcut(id),
                         ContextAction::Export,
                     )))
-                    .push(
-                        button("Delete")
-                            .style(danger_button_style)
-                            .on_press(Message::RequestShortcutDeleteClicked(id)),
-                    );
-            }
-            if self.confirm_delete
-                && self
-                    .shortcut_editing_id
-                    .is_some_and(|id| self.context_menu_target == Some(Selection::Shortcut(id)))
-            {
-                form = form.push(
-                    row![
-                        text("Delete this shortcut?").size(12).color(DANGER_COLOR),
-                        button("Confirm delete")
-                            .style(danger_button_style)
-                            .on_press(Message::ConfirmDelete),
-                        button("Cancel").on_press(Message::CancelDelete),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                );
+                    .push(button("Delete").style(danger_button_style).on_press(
+                        Message::OpenDialog(Dialog::DeleteItem(Selection::Shortcut(id))),
+                    ));
             }
             if let Some(action) = selected_action {
                 form = form.push(
@@ -6808,46 +7009,27 @@ impl App {
                     "Search requests, methods, URLs, and folders",
                     &self.shortcut_request_filter,
                 ),
-                scrollable(results).height(Length::Fixed(330.0)),
+                scrollable(results).height(Length::Fixed(248.0)),
                 row![
-                    text(format!("{result_count} requests"))
-                        .size(11)
-                        .color(MUTED_COLOR),
+                    text(format!(
+                        "{result_count} {}",
+                        if result_count == 1 {
+                            "request"
+                        } else {
+                            "requests"
+                        }
+                    ))
+                    .size(11)
+                    .color(MUTED_COLOR),
                     iced::widget::Space::new().width(Length::Fill),
                     button("Cancel").on_press(Message::ToggleShortcutRequestPicker),
                 ]
                 .align_y(Alignment::Center),
             ]
             .spacing(12);
-            let width = if self.window_width < 800.0 {
-                Length::Fill
-            } else {
-                Length::Fixed(620.0)
-            };
-            let modal = container(dialog)
-                .width(width)
-                .padding(18)
-                .style(modal_card_style);
-            let scrim = mouse_area(
-                container(
-                    iced::widget::Space::new()
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(modal_scrim_style),
-            )
-            .on_press(Message::ToggleShortcutRequestPicker);
-            let centered_modal = container(modal)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .padding(if self.window_width < 800.0 { 12 } else { 24 });
-            iced::widget::stack![page, scrim, centered_modal].into()
+            modal_overlay(page, dialog, 620, Message::ToggleShortcutRequestPicker)
         } else {
-            page
+            iced::widget::stack![page].into()
         }
     }
 
@@ -7242,9 +7424,9 @@ impl App {
             row![
                 text("ENDPOINTS").size(11).color(MUTED_COLOR),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋")
+                button("＋ Webhook")
                     .style(accent_button_style)
-                    .on_press(Message::CreateWebhook),
+                    .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Webhook))),
             ]
             .align_y(Alignment::Center),
             scrollable(endpoint_list).height(Length::Fill),
@@ -7270,6 +7452,7 @@ impl App {
             let endpoint_url = self
                 .tunnel_url
                 .as_ref()
+                .filter(|_| active)
                 .map(|base| format!("{base}/hooks/{}", webhook.id));
             let mut config = column![
                 row![
@@ -7285,30 +7468,34 @@ impl App {
                     iced::widget::Space::new().width(Length::Fill),
                     button("Delete")
                         .style(danger_button_style)
-                        .on_press(Message::DeleteWebhook),
+                        .on_press(Message::OpenDialog(Dialog::DeleteWebhook(webhook.id))),
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    input(InputTarget::WebhookName, "Webhook name", &self.webhook_name)
-                        .width(Length::FillPortion(3)),
-                    input(
-                        InputTarget::WebhookDuration,
-                        "Duration · hours",
-                        &self.webhook_duration,
-                    )
-                    .width(Length::FillPortion(1)),
-                    input(
-                        InputTarget::WebhookStatus,
+                    labeled_control(
+                        "Name",
+                        input(InputTarget::WebhookName, "Webhook name", &self.webhook_name)
+                            .width(Length::FillPortion(3))
+                    ),
+                    labeled_control(
+                        "Duration (hours)",
+                        input(InputTarget::WebhookDuration, "4", &self.webhook_duration)
+                            .width(Length::Fixed(120.0))
+                    ),
+                    labeled_control(
                         "HTTP status",
-                        &self.webhook_status
-                    )
-                    .width(Length::FillPortion(1)),
+                        input(InputTarget::WebhookStatus, "200", &self.webhook_status)
+                            .width(Length::Fixed(104.0))
+                    ),
                 ]
-                .spacing(7),
-                input(
-                    InputTarget::WebhookContentType,
-                    "Response Content-Type",
-                    &self.webhook_content_type,
+                .spacing(10),
+                labeled_control(
+                    "Response content type",
+                    input(
+                        InputTarget::WebhookContentType,
+                        "application/json",
+                        &self.webhook_content_type
+                    )
                 ),
                 text("Response body").size(12).color(MUTED_COLOR),
                 text_editor(&self.webhook_body_editor)
@@ -7335,29 +7522,32 @@ impl App {
                     } else {
                         Message::StartWebhook
                     }),
-                    button("Copy URL")
-                        .on_press_maybe(endpoint_url.as_ref().map(|_| Message::CopyWebhookUrl)),
+                    endpoint_url
+                        .as_ref()
+                        .map(|_| button("Copy URL").on_press(Message::CopyWebhookUrl)),
                     if tunnel::find_cloudflared().is_none() {
-                        button(if self.tunnel_installing {
-                            "Installing…"
-                        } else {
-                            "Install free tunnel"
-                        })
-                        .on_press_maybe(
-                            (!self.tunnel_installing).then_some(Message::InstallTunnelTool),
+                        Some(
+                            button(if self.tunnel_installing {
+                                "Installing…"
+                            } else {
+                                "Install free tunnel"
+                            })
+                            .on_press_maybe(
+                                (!self.tunnel_installing).then_some(Message::InstallTunnelTool),
+                            ),
                         )
                     } else {
-                        button("Tunnel ready")
+                        None
                     },
                 ]
-                .spacing(6),
+                .spacing(8),
             ]
-            .spacing(7);
+            .spacing(10);
             if let Some(url) = endpoint_url {
                 config = config.push(text(url).size(11).color(ACCENT_COLOR));
             } else {
                 config = config.push(
-                    text(format!("Local route: /hooks/{}", webhook.id))
+                    text(format!("Endpoint path: /hooks/{}", webhook.id))
                         .size(11)
                         .color(MUTED_COLOR),
                 );
@@ -7464,12 +7654,19 @@ impl App {
                     }
                 }
             }
-            column![
-                scrollable(config).height(Length::FillPortion(6)),
-                rule::horizontal(1).style(subtle_rule_style),
-                scrollable(received).height(Length::FillPortion(4)),
-            ]
-            .spacing(7)
+            scrollable(
+                column![
+                    config,
+                    rule::horizontal(1).style(subtle_rule_style),
+                    received,
+                ]
+                .spacing(14)
+                .padding(iced::Padding {
+                    right: 12.0,
+                    ..iced::Padding::default()
+                }),
+            )
+            .height(Length::Fill)
             .into()
         } else {
             column![
@@ -7479,7 +7676,7 @@ impl App {
                     .color(MUTED_COLOR),
                 button("Create webhook")
                     .style(primary_button_style)
-                    .on_press(Message::CreateWebhook),
+                    .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Webhook))),
             ]
             .spacing(10)
             .into()
@@ -7654,7 +7851,9 @@ impl App {
                     iced::widget::Space::new().width(Length::Fill),
                     button("Clear recent")
                         .style(neutral_button_style)
-                        .on_press(Message::ClearClipboardHistory),
+                        .on_press_maybe(self.clipboard_items.iter().any(|item| !item.favorite).then_some(
+                            Message::OpenDialog(Dialog::ClearCopies(WindowKind::ClipboardHistory)),
+                        )),
                 ]
                 .align_y(Alignment::Center),
                 input(
@@ -7852,12 +8051,15 @@ impl App {
             row![
                 column![text("RESPONSE").size(11).color(MUTED_COLOR), badge,].spacing(3),
                 iced::widget::Space::new().width(Length::Fill),
-                input(
-                    InputTarget::JsonPointer,
-                    "JSON Pointer · e.g. /data/items/0",
-                    &self.json_pointer_input,
-                )
-                .width(Length::Fixed(210.0)),
+                labeled_control(
+                    "JSON response filter",
+                    input(
+                        InputTarget::JsonPointer,
+                        "e.g. /data/items/0",
+                        &self.json_pointer_input
+                    )
+                    .width(Length::Fixed(176.0))
+                ),
                 response_tab_button(
                     "Body",
                     self.response_tab == ResponseTab::Body,
@@ -7890,97 +8092,84 @@ impl App {
     }
 
     fn navigation(&self) -> Element<'_, Message> {
+        let workspaces: Vec<_> = self
+            .workspaces
+            .iter()
+            .map(|workspace| NamedChoice {
+                id: Some(workspace.id),
+                name: workspace.name.clone(),
+            })
+            .collect();
+        let workspace = workspaces
+            .iter()
+            .find(|choice| choice.id == Some(self.workspace.id))
+            .cloned();
+        let environments: Vec<_> = std::iter::once(NamedChoice {
+            id: None,
+            name: "No environment".to_owned(),
+        })
+        .chain(
+            self.workspace
+                .environments
+                .iter()
+                .map(|environment| NamedChoice {
+                    id: Some(environment.id),
+                    name: environment.name.clone(),
+                }),
+        )
+        .collect();
+        let environment = environments
+            .iter()
+            .find(|choice| choice.id == self.workspace.active_environment)
+            .cloned();
+
         let mut items = column![
             row![
-                column![
-                    text("WORKSPACE").size(11).color(MUTED_COLOR),
-                    button(text(format!("{}  ▾", self.workspace.name)))
-                        .on_press(Message::ToggleWorkspaceMenu)
-                        .width(Length::Fill),
-                ]
-                .spacing(6)
-                .width(Length::Fill),
-                button("+")
-                    .style(accent_button_style)
-                    .on_press(Message::NewWorkspace),
+                text("WORKSPACE").size(11).color(MUTED_COLOR),
+                iced::widget::Space::new().width(Length::Fill),
+                button(text("＋ New").size(12))
+                    .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Workspace))),
             ]
-            .spacing(8)
-            .align_y(Alignment::End),
-        ]
-        .spacing(8);
-        if self.workspace_menu_open {
-            let mut workspace_picker =
-                column![text("Switch workspace").size(11).color(MUTED_COLOR)].spacing(4);
-            for workspace in &self.workspaces {
-                let active = workspace.id == self.workspace.id;
-                workspace_picker = workspace_picker.push(
-                    button(text(if active {
-                        format!("●  {}", workspace.name)
-                    } else {
-                        workspace.name.clone()
-                    }))
-                    .style(if active {
-                        selected_button_style
-                    } else {
-                        neutral_button_style
-                    })
-                    .on_press(Message::SwitchWorkspace(workspace.id))
-                    .width(Length::Fill),
-                );
-            }
-            items = items.push(container(workspace_picker).padding([4, 2]));
-        }
-
-        items = items.push(
+            .align_y(Alignment::Center),
+            iced::widget::pick_list(workspaces, workspace, |choice: NamedChoice| {
+                Message::SwitchWorkspace(choice.id.expect("workspace choices always have an ID"))
+            })
+            .text_size(12)
+            .width(Length::Fill)
+            .style(method_pick_style)
+            .menu_style(pick_menu_style),
             row![
                 text("ENVIRONMENT").size(11).color(MUTED_COLOR),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋ Env").on_press(Message::NewEnvironment),
+                button(text("＋ New").size(12))
+                    .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Environment))),
             ]
-            .spacing(4)
             .align_y(Alignment::Center),
-        );
-        let mut environments = row![
-            button(text("None").size(11))
-                .style(if self.workspace.active_environment.is_none() {
-                    selected_button_style
-                } else {
-                    neutral_button_style
-                })
-                .on_press(Message::EnvironmentSelected(None)),
-        ]
-        .spacing(4);
-        for environment in &self.workspace.environments {
-            let active = self.workspace.active_environment == Some(environment.id);
-            environments = environments.push(
-                button(text(environment.name.clone()).size(11))
-                    .style(if active {
-                        selected_button_style
-                    } else {
-                        neutral_button_style
-                    })
-                    .on_press(Message::EnvironmentSelected(Some(environment.id))),
-            );
-        }
-        items = items.push(environments.wrap());
-        items = items.push(
+            iced::widget::pick_list(environments, environment, |choice: NamedChoice| {
+                Message::EnvironmentSelected(choice.id)
+            })
+            .text_size(12)
+            .width(Length::Fill)
+            .style(method_pick_style)
+            .menu_style(pick_menu_style),
+            rule::horizontal(1).style(subtle_rule_style),
             row![
                 text("COLLECTIONS").size(11).color(MUTED_COLOR),
                 iced::widget::Space::new().width(Length::Fill),
                 button("＋ Request")
                     .style(accent_button_style)
-                    .on_press(Message::CreateRequest),
+                    .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Request))),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
-        );
-        items = items.push(
             row![
-                button("＋ Collection").on_press(Message::CreateCollection),
-                button("＋ Folder").on_press(Message::CreateFolder),
+                button("＋ Collection")
+                    .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Collection))),
+                button("＋ Folder")
+                    .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Folder))),
             ]
             .spacing(4),
-        );
+        ];
         items = items.push(input(
             InputTarget::TreeFilter,
             "Filter collections and requests",
@@ -8174,22 +8363,7 @@ impl App {
             return row;
         }
 
-        let menu: Element<'_, Message> = if self.confirm_delete {
-            column![
-                text("Delete this item and its contents?")
-                    .size(11)
-                    .color(DANGER_COLOR),
-                button("Delete")
-                    .style(danger_button_style)
-                    .on_press(Message::ConfirmDelete)
-                    .width(Length::Fill),
-                button("Cancel")
-                    .on_press(Message::CancelDelete)
-                    .width(Length::Fill),
-            ]
-            .spacing(3)
-            .into()
-        } else if self.renaming == Some(selection) {
+        let menu: Element<'_, Message> = if self.renaming == Some(selection) {
             column![
                 input(InputTarget::RenameBuffer, "Name", &self.rename_buffer)
                     .on_submit(Message::CommitRename)
@@ -8200,7 +8374,7 @@ impl App {
                     .style(primary_button_style)
                     .on_press(Message::CommitRename)
                     .width(Length::Fill),
-                button("Cancel").on_press(Message::CancelDelete),
+                button("Cancel").on_press(Message::CloseContextMenu),
             ]
             .spacing(3)
             .into()
@@ -8287,7 +8461,9 @@ impl App {
                         "Add header",
                         "Add headers such as Accept or Content-Type.",
                     ),
-                    EditorTab::Auth => self.auth_panel(request).into(),
+                    EditorTab::Auth => scrollable(self.auth_panel(request).padding([0, 10]))
+                        .height(Length::Fill)
+                        .into(),
                     EditorTab::Body => self.body_panel(request),
                     EditorTab::Variables => self.variable_panel(
                         "Request scope",
@@ -8340,21 +8516,22 @@ impl App {
                     ]
                     .spacing(if compact { 5 } else { 8 })
                     .align_y(Alignment::Center),
-                    input(
-                        InputTarget::RequestDescription,
-                        "Description (optional)",
-                        &self.request_description,
-                    ),
                     row![
-                        input(InputTarget::Timeout, "Timeout · ms", &self.timeout_input)
-                            .width(Length::Fixed(130.0)),
                         input(
-                            InputTarget::ResponseLimit,
-                            "Max response · bytes",
-                            &self.response_limit_input,
-                        )
-                        .width(Length::Fixed(190.0)),
-                        iced::widget::pick_list(
+                            InputTarget::RequestDescription,
+                            "Description (optional)",
+                            &self.request_description,
+                        ),
+                        button(text(if self.request_options_open { "▾ Options" } else { "▸ Options" }).size(12))
+                            .on_press(Message::ToggleRequestOptions),
+                    ].spacing(8).align_y(Alignment::Center),
+                    self.request_options_open.then(|| row![
+                        labeled_control("Timeout (ms)", input(InputTarget::Timeout, "30000", &self.timeout_input)
+                            .width(Length::Fixed(104.0))),
+                        labeled_control("Max response (bytes)", input(
+                            InputTarget::ResponseLimit, "10485760", &self.response_limit_input,
+                        ).width(Length::Fixed(132.0))),
+                        labeled_control("Response format", iced::widget::pick_list(
                             &["auto", "json", "text", "binary"][..],
                             Some(request
                                 .map(|request| request.response_kind.as_str())
@@ -8362,8 +8539,10 @@ impl App {
                             |kind| Message::ResponseKindChanged(kind.to_owned()),
                         )
                         .text_size(11)
-                        .padding([5, 7])
-                        .menu_style(pick_menu_style),
+                        .padding([7, 9])
+                        .width(Length::Fixed(108.0))
+                        .style(method_pick_style)
+                        .menu_style(pick_menu_style)),
                         checkbox(
                             request
                                 .map(|request| request.follow_redirects)
@@ -8371,13 +8550,9 @@ impl App {
                         )
                         .label("Follow redirects")
                         .on_toggle(Message::FollowRedirectsToggled),
-                        iced::widget::Space::new().width(Length::Fill),
-                        text(format!("Response filter: {}", if self.json_pointer_input.trim().is_empty() { "none" } else { self.json_pointer_input.trim() }))
-                            .size(10)
-                            .color(MUTED_COLOR),
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    .spacing(10)
+                    .align_y(Alignment::End)),
                     rule::horizontal(1).style(|_| rule::Style {
                         color: BORDER_COLOR,
                         radius: 0.0.into(),
@@ -8596,7 +8771,12 @@ impl App {
                 content = content.push(container(row).padding([3, 2]));
             }
         }
-        scrollable(content.spacing(8)).height(Length::Fill).into()
+        scrollable(content.padding(iced::Padding {
+            right: 12.0,
+            ..iced::Padding::default()
+        }))
+        .height(Length::Fill)
+        .into()
     }
 
     fn multipart_panel<'a>(&'a self, fields: &'a [MultipartField]) -> Element<'a, Message> {
@@ -8930,101 +9110,81 @@ impl App {
         scrollable(content.spacing(8)).height(Length::Fill).into()
     }
 
-    fn auth_panel(&self, request: Option<&ApiRequest>) -> iced::widget::Column<'_, Message> {
-        let auth_name = request
-            .map(|r| match r.auth {
-                AuthConfig::None => "None",
-                AuthConfig::Bearer { .. } => "Bearer",
-                AuthConfig::Basic { .. } => "Basic",
-                AuthConfig::ApiKey {
-                    location: ApiKeyLocation::Header,
-                    ..
-                } => "API key · header",
-                AuthConfig::ApiKey {
-                    location: ApiKeyLocation::Query,
-                    ..
-                } => "API key · query",
-            })
-            .unwrap_or("None");
-        let mut panel = column![
-            text("Authorization").size(15),
-            row![
-                auth_button("None", auth_name == "None"),
-                auth_button("Bearer", auth_name == "Bearer"),
-                auth_button("Basic", auth_name == "Basic"),
-                auth_button("API key · header", auth_name == "API key · header"),
-                auth_button("API key · query", auth_name == "API key · query"),
-            ]
-            .spacing(6),
-        ]
-        .spacing(10);
-        match request.map(|r| &r.auth) {
-            Some(AuthConfig::Bearer { .. }) => {
-                panel = panel.push(text("Bearer token").size(13)).push(
-                    text_editor(&self.auth_editor)
-                        .id(EditableTarget::RequestAuth.widget_id())
-                        .placeholder("{{token}}")
-                        .on_action(Message::AuthAction)
-                        .font(iced::Font::MONOSPACE)
-                        .size(13)
-                        .style(editor_style)
-                        .height(Length::Fixed(160.0)),
-                )
-            }
-            Some(AuthConfig::Basic { .. }) => {
-                panel = panel
-                    .push(text("username=value\npassword=value").size(13))
-                    .push(
-                        text_editor(&self.auth_editor)
-                            .id(EditableTarget::RequestAuth.widget_id())
-                            .on_action(Message::AuthAction)
-                            .font(iced::Font::MONOSPACE)
-                            .size(13)
-                            .style(editor_style)
-                            .height(Length::Fixed(160.0)),
-                    )
-            }
-            Some(AuthConfig::ApiKey { .. }) => {
-                panel = panel.push(text("name=value").size(13)).push(
-                    text_editor(&self.auth_editor)
-                        .id(EditableTarget::RequestAuth.widget_id())
-                        .on_action(Message::AuthAction)
-                        .font(iced::Font::MONOSPACE)
-                        .size(13)
-                        .style(editor_style)
-                        .height(Length::Fixed(160.0)),
-                )
-            }
-            _ => {
-                panel = panel.push(text("Choose an authentication type for this request.").size(13))
-            }
+    fn auth_panel<'a>(
+        &'a self,
+        request: Option<&'a ApiRequest>,
+    ) -> iced::widget::Column<'a, Message> {
+        let auth = request
+            .map(|request| &request.auth)
+            .unwrap_or(&AuthConfig::None);
+        let mut panel = column![labeled_control(
+            "Authorization type",
+            iced::widget::pick_list(
+                &[
+                    "None",
+                    "Bearer",
+                    "Basic",
+                    "API key · header",
+                    "API key · query"
+                ][..],
+                Some(auth_kind(auth)),
+                |kind| Message::AuthKind(kind.to_owned()),
+            )
+            .width(Length::Fixed(196.0))
+            .text_size(13)
+            .style(method_pick_style)
+            .menu_style(pick_menu_style)
+        ),]
+        .spacing(12);
+        let fields: Element<'_, Message> = match auth {
+            AuthConfig::Bearer { token } => labeled_control("Bearer token",
+                input(InputTarget::AuthValue, "Token or {{token}}", token).secure(true)),
+            AuthConfig::Basic { username, password } => row![
+                labeled_control("Username", input(InputTarget::AuthName, "Username", username)),
+                labeled_control("Password", input(InputTarget::AuthValue, "Password", password).secure(true)),
+            ].spacing(10).into(),
+            AuthConfig::ApiKey { name, value, location } => row![
+                labeled_control(
+                    if *location == ApiKeyLocation::Header { "Header name" } else { "Parameter name" },
+                    input(InputTarget::AuthName,
+                        if *location == ApiKeyLocation::Header { "X-API-Key" } else { "api_key" }, name)),
+                labeled_control("Key value", input(InputTarget::AuthValue, "Key or {{api_key}}", value).secure(true)),
+            ].spacing(10).into(),
+            AuthConfig::None => text("No authorization will be added. Choose a type if the endpoint requires credentials.")
+                .size(12).color(MUTED_COLOR).into(),
+        };
+        panel = panel.push(fields);
+        if !matches!(auth, AuthConfig::None) {
+            panel = panel.push(
+                text("Use {{variable}} for a reusable value or {{secret.NAME}} for a vault entry.")
+                    .size(12)
+                    .color(MUTED_COLOR),
+            );
         }
         panel
     }
 
     fn body_panel<'a>(&'a self, request: Option<&'a ApiRequest>) -> Element<'a, Message> {
-        let selected = request
-            .map(|r| match r.body {
-                ApiBody::None => "None",
-                ApiBody::Json { .. } => "JSON",
-                ApiBody::Text { .. } => "Text",
-                ApiBody::FormUrlEncoded { .. } => "URL encoded",
-                ApiBody::Multipart { .. } => "Multipart",
-                ApiBody::Binary { .. } => "Raw file",
-            })
-            .unwrap_or("None");
-        let mut panel = column![
-            text("Request body").size(15),
-            row![
-                body_button("None", selected == "None"),
-                body_button("JSON", selected == "JSON"),
-                body_button("Text", selected == "Text"),
-                body_button("URL encoded", selected == "URL encoded"),
-                body_button("Multipart", selected == "Multipart"),
-                body_button("Raw file", selected == "Raw file"),
-            ]
-            .spacing(6),
-        ]
+        let selected = request.map_or("None", |request| body_kind(&request.body));
+        let mut panel = column![labeled_control(
+            "Body format",
+            iced::widget::pick_list(
+                &[
+                    "None",
+                    "JSON",
+                    "Text",
+                    "URL encoded",
+                    "Multipart",
+                    "Raw file"
+                ][..],
+                Some(selected),
+                |kind| Message::BodyKind(kind.to_owned()),
+            )
+            .width(Length::Fixed(196.0))
+            .text_size(13)
+            .style(method_pick_style)
+            .menu_style(pick_menu_style)
+        ),]
         .spacing(10);
         match request.map(|r| &r.body) {
             Some(ApiBody::Json { .. }) => {
@@ -9192,7 +9352,7 @@ fn button<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Button<
         .style(neutral_button_style)
 }
 
-/// Small labelled control used inside the screenshot editor cards.
+/// Keep the field's name visible after the user enters a value.
 fn labeled_control<'a>(
     label: &'static str,
     control: impl Into<Element<'a, Message>>,
@@ -9304,11 +9464,19 @@ fn neutral_button_style(
     _theme: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    let background = (status == iced::widget::button::Status::Hovered)
-        .then_some(Background::Color(PANEL_RAISED));
+    use iced::widget::button::Status;
+    let background = match status {
+        Status::Hovered => Some(Background::Color(PANEL_RAISED)),
+        Status::Pressed => Some(Background::Color(ACCENT_DARK)),
+        _ => None,
+    };
     iced::widget::button::Style {
         background,
-        text_color: TEXT_COLOR,
+        text_color: if status == Status::Disabled {
+            MUTED_COLOR
+        } else {
+            TEXT_COLOR
+        },
         border: Border::default().rounded(6),
         ..iced::widget::button::Style::default()
     }
@@ -9366,6 +9534,14 @@ fn primary_button_style(
 ) -> iced::widget::button::Style {
     use iced::widget::button::Status;
 
+    if status == Status::Disabled {
+        return iced::widget::button::Style {
+            background: Some(Background::Color(PANEL_RAISED)),
+            text_color: MUTED_COLOR,
+            border: Border::default().rounded(7).width(1).color(BORDER_COLOR),
+            ..iced::widget::button::Style::default()
+        };
+    }
     let (background, border) = match status {
         Status::Hovered => (
             Color::from_rgb8(78, 65, 122),
@@ -9526,6 +9702,39 @@ fn modal_scrim_style(_theme: &Theme) -> container::Style {
     }
 }
 
+fn modal_overlay<'a>(
+    page: Element<'a, Message>,
+    content: impl Into<Element<'a, Message>>,
+    width: u32,
+    close: Message,
+) -> Element<'a, Message> {
+    let scrim = iced::widget::opaque(
+        mouse_area(
+            container(iced::widget::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(modal_scrim_style),
+        )
+        .on_press(close),
+    );
+    let card = iced::widget::opaque(
+        container(content)
+            .width(Length::Fill)
+            .max_width(width)
+            .padding(20)
+            .style(modal_card_style),
+    );
+    let centered = container(card)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding(20);
+    iced::widget::stack![page, scrim, centered].into()
+}
+
+fn dialog_name_id() -> iced::widget::Id {
+    iced::widget::Id::new("thandy.dialog.name")
+}
+
 fn input<'a>(
     target: InputTarget,
     placeholder: &str,
@@ -9664,28 +9873,6 @@ fn response_tab_button(
             neutral_button_style
         })
         .on_press(Message::ResponseTab(tab))
-        .into()
-}
-
-fn auth_button(label: &'static str, active: bool) -> Element<'static, Message> {
-    button(text(label).size(13))
-        .style(if active {
-            selected_button_style
-        } else {
-            neutral_button_style
-        })
-        .on_press(Message::AuthKind(label.to_owned()))
-        .into()
-}
-
-fn body_button(label: &'static str, active: bool) -> Element<'static, Message> {
-    button(text(label).size(13))
-        .style(if active {
-            selected_button_style
-        } else {
-            neutral_button_style
-        })
-        .on_press(Message::BodyKind(label.to_owned()))
         .into()
 }
 
@@ -9845,23 +10032,30 @@ fn format_body(body: &ApiBody) -> String {
     }
 }
 
-fn format_auth(auth: &AuthConfig) -> String {
+fn auth_kind(auth: &AuthConfig) -> &'static str {
     match auth {
-        AuthConfig::None => String::new(),
-        AuthConfig::Bearer { token } => token.clone(),
-        AuthConfig::Basic { username, password } => {
-            format!("username={username}\npassword={password}")
-        }
-        AuthConfig::ApiKey { name, value, .. } => format!("name={name}\nvalue={value}"),
+        AuthConfig::None => "None",
+        AuthConfig::Bearer { .. } => "Bearer",
+        AuthConfig::Basic { .. } => "Basic",
+        AuthConfig::ApiKey {
+            location: ApiKeyLocation::Header,
+            ..
+        } => "API key · header",
+        AuthConfig::ApiKey {
+            location: ApiKeyLocation::Query,
+            ..
+        } => "API key · query",
     }
 }
 
-fn parse_auth_pair(text: &str) -> (String, String) {
-    let pairs = parse_key_values(text);
-    if pairs.len() >= 2 {
-        (pairs[0].value.clone(), pairs[1].value.clone())
-    } else {
-        (String::new(), String::new())
+fn body_kind(body: &ApiBody) -> &'static str {
+    match body {
+        ApiBody::None => "None",
+        ApiBody::Json { .. } => "JSON",
+        ApiBody::Text { .. } => "Text",
+        ApiBody::FormUrlEncoded { .. } => "URL encoded",
+        ApiBody::Multipart { .. } => "Multipart",
+        ApiBody::Binary { .. } => "Raw file",
     }
 }
 
@@ -11011,8 +11205,6 @@ enum Message {
     SaveRequestShortcut,
     CancelShortcutEdit,
     RunRequestShortcut(Uuid),
-    RequestShortcutDeleteClicked(Uuid),
-    CreateWebhook,
     SelectWebhook(Uuid),
     WebhookNameChanged(String),
     WebhookDurationChanged(String),
@@ -11021,7 +11213,6 @@ enum Message {
     WebhookBodyAction(text_editor::Action),
     StartWebhook,
     StopWebhook,
-    DeleteWebhook,
     InstallTunnelTool,
     TunnelToolInstalled(Result<PathBuf, String>),
     WebhookTick,
@@ -11047,17 +11238,17 @@ enum Message {
     ClipboardListResized(f32),
     ClipboardScrolled(f32),
     ClearClipboardHistory,
-    ToggleWorkspaceMenu,
+    OpenDialog(Dialog),
+    CloseDialog,
+    SubmitDialog,
+    DialogNameChanged(String),
     TreeFilterChanged(String),
-    NewWorkspace,
     SwitchWorkspace(Uuid),
-    CreateCollection,
-    CreateFolder,
-    CreateRequest,
-    CancelDelete,
-    ConfirmDelete,
+    CloseContextMenu,
+    ConfirmDelete(Selection),
     Tab(EditorTab),
     ResponseTab(ResponseTab),
+    ToggleRequestOptions,
     WorkspaceNameChanged(String),
     SelectedNameChanged(String),
     RequestDescriptionChanged(String),
@@ -11073,7 +11264,7 @@ enum Message {
     VariableOptionRemoved(usize, usize),
     AddRow(EditableRows),
     RemoveRow(EditableRows, usize),
-    AuthAction(text_editor::Action),
+    AuthFieldChanged(InputTarget, String),
     AuthKind(String),
     BodyKind(String),
     AddMultipartField,
@@ -11139,7 +11330,6 @@ enum Message {
     FollowRedirectsToggled(bool),
     EnvironmentSelected(Option<Uuid>),
     ToggleEnvironmentScope,
-    NewEnvironment,
     JsonPointerSelected(String),
     BackupDatabase,
     BackupFinished(Result<PathBuf, String>),
@@ -11622,6 +11812,54 @@ mod tests {
             false,
             None,
         )
+    }
+
+    #[test]
+    fn creation_requires_a_name_and_only_saves_on_confirmation() {
+        let mut app = test_app();
+        let collection_id = app.workspace.collections[0].id;
+        let _ = app.update(Message::OpenDialog(Dialog::Create(CreateKind::Request)));
+        let _ = app.update(Message::DialogNameChanged("  ".to_owned()));
+        let _ = app.update(Message::SubmitDialog);
+        assert!(app.dialog.is_some());
+        assert!(app.workspace.collections[0].entries.is_empty());
+
+        let _ = app.update(Message::DialogNameChanged("  Fetch profile  ".to_owned()));
+        let _ = app.update(Message::SubmitDialog);
+        let Selection::Request(id) = app.selection else {
+            panic!("new request was not selected");
+        };
+        assert_eq!(app.folder_target(), (collection_id, None));
+        assert_eq!(
+            app.workspace.find_request(id).unwrap().name,
+            "Fetch profile"
+        );
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn auth_fields_preserve_values_when_switching_api_key_location() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Fetch profile");
+        let _ = app.update(Message::AuthKind("API key · header".to_owned()));
+        let _ = app.update(Message::InputChanged(
+            InputTarget::AuthName,
+            "X-API-Key".to_owned(),
+        ));
+        let _ = app.update(Message::InputChanged(
+            InputTarget::AuthValue,
+            "{{secret.API_KEY}}=".to_owned(),
+        ));
+        let _ = app.update(Message::AuthKind("API key · query".to_owned()));
+
+        assert_eq!(
+            app.selected_request().unwrap().auth,
+            AuthConfig::ApiKey {
+                name: "X-API-Key".to_owned(),
+                value: "{{secret.API_KEY}}=".to_owned(),
+                location: ApiKeyLocation::Query,
+            }
+        );
     }
 
     fn clipboard_item(text: &str, copied_at: u64, favorite: bool) -> ClipboardItem {
