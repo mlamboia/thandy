@@ -270,6 +270,53 @@ impl std::fmt::Display for ScreenshotBackground {
     }
 }
 
+/// Window chrome the capture can be wrapped in, like a mockup shot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScreenshotFrame {
+    #[default]
+    None,
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl ScreenshotFrame {
+    const ALL: &'static [Self] = &[Self::None, Self::MacOs, Self::Windows, Self::Linux];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+        }
+    }
+
+    fn is_framed(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+impl std::fmt::Display for ScreenshotFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// Geometry shared by the renderer and the annotation offset logic.
+const SHOT_PADDING: u32 = 48;
+const FRAME_MARGIN: u32 = 34;
+const FRAME_HEADER: u32 = 40;
+const FRAME_RADIUS: u32 = 12;
+
+/// Top-left corner of the screenshot content inside the composed bitmap.
+fn screenshot_content_origin(frame: ScreenshotFrame) -> (f32, f32) {
+    match frame {
+        ScreenshotFrame::None => (SHOT_PADDING as f32, SHOT_PADDING as f32),
+        _ => (FRAME_MARGIN as f32, (FRAME_MARGIN + FRAME_HEADER) as f32),
+    }
+}
+
 /// Annotation tools available on the screenshot canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ScreenshotTool {
@@ -347,10 +394,10 @@ impl ShortcutInputKind {
             }
             Self::TextFile => "opens a window to type text or attach files.",
             Self::Clipboard => {
-                "sends the text that is already on the clipboard, without opening a window."
+                "sends the copied text straight to the request without opening a window. This is not the clipboard history (Ctrl+Alt+H)."
             }
             Self::SelectedText => {
-                "sends the text currently selected in another app (primary selection)."
+                "sends the text currently highlighted in another app (the primary selection)."
             }
             Self::SelectedFile => "sends the file copied in your file manager.",
         }
@@ -556,6 +603,7 @@ struct App {
     shortcut_screenshot_original: Option<PathBuf>,
     shortcut_screenshot_preview: Option<PathBuf>,
     shortcut_screenshot_background: ScreenshotBackground,
+    shortcut_screenshot_frame: ScreenshotFrame,
     screenshot_tool: ScreenshotTool,
     screenshot_color: [u8; 4],
     screenshot_thickness: u32,
@@ -781,6 +829,7 @@ impl App {
             shortcut_screenshot_original: None,
             shortcut_screenshot_preview: None,
             shortcut_screenshot_background: ScreenshotBackground::Aurora,
+            shortcut_screenshot_frame: ScreenshotFrame::None,
             screenshot_tool: ScreenshotTool::default(),
             screenshot_color: SCREENSHOT_COLORS[0],
             screenshot_thickness: 4,
@@ -1073,6 +1122,7 @@ impl App {
                 Ok(path) => {
                     self.shortcut_screenshot_original = Some(path);
                     self.shortcut_screenshot_background = ScreenshotBackground::Aurora;
+                    self.shortcut_screenshot_frame = ScreenshotFrame::None;
                     self.screenshot_tool = ScreenshotTool::default();
                     self.screenshot_color = SCREENSHOT_COLORS[0];
                     self.screenshot_thickness = 4;
@@ -1089,10 +1139,34 @@ impl App {
             },
             Message::ScreenshotBackgroundChanged(background) => {
                 self.shortcut_screenshot_background = background;
-                if let Err(error) = self.rebuild_screenshot_base() {
+                if let Err(error) = self.rebuild_screenshot_base((0.0, 0.0)) {
                     self.status = format!("Could not update screenshot preview: {error}");
                 } else {
                     self.status = "Background updated. Your annotations were kept.".to_owned();
+                }
+            }
+            Message::ScreenshotFrameChanged(frame) => {
+                if self.shortcut_screenshot_frame == frame {
+                    return Task::none();
+                }
+                let (previous_x, previous_y) =
+                    screenshot_content_origin(self.shortcut_screenshot_frame);
+                self.shortcut_screenshot_frame = frame;
+                let (next_x, next_y) = screenshot_content_origin(frame);
+                if let Err(error) =
+                    self.rebuild_screenshot_base((next_x - previous_x, next_y - previous_y))
+                {
+                    self.status = format!("Could not update screenshot preview: {error}");
+                } else {
+                    self.status = match frame {
+                        ScreenshotFrame::None => {
+                            "Window header removed. Your annotations were kept.".to_owned()
+                        }
+                        _ => format!(
+                            "{} window header added. Your annotations were kept.",
+                            frame.label()
+                        ),
+                    };
                 }
             }
             Message::ScreenshotToolChanged(tool) => {
@@ -2603,7 +2677,7 @@ impl App {
         input_kind: &str,
     ) -> iced::window::Settings {
         let (size, min_size) = match input_kind {
-            "screenshot" => ((820.0, 660.0), (620.0, 520.0)),
+            "screenshot" => ((900.0, 780.0), (720.0, 620.0)),
             "audio_recording" | "audio" => ((620.0, 430.0), (460.0, 360.0)),
             _ => ((620.0, 520.0), (460.0, 360.0)),
         };
@@ -2756,6 +2830,7 @@ impl App {
             self.screenshot_drag = None;
             self.screenshot_pointer = None;
             self.shortcut_screenshot_background = ScreenshotBackground::Aurora;
+            self.shortcut_screenshot_frame = ScreenshotFrame::None;
             self.screenshot_tool = ScreenshotTool::default();
             self.screenshot_color = SCREENSHOT_COLORS[0];
             self.screenshot_thickness = 4;
@@ -3413,22 +3488,34 @@ impl App {
         if let Some(previous) = self.shortcut_screenshot_preview.take() {
             let _ = fs::remove_file(previous);
         }
-        let base = render_screenshot_base(&original, self.shortcut_screenshot_background)?;
+        let base = render_screenshot_base(
+            &original,
+            self.shortcut_screenshot_background,
+            self.shortcut_screenshot_frame,
+        )?;
         self.screenshot_editor = Some(screenshot_editor::ScreenshotEditor::from_image(base));
         self.shortcut_screenshot_preview = Some(screenshot_preview_path()?);
         self.sync_screenshot_preview()
     }
 
     /// Rebuilds the background composition from the untouched capture while
-    /// keeping the drawings the user already added on top of it.
-    fn rebuild_screenshot_base(&mut self) -> Result<(), String> {
+    /// keeping the drawings the user already added on top of it. `shift` moves
+    /// the annotations when the content itself moves (window header toggle).
+    fn rebuild_screenshot_base(&mut self, shift: (f32, f32)) -> Result<(), String> {
         let original = self
             .shortcut_screenshot_original
             .clone()
             .ok_or_else(|| "No screenshot is open in the editor.".to_owned())?;
-        let base = render_screenshot_base(&original, self.shortcut_screenshot_background)?;
+        let base = render_screenshot_base(
+            &original,
+            self.shortcut_screenshot_background,
+            self.shortcut_screenshot_frame,
+        )?;
         if let Some(editor) = self.screenshot_editor.as_mut() {
             editor.replace_base(base);
+            if shift != (0.0, 0.0) {
+                editor.translate_shapes(shift.0, shift.1);
+            }
         } else {
             self.screenshot_editor = Some(screenshot_editor::ScreenshotEditor::from_image(base));
         }
@@ -5291,7 +5378,8 @@ impl App {
             response_bytes,
             error,
         };
-        match self.storage.borrow_mut().record_execution(&record) {
+        let recorded = self.storage.borrow_mut().record_execution(&record);
+        match recorded {
             Ok(()) => {
                 self.execution_records.insert(0, record);
                 self.execution_records.truncate(EXECUTION_HISTORY_LIMIT);
@@ -5510,8 +5598,11 @@ impl App {
                 })
                 .on_press(Message::SectionChanged(AppSection::Settings)),
             iced::widget::Space::new().width(Length::Fill),
-            button(text("Clipboard").size(12))
+            text("Ctrl+Alt+H").size(10).color(MUTED_COLOR),
+            button(text("Clipboard history").size(12))
+                .style(neutral_button_style)
                 .on_press(Message::Hotkey(hotkeys::Event::ToggleClipboardHistory,)),
+            text("│").size(12).color(BORDER_COLOR),
             button("—").on_press(Message::MinimizeWindow(window_id)),
             button("□").on_press(Message::ToggleMaximizeWindow(window_id)),
             button("×")
@@ -6409,7 +6500,17 @@ impl App {
             .align_y(Alignment::Center);
             if let Some(id) = self.shortcut_editing_id {
                 form_actions = form_actions
-                    .push(rule::vertical(1).style(subtle_rule_style))
+                    .push(
+                        container(
+                            iced::widget::Space::new()
+                                .width(Length::Fixed(1.0))
+                                .height(Length::Fixed(18.0)),
+                        )
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(BORDER_COLOR)),
+                            ..container::Style::default()
+                        }),
+                    )
                     .push(button("Run request").on_press(Message::RunRequestShortcut(id)))
                     .push(button("Export…").on_press(Message::ContextAction(
                         Selection::Shortcut(id),
@@ -6516,7 +6617,7 @@ impl App {
                 let cards = [
                     (
                         "Screenshot",
-                        "Capture and annotate the screen before sending.",
+                        "Capture the screen, crop or annotate, then send.",
                         ShortcutInputKind::Screenshot,
                     ),
                     (
@@ -6531,17 +6632,17 @@ impl App {
                     ),
                     (
                         "Clipboard text",
-                        "Send what is already copied, instantly.",
+                        "Send the text that is already copied — no window opens.",
                         ShortcutInputKind::Clipboard,
                     ),
                     (
                         "Selected text",
-                        "Send the text selected in another app.",
+                        "Send the text you highlighted in another app.",
                         ShortcutInputKind::SelectedText,
                     ),
                     (
                         "Selected file",
-                        "Send the file copied in your file manager.",
+                        "Send the file you copied in your file manager.",
                         ShortcutInputKind::SelectedFile,
                     ),
                 ];
@@ -6793,7 +6894,7 @@ impl App {
                         let preview = iced::widget::image(handle)
                             .content_fit(iced::ContentFit::Contain)
                             .width(Length::Fill)
-                            .height(Length::Fixed(300.0));
+                            .height(Length::Fill);
                         let measured = sensor(preview)
                             .on_show(Message::ScreenshotCanvasResized)
                             .on_resize(Message::ScreenshotCanvasResized);
@@ -6806,16 +6907,15 @@ impl App {
                             .into()
                     }
                     None => container(text("Screenshot preview unavailable").color(MUTED_COLOR))
-                        .height(Length::Fixed(300.0))
+                        .height(Length::Fixed(260.0))
                         .center_x(Length::Fill)
                         .center_y(Length::Fill)
                         .into(),
                 };
 
-                let mut tool_buttons: Vec<Element<'_, Message>> = Vec::new();
-                tool_buttons.push(text("Draw").size(12).color(MUTED_COLOR).into());
+                let mut tool_row: Vec<Element<'_, Message>> = Vec::new();
                 for tool in ScreenshotTool::ALL {
-                    tool_buttons.push(
+                    tool_row.push(
                         button(tool.label())
                             .style(if self.screenshot_tool == *tool {
                                 selected_button_style
@@ -6826,9 +6926,9 @@ impl App {
                             .into(),
                     );
                 }
-                tool_buttons.push(text("Size").size(12).color(MUTED_COLOR).into());
+                let mut size_row: Vec<Element<'_, Message>> = Vec::new();
                 for (label, value) in [("Thin", 2_u32), ("Medium", 4), ("Thick", 8)] {
-                    tool_buttons.push(
+                    size_row.push(
                         button(label)
                             .style(if self.screenshot_thickness == value {
                                 selected_button_style
@@ -6839,13 +6939,13 @@ impl App {
                             .into(),
                     );
                 }
-                tool_buttons.push(iced::widget::Space::new().width(16).into());
+                let mut color_row: Vec<Element<'_, Message>> = Vec::new();
                 for rgba in SCREENSHOT_COLORS {
                     let selected = self.screenshot_color == rgba;
-                    tool_buttons.push(
+                    color_row.push(
                         button("")
-                            .width(Length::Fixed(22.0))
-                            .height(Length::Fixed(22.0))
+                            .width(Length::Fixed(24.0))
+                            .height(Length::Fixed(24.0))
                             .padding(0)
                             .style(move |_theme, status| {
                                 let width = if selected
@@ -6862,7 +6962,7 @@ impl App {
                                         rgba[2],
                                         rgba[3] as f32 / 255.0,
                                     ))),
-                                    border: Border::default().rounded(11).width(width).color(
+                                    border: Border::default().rounded(12).width(width).color(
                                         if selected {
                                             Color::WHITE
                                         } else {
@@ -6886,51 +6986,126 @@ impl App {
                     .as_ref()
                     .is_some_and(|editor| editor.can_redo());
 
-                column![
+                let preview_stage = container(annotator)
+                    .height(Length::Fixed(260.0))
+                    .width(Length::Fill)
+                    .padding(10)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba8(
+                            11, 14, 22, 0.85,
+                        ))),
+                        border: Border::default()
+                            .rounded(10)
+                            .width(1)
+                            .color(BORDER_COLOR),
+                        ..container::Style::default()
+                    });
+
+                let canvas_section = editor_section(
+                    "CANVAS",
                     row![
-                        text("Background").size(12).color(MUTED_COLOR),
-                        iced::widget::pick_list(
-                            ScreenshotBackground::ALL,
-                            Some(self.shortcut_screenshot_background),
-                            Message::ScreenshotBackgroundChanged,
-                        )
-                        .text_size(12)
-                        .padding([6, 8])
-                        .style(method_pick_style)
-                        .menu_style(pick_menu_style),
+                        labeled_control(
+                            "Background",
+                            iced::widget::pick_list(
+                                ScreenshotBackground::ALL,
+                                Some(self.shortcut_screenshot_background),
+                                Message::ScreenshotBackgroundChanged,
+                            )
+                            .text_size(12)
+                            .padding([7, 9])
+                            .style(method_pick_style)
+                            .menu_style(pick_menu_style),
+                        ),
+                        labeled_control(
+                            "Window header",
+                            iced::widget::pick_list(
+                                ScreenshotFrame::ALL,
+                                Some(self.shortcut_screenshot_frame),
+                                Message::ScreenshotFrameChanged,
+                            )
+                            .text_size(12)
+                            .padding([7, 9])
+                            .style(method_pick_style)
+                            .menu_style(pick_menu_style),
+                        ),
                         iced::widget::Space::new().width(Length::Fill),
+                        text("Wrap the capture in a macOS, Windows or Linux title bar.")
+                            .size(11)
+                            .color(MUTED_COLOR),
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    container(annotator)
-                        .height(Length::Fixed(316.0))
-                        .width(Length::Fill)
-                        .padding(8)
-                        .style(context_menu_style),
-                    text("Drag directly on the preview: the tool you pick decides what the drag draws.")
-                        .size(11)
-                        .color(MUTED_COLOR),
-                    row(tool_buttons)
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .wrap(),
-                    row![
-                        text("Edit").size(12).color(MUTED_COLOR),
-                        button("Undo").on_press_maybe(can_undo.then_some(Message::ScreenshotUndo)),
-                        button("Redo").on_press_maybe(can_redo.then_some(Message::ScreenshotRedo)),
-                        button("Crop square").on_press(Message::ScreenshotCropSquare),
-                        button("Blur").on_press(Message::ScreenshotBlur),
-                        button("Clear drawings").on_press(Message::ScreenshotClear),
-                        iced::widget::Space::new().width(Length::Fill),
-                        button("Save copy").on_press(Message::ScreenshotSave),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    text("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded.")
-                        .size(11)
-                        .color(MUTED_COLOR),
+                    .spacing(16)
+                    .align_y(Alignment::End),
+                );
+
+                let tool_group = column![
+                    text("Tool").size(10).color(MUTED_COLOR),
+                    row(tool_row).spacing(6).align_y(Alignment::Center),
                 ]
-                .spacing(8)
+                .spacing(4);
+                let size_group = column![
+                    text("Stroke").size(10).color(MUTED_COLOR),
+                    row(size_row).spacing(6).align_y(Alignment::Center),
+                ]
+                .spacing(4);
+                let color_group = column![
+                    text("Color").size(10).color(MUTED_COLOR),
+                    row(color_row).spacing(6).align_y(Alignment::Center),
+                ]
+                .spacing(4);
+                let draw_section = editor_section(
+                    "DRAW",
+                    column![
+                        row![
+                            tool_group,
+                            vertical_separator(),
+                            size_group,
+                            vertical_separator(),
+                            color_group,
+                            iced::widget::Space::new().width(Length::Fill),
+                        ]
+                        .spacing(16)
+                        .align_y(Alignment::Center),
+                        text("Pick a tool, then drag on the preview above to draw.")
+                            .size(11)
+                            .color(MUTED_COLOR),
+                    ]
+                    .spacing(10),
+                );
+
+                let adjust_section = editor_section(
+                    "ADJUST",
+                    column![
+                        row![
+                            button("Undo")
+                                .on_press_maybe(can_undo.then_some(Message::ScreenshotUndo)),
+                            button("Redo")
+                                .on_press_maybe(can_redo.then_some(Message::ScreenshotRedo)),
+                            vertical_separator(),
+                            button("Crop square").on_press(Message::ScreenshotCropSquare),
+                            button("Blur").on_press(Message::ScreenshotBlur),
+                            button("Clear drawings").on_press(Message::ScreenshotClear),
+                            iced::widget::Space::new().width(Length::Fill),
+                            button("Save copy").on_press(Message::ScreenshotSave),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded.")
+                            .size(11)
+                            .color(MUTED_COLOR),
+                    ]
+                    .spacing(10),
+                );
+
+                scrollable(
+                    column![
+                        preview_stage,
+                        canvas_section,
+                        draw_section,
+                        adjust_section,
+                    ]
+                    .spacing(12),
+                )
+                .height(Length::Fill)
                 .into()
             }
             "audio_recording" | "audio" => column![
@@ -8550,6 +8725,39 @@ impl App {
         title: &'static str,
         description: &'static str,
     ) -> Element<'_, Message> {
+        let variables = self.selected_variables();
+        let scope = match self.selection {
+            Selection::Workspace if self.edit_environment_scope => "environment",
+            Selection::Workspace => "workspace",
+            Selection::Collection(_) => "collection",
+            Selection::Folder(_) => "folder",
+            Selection::Request(_) => "request",
+            Selection::Shortcut(_) => "shortcut",
+        };
+        let how_to = container(
+            column![
+                text("HOW VARIABLES WORK").size(10).color(ACCENT_COLOR),
+                text("1 · Give it a name, then reuse it as {{name}} in the URL, params, headers, auth or body.")
+                    .size(12)
+                    .color(TEXT_COLOR),
+                text("2 · Right before sending, Thandy replaces {{name}} with the value. The saved request keeps the placeholder.")
+                    .size(12)
+                    .color(TEXT_COLOR),
+                text(format!(
+                    "3 · These live in the {scope}. Closer scopes win: request › folder › collection › workspace or environment."
+                ))
+                .size(11)
+                .color(MUTED_COLOR),
+            ]
+            .spacing(4),
+        )
+        .padding([9, 11])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(ACCENT_DARK)),
+            border: Border::default().rounded(8),
+            ..container::Style::default()
+        });
         let mut content = column![
             row![
                 column![
@@ -8564,23 +8772,26 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            how_to,
         ]
-        .spacing(8);
-        let variables = self.selected_variables();
+        .spacing(10);
         if variables.is_empty() {
             content = content.push(
                 container(
                     column![
-                        text("No variables yet").size(14).color(TEXT_COLOR),
-                        text("Add a key and value, then reference it as {{key}}.").size(12).color(MUTED_COLOR),
-                        text("Choose Select to restrict the value to options defined here, in this scope.")
-                            .size(11)
+                        text("No variables in this scope yet").size(14).color(TEXT_COLOR),
+                        text("Click “＋ Add variable”, name it (for example api_key) and type a value.")
+                            .size(12)
+                            .color(MUTED_COLOR),
+                        text("Then use {{api_key}} wherever you would otherwise paste the value.")
+                            .size(12)
                             .color(MUTED_COLOR),
                     ]
                     .spacing(5),
                 )
-                .padding(10)
-                .width(Length::Fill),
+                .padding(12)
+                .width(Length::Fill)
+                .style(panel_style),
             );
         } else {
             for (index, variable) in variables.iter().enumerate() {
@@ -8645,7 +8856,28 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
-                let mut card = column![header].spacing(6);
+                let token = String::from("{{") + &variable.name + "}}";
+                let resolved = variable.resolved_value();
+                let (preview, preview_color) = if variable.name.trim().is_empty() {
+                    (
+                        "Give this variable a name so you can reference it.".to_owned(),
+                        DANGER_COLOR,
+                    )
+                } else if !variable.enabled {
+                    (
+                        format!("{token} is turned off and will not be replaced."),
+                        MUTED_COLOR,
+                    )
+                } else if resolved.trim().is_empty() {
+                    (
+                        format!("{token} has no value yet — requests would send it empty."),
+                        DANGER_COLOR,
+                    )
+                } else {
+                    (format!("Send {token} → “{resolved}”"), MUTED_COLOR)
+                };
+                let mut card =
+                    column![header, text(preview).size(11).color(preview_color)].spacing(6);
                 if variable.kind == VariableKind::Select {
                     let mut options =
                         column![text("Allowed values").size(11).color(MUTED_COLOR)].spacing(4);
@@ -8687,7 +8919,12 @@ impl App {
                     }
                     card = card.push(options);
                 }
-                content = content.push(container(card).padding([6, 4]));
+                content = content.push(
+                    container(card)
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(panel_style),
+                );
             }
         }
         scrollable(content.spacing(8)).height(Length::Fill).into()
@@ -8953,6 +9190,46 @@ fn button<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Button<
     iced_button(content)
         .padding([4, 7])
         .style(neutral_button_style)
+}
+
+/// Small labelled control used inside the screenshot editor cards.
+fn labeled_control<'a>(
+    label: &'static str,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    column![text(label).size(10).color(MUTED_COLOR), control.into()]
+        .spacing(4)
+        .into()
+}
+
+/// A titled card with generous padding, so the editor reads as sections
+/// instead of one dense wall of controls.
+fn editor_section<'a>(
+    title: &'static str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    container(column![text(title).size(10).color(MUTED_COLOR), content.into()].spacing(9))
+        .padding([11, 14])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(SURFACE)),
+            border: Border::default().rounded(10).width(1).color(BORDER_COLOR),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn vertical_separator() -> Element<'static, Message> {
+    container(
+        iced::widget::Space::new()
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(30.0)),
+    )
+    .style(|_| container::Style {
+        background: Some(Background::Color(BORDER_COLOR)),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 fn panel_style(_theme: &Theme) -> container::Style {
@@ -9725,14 +10002,44 @@ fn screenshot_drag_shape(
 fn render_screenshot_base(
     original_path: &std::path::Path,
     background: ScreenshotBackground,
+    frame: ScreenshotFrame,
 ) -> Result<image::RgbaImage, String> {
-    const PADDING: u32 = 48;
     let screenshot = image::open(original_path)
         .map_err(|error| format!("could not open screenshot: {error}"))?
         .into_rgba8();
     let (width, height) = screenshot.dimensions();
-    let canvas_width = width.saturating_add(PADDING * 2);
-    let canvas_height = height.saturating_add(PADDING * 2);
+    let (canvas_width, canvas_height) = if frame.is_framed() {
+        (
+            width.saturating_add(FRAME_MARGIN * 2),
+            height
+                .saturating_add(FRAME_HEADER)
+                .saturating_add(FRAME_MARGIN * 2),
+        )
+    } else {
+        (
+            width.saturating_add(SHOT_PADDING * 2),
+            height.saturating_add(SHOT_PADDING * 2),
+        )
+    };
+    let mut canvas = screenshot_background_canvas(canvas_width, canvas_height, background);
+    if frame.is_framed() {
+        draw_window_frame(&mut canvas, &screenshot, background, frame);
+    } else {
+        image::imageops::overlay(
+            &mut canvas,
+            &screenshot,
+            SHOT_PADDING.into(),
+            SHOT_PADDING.into(),
+        );
+    }
+    Ok(canvas)
+}
+
+fn screenshot_background_canvas(
+    canvas_width: u32,
+    canvas_height: u32,
+    background: ScreenshotBackground,
+) -> image::RgbaImage {
     let mut canvas = image::ImageBuffer::new(canvas_width, canvas_height);
     for y in 0..canvas_height {
         let y_ratio = if canvas_height > 1 {
@@ -9766,8 +10073,428 @@ fn render_screenshot_base(
             canvas.put_pixel(x, y, image::Rgba([pixel[0], pixel[1], pixel[2], alpha]));
         }
     }
-    image::imageops::overlay(&mut canvas, &screenshot, PADDING.into(), PADDING.into());
-    Ok(canvas)
+    canvas
+}
+
+struct ChromeColors {
+    body: [u8; 4],
+    header: [u8; 4],
+    title: [u8; 4],
+    divider: [u8; 4],
+    control: [u8; 4],
+}
+
+fn chrome_colors(background: ScreenshotBackground) -> ChromeColors {
+    if matches!(
+        background,
+        ScreenshotBackground::Aurora | ScreenshotBackground::Midnight
+    ) {
+        ChromeColors {
+            body: [26, 28, 35, 255],
+            header: [40, 43, 52, 255],
+            title: [226, 229, 238, 255],
+            divider: [255, 255, 255, 16],
+            control: [222, 226, 235, 255],
+        }
+    } else {
+        ChromeColors {
+            body: [255, 255, 255, 255],
+            header: [243, 244, 246, 255],
+            title: [38, 41, 50, 255],
+            divider: [0, 0, 0, 18],
+            control: [72, 76, 86, 255],
+        }
+    }
+}
+
+fn draw_window_frame(
+    canvas: &mut image::RgbaImage,
+    screenshot: &image::RgbaImage,
+    background: ScreenshotBackground,
+    frame: ScreenshotFrame,
+) {
+    let colors = chrome_colors(background);
+    let (width, height) = screenshot.dimensions();
+    let x = FRAME_MARGIN;
+    let y = FRAME_MARGIN;
+    let window_width = width.max(1);
+    let window_height = height.saturating_add(FRAME_HEADER);
+    let radius = FRAME_RADIUS
+        .min(window_width / 2)
+        .min(window_height / 2)
+        .max(1);
+
+    // Soft drop shadow: a few translucent rounded layers under the window.
+    for layer in 0..7u32 {
+        let grow = layer;
+        fill_round_rect(
+            canvas,
+            x.saturating_sub(grow),
+            (y + 5).saturating_sub(grow / 2),
+            window_width.saturating_add(grow * 2),
+            window_height.saturating_add(grow * 2),
+            [radius.saturating_add(grow / 2); 4],
+            [0, 0, 0, 9],
+        );
+    }
+
+    // Window body, header and hairline divider.
+    fill_round_rect(
+        canvas,
+        x,
+        y,
+        window_width,
+        window_height,
+        [radius; 4],
+        colors.body,
+    );
+    fill_round_rect(
+        canvas,
+        x,
+        y,
+        window_width,
+        FRAME_HEADER,
+        [radius, radius, 0, 0],
+        colors.header,
+    );
+    fill_rect_alpha(
+        canvas,
+        i64::from(x),
+        i64::from(y + FRAME_HEADER - 1),
+        i64::from(window_width),
+        1,
+        colors.divider,
+    );
+
+    // The capture itself, with rounded bottom corners to match the window.
+    overlay_screenshot(
+        canvas,
+        screenshot,
+        x,
+        y + FRAME_HEADER,
+        [0, 0, radius, radius],
+    );
+    draw_window_controls(canvas, x, y, window_width, frame, &colors);
+}
+
+fn draw_window_controls(
+    canvas: &mut image::RgbaImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    frame: ScreenshotFrame,
+    colors: &ChromeColors,
+) {
+    let center_y = y + FRAME_HEADER / 2;
+    match frame {
+        ScreenshotFrame::None => {}
+        ScreenshotFrame::MacOs => {
+            for (offset, color) in [
+                (22, [255, 95, 87, 255]),
+                (42, [254, 188, 46, 255]),
+                (62, [40, 200, 64, 255]),
+            ] {
+                fill_circle(canvas, i64::from(x + offset), i64::from(center_y), 6, color);
+            }
+        }
+        ScreenshotFrame::Windows => {
+            let scale = 2;
+            let title = "SCREENSHOT";
+            if width > 260 {
+                draw_text(
+                    canvas,
+                    x + 16,
+                    center_y.saturating_sub(7 * scale / 2),
+                    title,
+                    scale,
+                    colors.title,
+                );
+            }
+            let strip = 138;
+            let start = x + width.saturating_sub(strip);
+            let cell = 46;
+            let min_center = start + cell / 2;
+            fill_rect_alpha(
+                canvas,
+                i64::from(min_center.saturating_sub(5)),
+                i64::from(center_y),
+                10,
+                1,
+                colors.control,
+            );
+            let max_center = start + cell + cell / 2;
+            stroke_rect(
+                canvas,
+                i64::from(max_center.saturating_sub(4)),
+                i64::from(center_y.saturating_sub(4)),
+                9,
+                9,
+                colors.control,
+            );
+            let close_center = start + cell * 2 + cell / 2;
+            draw_cross(canvas, close_center, center_y, 5, colors.control);
+        }
+        ScreenshotFrame::Linux => {
+            let scale = 2;
+            let title = "SCREENSHOT";
+            let text_width = title.chars().count() as u32 * 6 * scale;
+            draw_text(
+                canvas,
+                x + width.saturating_sub(text_width) / 2,
+                center_y.saturating_sub(7 * scale / 2),
+                title,
+                scale,
+                colors.title,
+            );
+            let close_center = x + width.saturating_sub(24);
+            let dark = colors.body[0] < 128;
+            fill_circle(
+                canvas,
+                i64::from(close_center),
+                i64::from(center_y),
+                12,
+                if dark {
+                    [255, 255, 255, 22]
+                } else {
+                    [0, 0, 0, 16]
+                },
+            );
+            draw_cross(canvas, close_center, center_y, 4, colors.control);
+        }
+    }
+}
+
+fn blend_pixel(image: &mut image::RgbaImage, x: i64, y: i64, color: [u8; 4]) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (width, height) = image.dimensions();
+    if x as u32 >= width || y as u32 >= height {
+        return;
+    }
+    let source_alpha = f32::from(color[3]) / 255.0;
+    if source_alpha <= 0.0 {
+        return;
+    }
+    let pixel = image.get_pixel_mut(x as u32, y as u32);
+    let destination_alpha = f32::from(pixel[3]) / 255.0;
+    let out_alpha = source_alpha + destination_alpha * (1.0 - source_alpha);
+    for channel in 0..3 {
+        let source = f32::from(color[channel]);
+        let destination = f32::from(pixel[channel]);
+        let blended = (source * source_alpha
+            + destination * destination_alpha * (1.0 - source_alpha))
+            / out_alpha.max(f32::EPSILON);
+        pixel[channel] = blended.round().clamp(0.0, 255.0) as u8;
+    }
+    pixel[3] = (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn fill_rect_alpha(
+    image: &mut image::RgbaImage,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    color: [u8; 4],
+) {
+    for py in y..y.saturating_add(height) {
+        for px in x..x.saturating_add(width) {
+            blend_pixel(image, px, py, color);
+        }
+    }
+}
+
+fn stroke_rect(
+    image: &mut image::RgbaImage,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    color: [u8; 4],
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    fill_rect_alpha(image, x, y, width, 1, color);
+    fill_rect_alpha(image, x, y + height - 1, width, 1, color);
+    fill_rect_alpha(image, x, y, 1, height, color);
+    fill_rect_alpha(image, x + width - 1, y, 1, height, color);
+}
+
+fn fill_circle(
+    image: &mut image::RgbaImage,
+    center_x: i64,
+    center_y: i64,
+    radius: i64,
+    color: [u8; 4],
+) {
+    for offset_y in -radius..=radius {
+        for offset_x in -radius..=radius {
+            if offset_x * offset_x + offset_y * offset_y <= radius * radius {
+                blend_pixel(image, center_x + offset_x, center_y + offset_y, color);
+            }
+        }
+    }
+}
+
+fn draw_cross(
+    image: &mut image::RgbaImage,
+    center_x: u32,
+    center_y: u32,
+    size: i64,
+    color: [u8; 4],
+) {
+    for step in -size..=size {
+        blend_pixel(
+            image,
+            i64::from(center_x) + step,
+            i64::from(center_y) + step,
+            color,
+        );
+        blend_pixel(
+            image,
+            i64::from(center_x) + step,
+            i64::from(center_y) - step,
+            color,
+        );
+    }
+}
+
+fn round_rect_mask(
+    px: u32,
+    py: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    radii: [u32; 4],
+) -> bool {
+    if px < x || py < y {
+        return false;
+    }
+    let fx = (px - x) as f32 + 0.5;
+    let fy = (py - y) as f32 + 0.5;
+    let fw = f32::from(u16::try_from(width).unwrap_or(u16::MAX));
+    let fh = f32::from(u16::try_from(height).unwrap_or(u16::MAX));
+    if fx >= fw || fy >= fh {
+        return false;
+    }
+    let (radius, center_x, center_y) = if fx < radii[0] as f32 && fy < radii[0] as f32 {
+        (radii[0] as f32, radii[0] as f32, radii[0] as f32)
+    } else if fx > fw - radii[1] as f32 && fy < radii[1] as f32 {
+        (radii[1] as f32, fw - radii[1] as f32, radii[1] as f32)
+    } else if fx > fw - radii[2] as f32 && fy > fh - radii[2] as f32 {
+        (radii[2] as f32, fw - radii[2] as f32, fh - radii[2] as f32)
+    } else if fx < radii[3] as f32 && fy > fh - radii[3] as f32 {
+        (radii[3] as f32, radii[3] as f32, fh - radii[3] as f32)
+    } else {
+        return true;
+    };
+    if radius <= 0.0 {
+        return true;
+    }
+    let dx = fx - center_x;
+    let dy = fy - center_y;
+    dx * dx + dy * dy <= radius * radius
+}
+
+fn fill_round_rect(
+    image: &mut image::RgbaImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    radii: [u32; 4],
+    color: [u8; 4],
+) {
+    for py in y..y.saturating_add(height) {
+        for px in x..x.saturating_add(width) {
+            if round_rect_mask(px, py, x, y, width, height, radii) {
+                blend_pixel(image, i64::from(px), i64::from(py), color);
+            }
+        }
+    }
+}
+
+fn overlay_screenshot(
+    canvas: &mut image::RgbaImage,
+    screenshot: &image::RgbaImage,
+    x: u32,
+    y: u32,
+    radii: [u32; 4],
+) {
+    let (width, height) = screenshot.dimensions();
+    for sy in 0..height {
+        for sx in 0..width {
+            if round_rect_mask(sx, sy, 0, 0, width, height, radii) {
+                let pixel = screenshot.get_pixel(sx, sy).0;
+                blend_pixel(
+                    canvas,
+                    i64::from(x) + i64::from(sx),
+                    i64::from(y) + i64::from(sy),
+                    pixel,
+                );
+            }
+        }
+    }
+}
+
+fn draw_text(image: &mut image::RgbaImage, x: u32, y: u32, text: &str, scale: u32, color: [u8; 4]) {
+    let scale = scale.max(1);
+    let mut cursor = x;
+    for character in text.chars() {
+        if let Some(columns) = glyph(character) {
+            for (column, bits) in columns.iter().enumerate() {
+                for row in 0..7u32 {
+                    if bits & (1 << row) != 0 {
+                        fill_rect_alpha(
+                            image,
+                            i64::from(cursor) + i64::from(column as u32 * scale),
+                            i64::from(y) + i64::from(row * scale),
+                            i64::from(scale),
+                            i64::from(scale),
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+        cursor = cursor.saturating_add(6 * scale);
+    }
+}
+
+/// Compact 5x7 uppercase font, one byte per column with the top row in bit 0.
+fn glyph(character: char) -> Option<[u8; 5]> {
+    Some(match character {
+        'A' => [0x7E, 0x11, 0x11, 0x11, 0x7E],
+        'B' => [0x7F, 0x49, 0x49, 0x49, 0x36],
+        'C' => [0x3E, 0x41, 0x41, 0x41, 0x22],
+        'D' => [0x7F, 0x41, 0x41, 0x22, 0x1C],
+        'E' => [0x7F, 0x49, 0x49, 0x49, 0x41],
+        'F' => [0x7F, 0x09, 0x09, 0x09, 0x01],
+        'G' => [0x3E, 0x41, 0x49, 0x49, 0x7A],
+        'H' => [0x7F, 0x08, 0x08, 0x08, 0x7F],
+        'I' => [0x00, 0x41, 0x7F, 0x41, 0x00],
+        'J' => [0x20, 0x40, 0x41, 0x3F, 0x01],
+        'K' => [0x7F, 0x08, 0x14, 0x22, 0x41],
+        'L' => [0x7F, 0x40, 0x40, 0x40, 0x40],
+        'M' => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
+        'N' => [0x7F, 0x04, 0x08, 0x10, 0x7F],
+        'O' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
+        'P' => [0x7F, 0x09, 0x09, 0x09, 0x06],
+        'Q' => [0x3E, 0x41, 0x51, 0x21, 0x5E],
+        'R' => [0x7F, 0x09, 0x19, 0x29, 0x46],
+        'S' => [0x46, 0x49, 0x49, 0x49, 0x31],
+        'T' => [0x01, 0x01, 0x7F, 0x01, 0x01],
+        'U' => [0x3F, 0x40, 0x40, 0x40, 0x3F],
+        'V' => [0x1F, 0x20, 0x40, 0x20, 0x1F],
+        'W' => [0x7F, 0x20, 0x18, 0x20, 0x7F],
+        'X' => [0x63, 0x14, 0x08, 0x14, 0x63],
+        'Y' => [0x03, 0x04, 0x78, 0x04, 0x03],
+        'Z' => [0x61, 0x51, 0x49, 0x45, 0x43],
+        _ => return None,
+    })
 }
 
 fn screenshot_preview_path() -> Result<PathBuf, String> {
@@ -10253,6 +10980,7 @@ enum Message {
     ShortcutInputKindChanged(ShortcutInputKind),
     ScreenshotCaptured(Uuid, Result<PathBuf, String>),
     ScreenshotBackgroundChanged(ScreenshotBackground),
+    ScreenshotFrameChanged(ScreenshotFrame),
     ScreenshotToolChanged(ScreenshotTool),
     ScreenshotColorChanged([u8; 4]),
     ScreenshotThicknessChanged(u32),
@@ -11195,5 +11923,68 @@ mod tests {
         };
         assert!(screenshot_drag_shape(ScreenshotTool::Line, [1, 2, 3, 255], 4, &still).is_none());
         assert!(screenshot_drag_shape(ScreenshotTool::Pen, [1, 2, 3, 255], 4, &still).is_none());
+    }
+
+    #[test]
+    fn screenshot_content_origin_follows_the_frame_chrome() {
+        assert_eq!(
+            screenshot_content_origin(ScreenshotFrame::None),
+            (SHOT_PADDING as f32, SHOT_PADDING as f32)
+        );
+        for frame in [
+            ScreenshotFrame::MacOs,
+            ScreenshotFrame::Windows,
+            ScreenshotFrame::Linux,
+        ] {
+            assert_eq!(
+                screenshot_content_origin(frame),
+                (FRAME_MARGIN as f32, (FRAME_MARGIN + FRAME_HEADER) as f32)
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_frames_wrap_the_capture_without_touching_its_pixels() {
+        let dir = std::env::temp_dir().join(format!("thandy-frame-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("shot.png");
+        let mut pixels = image::RgbaImage::new(20, 10);
+        for pixel in pixels.pixels_mut() {
+            *pixel = image::Rgba([10, 20, 30, 255]);
+        }
+        pixels.save(&path).expect("save test screenshot");
+
+        let plain =
+            render_screenshot_base(&path, ScreenshotBackground::Aurora, ScreenshotFrame::None)
+                .expect("render plain");
+        assert_eq!(
+            plain.dimensions(),
+            (20 + SHOT_PADDING * 2, 10 + SHOT_PADDING * 2)
+        );
+        assert_eq!(
+            plain.get_pixel(SHOT_PADDING, SHOT_PADDING).0,
+            [10, 20, 30, 255]
+        );
+
+        for frame in [
+            ScreenshotFrame::MacOs,
+            ScreenshotFrame::Windows,
+            ScreenshotFrame::Linux,
+        ] {
+            let framed =
+                render_screenshot_base(&path, ScreenshotBackground::Aurora, frame).expect("render");
+            assert_eq!(
+                framed.dimensions(),
+                (20 + FRAME_MARGIN * 2, 10 + FRAME_HEADER + FRAME_MARGIN * 2)
+            );
+            assert_eq!(
+                framed
+                    .get_pixel(FRAME_MARGIN, FRAME_MARGIN + FRAME_HEADER)
+                    .0,
+                [10, 20, 30, 255]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

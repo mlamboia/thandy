@@ -92,6 +92,29 @@ impl ScreenshotEditor {
         self.shapes.push(shape);
     }
 
+    /// Moves every annotation by `dx, dy`. Used when the capture shifts inside
+    /// the composition (for example when a window header is added or removed).
+    pub fn translate_shapes(&mut self, dx: f32, dy: f32) {
+        for shape in &mut self.shapes {
+            match shape {
+                Shape::Stroke { points, .. } => {
+                    for point in points {
+                        point.0 += dx;
+                        point.1 += dy;
+                    }
+                }
+                Shape::Line { start, end, .. }
+                | Shape::Arrow { start, end, .. }
+                | Shape::Rectangle { start, end, .. } => {
+                    start.0 += dx;
+                    start.1 += dy;
+                    end.0 += dx;
+                    end.1 += dy;
+                }
+            }
+        }
+    }
+
     pub fn clear_shapes(&mut self) {
         if self.shapes.is_empty() {
             return;
@@ -441,6 +464,30 @@ mod tests {
         assert_eq!(editor.shapes().len(), 1);
         assert!(editor.crop(0, 0, 20, 20).is_ok());
         assert!(editor.crop(10, 10, 20, 20).is_err());
+    }
+
+    #[test]
+    fn translate_shapes_moves_every_annotation_by_the_same_delta() {
+        let mut editor = sample();
+        editor.add_shape(Shape::Stroke {
+            points: vec![(1.0, 2.0), (3.0, 4.0)],
+            color: [1, 2, 3, 255],
+            width: 2,
+        });
+        editor.add_shape(red_rectangle());
+        editor.translate_shapes(10.0, -5.0);
+        match &editor.shapes()[0] {
+            Shape::Stroke { points, .. } => {
+                assert_eq!(points, &vec![(11.0, -3.0), (13.0, -1.0)]);
+            }
+            other => panic!("unexpected shape {other:?}"),
+        }
+        match &editor.shapes()[1] {
+            Shape::Rectangle { start, end, .. } => {
+                assert_eq!((*start, *end), ((12.0, -3.0), (110.0, 55.0)));
+            }
+            other => panic!("unexpected shape {other:?}"),
+        }
     }
 
     #[test]
