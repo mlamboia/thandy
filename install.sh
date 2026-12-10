@@ -8,7 +8,8 @@
 # The installer downloads (or uses) the source, builds the optimized release
 # binaries and installs them under ~/.local by default. It never requires root
 # unless a system prefix such as /usr/local is selected. User data in the XDG
-# data directory is never touched.
+# data directory is never touched. An already-running instance from the
+# selected prefix is restarted in the background after a successful build.
 set -euo pipefail
 
 REPO="${THANDY_REPO:-mlamboia/thandy}"
@@ -99,6 +100,58 @@ uninstall() {
     rmdir "$ICON_DIR" "$APPS_DIR" 2>/dev/null || true
     say "Binaries and desktop integration removed. Workspace data was left untouched."
     exit 0
+}
+
+desktop_executable() {
+    local process="$1"
+    [[ -O "$process" ]] && readlink -- "$process/exe" 2>/dev/null
+}
+
+restart_replaced_desktop() {
+    local binary="$1" process pid attempt log_dir log_file
+    local replaced="$binary (deleted)"
+    local previous=()
+
+    # /proc retains the old executable's path with a "(deleted)" suffix after
+    # the atomic rename. A hotkey may already have launched the new binary.
+    for process in /proc/[0-9]*; do
+        if [[ "$(desktop_executable "$process")" == "$replaced" ]]; then
+            previous+=("${process##*/}")
+        fi
+    done
+    [[ ${#previous[@]} -gt 0 ]] || return 0
+
+    log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/thandy"
+    log_file="$log_dir/install-restart.log"
+    mkdir -p "$log_dir"
+    : >>"$log_file"
+
+    say "Stopping the previous Thandy version"
+    for pid in "${previous[@]}"; do
+        if [[ "$(desktop_executable "/proc/$pid")" == "$replaced" ]]; then
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+    for pid in "${previous[@]}"; do
+        for ((attempt = 0; attempt < 50; attempt++)); do
+            [[ "$(desktop_executable "/proc/$pid")" == "$replaced" ]] || break
+            sleep 0.1
+        done
+        [[ "$(desktop_executable "/proc/$pid")" != "$replaced" ]] ||
+            die "updated the binaries, but Thandy (PID $pid) did not stop"
+    done
+
+    say "Starting the updated Thandy in the background"
+    nohup "$binary" --background </dev/null >>"$log_file" 2>&1 9<&- &
+    sleep 1
+    # If a hotkey won the single-instance race, the updated binary may be
+    # running under a different PID from the one launched above.
+    for process in /proc/[0-9]*; do
+        if [[ "$(desktop_executable "$process")" == "$binary" ]]; then
+            return 0
+        fi
+    done
+    die "updated the binaries, but Thandy did not stay running; see $log_file"
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
@@ -211,7 +264,11 @@ command -v cargo >/dev/null 2>&1 || install_rust
 check_build_dependencies
 
 TEMP_SOURCE=""
+STAGED_BIN=""
 cleanup() {
+    if [[ -n "$STAGED_BIN" ]]; then
+        rm -rf -- "$STAGED_BIN"
+    fi
     if [[ -n "$TEMP_SOURCE" && "$KEEP_BUILD" -eq 0 ]]; then
         rm -rf "$TEMP_SOURCE"
     fi
@@ -284,8 +341,13 @@ CTL_BIN="$TARGET_DIR/release/thandy-ctl"
 
 say "Installing to $PREFIX"
 install -d "$BIN_DIR"
-install -m755 "$DESKTOP_BIN" "$BIN_DIR/thandy-desktop"
-install -m755 "$CTL_BIN" "$BIN_DIR/thandy-ctl"
+# Serialize installs to this prefix without holding up an already-running app
+# while Cargo is building. Stage on the same filesystem for atomic replacement.
+exec 9<"$BIN_DIR"
+flock -x 9
+STAGED_BIN="$(mktemp -d "$BIN_DIR/.thandy-install.XXXXXX")"
+install -m755 "$DESKTOP_BIN" "$STAGED_BIN/thandy-desktop"
+install -m755 "$CTL_BIN" "$STAGED_BIN/thandy-ctl"
 
 if [[ "$SKIP_DESKTOP" -eq 0 ]]; then
     install -d "$APPS_DIR" "$ICON_DIR" "$DOC_DIR"
@@ -327,6 +389,10 @@ EOF
         gtk-update-icon-cache -f -t "$SHARE_DIR/icons/hicolor" >/dev/null 2>&1 || true
     fi
 fi
+
+mv -fT -- "$STAGED_BIN/thandy-ctl" "$BIN_DIR/thandy-ctl"
+mv -fT -- "$STAGED_BIN/thandy-desktop" "$BIN_DIR/thandy-desktop"
+restart_replaced_desktop "$(cd "$BIN_DIR" && pwd -P)/thandy-desktop"
 
 printf '\n'
 say "Thandy $VERSION installed successfully"
