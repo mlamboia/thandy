@@ -1,6 +1,9 @@
 use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -62,7 +65,6 @@ impl Backend {
 /// the captured WAV file compatible with multipart uploads.
 pub struct Recorder {
     child: Child,
-    backend: Backend,
     path: PathBuf,
     started: Instant,
 }
@@ -82,14 +84,9 @@ impl Recorder {
             .map_err(|error| format!("Could not start {}: {error}", backend.command()))?;
         Ok(Self {
             child,
-            backend,
             path,
             started: Instant::now(),
         })
-    }
-
-    pub fn backend(&self) -> Backend {
-        self.backend
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -97,14 +94,47 @@ impl Recorder {
     }
 
     pub fn stop(mut self) -> Result<PathBuf, String> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let path = std::mem::take(&mut self.path);
-        if !is_wav_file(&path) {
-            let _ = std::fs::remove_file(&path);
-            return Err("The recorder did not produce a valid WAV file.".to_owned());
+        if self
+            .child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            // Let the native recorder update the WAV chunk sizes before exit.
+            let status = Command::new("kill")
+                .args(["-INT", &self.child.id().to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|error| format!("Could not stop the recorder: {error}"))?;
+            if !status.success()
+                && self
+                    .child
+                    .try_wait()
+                    .map_err(|error| error.to_string())?
+                    .is_none()
+            {
+                return Err("Could not stop the recorder.".to_owned());
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self
+                .child
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                if Instant::now() >= deadline {
+                    return Err("The recorder did not finish writing the audio file.".to_owned());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
         }
-        Ok(path)
+        if !is_wav_file(&self.path) {
+            return Err(
+                "No valid audio was recorded. Check your microphone or choose an audio file."
+                    .to_owned(),
+            );
+        }
+        Ok(std::mem::take(&mut self.path))
     }
 }
 
@@ -113,6 +143,9 @@ impl Drop for Recorder {
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -123,11 +156,33 @@ pub fn detect_backend() -> Option<Backend> {
         .find(|backend| command_exists(backend.command()))
 }
 
-pub fn is_wav_file(path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    bytes.len() > 44 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+fn is_wav_file(path: &Path) -> bool {
+    fn inspect(path: &Path) -> std::io::Result<bool> {
+        let mut file = File::open(path)?;
+        let length = file.metadata()?.len();
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Ok(false);
+        }
+        let mut has_format = false;
+        let mut chunk = [0; 8];
+        while file.read_exact(&mut chunk).is_ok() {
+            let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+            let end = file.stream_position()? + size;
+            if end > length {
+                return Ok(false);
+            }
+            match &chunk[..4] {
+                b"fmt " => has_format = size >= 16,
+                b"data" => return Ok(has_format && size > 0),
+                _ => {}
+            }
+            file.seek(SeekFrom::Start(end + (size % 2)))?;
+        }
+        Ok(false)
+    }
+    inspect(path).unwrap_or(false)
 }
 
 fn command_exists(command: &str) -> bool {
@@ -142,8 +197,6 @@ fn command_exists(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use super::*;
 
     fn temp_file(name: &str) -> PathBuf {
@@ -164,14 +217,15 @@ mod tests {
     #[test]
     fn validates_wav_headers_without_loading_the_whole_audio_pipeline() {
         let path = temp_file("header");
-        let mut file = std::fs::File::create(&path).expect("create wav");
-        file.write_all(b"RIFF").expect("riff");
-        file.write_all(&40_u32.to_le_bytes()).expect("size");
-        file.write_all(b"WAVEfmt ").expect("wave");
-        file.write_all(&[0; 40]).expect("payload");
-        drop(file);
+        let mut wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+        wav.extend([1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
+        wav.extend(b"data\x02\0\0\0\0\0");
+        std::fs::write(&path, &wav).expect("write wav");
         assert!(is_wav_file(&path));
 
+        wav[40] = 0;
+        std::fs::write(&path, &wav).expect("write unfinished wav");
+        assert!(!is_wav_file(&path));
         std::fs::write(&path, b"not a wav").expect("overwrite");
         assert!(!is_wav_file(&path));
         let _ = std::fs::remove_file(path);

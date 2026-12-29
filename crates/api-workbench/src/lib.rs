@@ -1,6 +1,7 @@
 mod export;
 mod json_tree;
 mod model;
+mod postman;
 mod variables;
 
 pub use export::{
@@ -11,13 +12,18 @@ pub use model::{
     ApiBody, ApiCollection, ApiEnvironment, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace,
     AuthConfig, CollectionEntry, KeyValue, MultipartField, Variable, VariableKind,
 };
+pub use postman::{
+    ImportedCollection, ImportedEnvironment, PostmanError, PostmanImport, export_collection,
+    export_environment, export_folder, export_globals, export_request, export_workspace,
+    import_json as import_postman_json, import_value as import_postman_value,
+};
 pub use variables::{VariableError, effective_variables, resolve_variables};
 
 use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use thandy_action_core::{ActionDefinition, ProviderConfig};
+use thandy_action_core::{ActionDefinition, ProviderConfig, normalize_json_pointer};
 use thandy_action_engine::ExecutionInput;
 
 #[derive(Debug, Clone)]
@@ -136,9 +142,13 @@ impl ApiRequest {
                 "follow_redirects": self.follow_redirects
             }),
         };
+        let json_pointer = self
+            .json_pointer
+            .as_deref()
+            .and_then(normalize_json_pointer);
         action.response = ProviderConfig {
             kind: self.response_kind.clone(),
-            config: json!({"json_pointer": self.json_pointer}),
+            config: json!({"json_pointer": json_pointer}),
         };
 
         let mut input = ExecutionInput::default();
@@ -257,5 +267,27 @@ mod tests {
         assert_eq!(query[0]["name"], "page");
         assert_eq!(query[1]["name"], "key");
         assert_eq!(query[1]["value"], "{{api_key}}");
+    }
+
+    #[test]
+    fn response_filter_accepts_dot_paths_and_stays_persisted() {
+        let mut request = ApiRequest::new("Transcribe");
+        request.json_pointer = Some("result.text".to_owned());
+        let prepared = request
+            .prepare(&BTreeMap::new())
+            .expect("prepare filtered request");
+        assert_eq!(
+            prepared.action.response.config["json_pointer"],
+            "/result/text"
+        );
+
+        request.json_pointer = Some("/result/score".to_owned());
+        let prepared = request
+            .prepare(&BTreeMap::new())
+            .expect("prepare pointer request");
+        assert_eq!(
+            prepared.action.response.config["json_pointer"],
+            "/result/score"
+        );
     }
 }

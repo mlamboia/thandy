@@ -102,6 +102,76 @@ fn default_category() -> String {
     "Custom".to_owned()
 }
 
+/// Accepts both JSON Pointer (`/result/text`) and the friendlier dot path
+/// (`result.text`, `$.result.items[0].text`) used in the desktop UI.
+///
+/// Returns `None` for an empty filter and `Some("")` for the root (`$`).
+pub fn normalize_json_pointer(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+    if input.starts_with('/') {
+        return Some(input.to_owned());
+    }
+    if input == "$" {
+        return Some(String::new());
+    }
+
+    let path = input.strip_prefix("$.").unwrap_or(input);
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = path.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '.' => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+            '[' => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+                let mut inside = String::new();
+                let mut quote = None;
+                for next in chars.by_ref() {
+                    if let Some(active) = quote {
+                        if next == active {
+                            quote = None;
+                        } else {
+                            inside.push(next);
+                        }
+                    } else if next == '\'' || next == '"' {
+                        quote = Some(next);
+                    } else if next == ']' {
+                        break;
+                    } else {
+                        inside.push(next);
+                    }
+                }
+                let trimmed = inside.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_owned());
+                }
+            }
+            other => current.push(other),
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    if segments.is_empty() {
+        return Some(String::new());
+    }
+    let mut pointer = String::new();
+    for segment in segments {
+        pointer.push('/');
+        pointer.push_str(&segment.replace('~', "~0").replace('/', "~1"));
+    }
+    Some(pointer)
+}
+
 /// Configuration for a registered provider. The `config` value is retained as JSON,
 /// including fields unknown to this version of the app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,6 +253,32 @@ mod tests {
         assert_eq!(
             decoded.execution.config["vendor_option"]["preserve_markdown"],
             true
+        );
+    }
+
+    #[test]
+    fn json_pointers_accept_dot_paths_and_preserve_json_pointer_escapes() {
+        assert_eq!(normalize_json_pointer("").as_deref(), None);
+        assert_eq!(normalize_json_pointer("$").as_deref(), Some(""));
+        assert_eq!(
+            normalize_json_pointer("result.text").as_deref(),
+            Some("/result/text")
+        );
+        assert_eq!(
+            normalize_json_pointer("$.result.items[0].text").as_deref(),
+            Some("/result/items/0/text")
+        );
+        assert_eq!(
+            normalize_json_pointer("result[0]['first name']").as_deref(),
+            Some("/result/0/first name")
+        );
+        assert_eq!(
+            normalize_json_pointer("a.b/c~d").as_deref(),
+            Some("/a/b~1c~0d")
+        );
+        assert_eq!(
+            normalize_json_pointer("/data/items/0").as_deref(),
+            Some("/data/items/0")
         );
     }
 

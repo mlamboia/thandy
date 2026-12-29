@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -171,6 +172,8 @@ pub struct ApiCollection {
     pub variables: Vec<Variable>,
     #[serde(default)]
     pub entries: Vec<CollectionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postman_extra: Option<Value>,
 }
 
 impl ApiCollection {
@@ -180,6 +183,7 @@ impl ApiCollection {
             name: name.into(),
             variables: Vec::new(),
             entries: Vec::new(),
+            postman_extra: None,
         }
     }
 
@@ -264,6 +268,8 @@ pub struct ApiFolder {
     pub variables: Vec<Variable>,
     #[serde(default)]
     pub entries: Vec<CollectionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postman_extra: Option<Value>,
 }
 
 impl ApiFolder {
@@ -273,6 +279,7 @@ impl ApiFolder {
             name: name.into(),
             variables: Vec::new(),
             entries: Vec::new(),
+            postman_extra: None,
         }
     }
 
@@ -366,6 +373,8 @@ pub struct ApiRequest {
     pub json_pointer: Option<String>,
     #[serde(default = "default_true")]
     pub follow_redirects: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postman_extra: Option<Value>,
 }
 
 impl ApiRequest {
@@ -386,6 +395,7 @@ impl ApiRequest {
             response_kind: default_response_kind(),
             json_pointer: None,
             follow_redirects: true,
+            postman_extra: None,
         }
     }
 }

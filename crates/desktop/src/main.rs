@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use base64::Engine as _;
 use directories::ProjectDirs;
 use iced::futures::sink::SinkExt;
 use iced::widget::{
@@ -32,15 +33,20 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Element, Length, Task, Theme};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use thandy_action_core::{ActionDefinition, ProviderConfig};
 use thandy_action_engine::{ActionEngine, ExecutionResult, plan_outputs};
 use thandy_api_workbench::{
-    ApiBody, ApiCollection, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace, AuthConfig,
-    CollectionEntry, ExportContent, ExportPackage, KeyValue, MultipartField, PreparedRequest,
-    Variable, VariableKind, decrypt_export, effective_variables, encrypt_export,
-    flatten as flatten_json, pointer_for,
+    ApiBody, ApiCollection, ApiEnvironment, ApiFolder, ApiKeyLocation, ApiRequest, ApiWorkspace,
+    AuthConfig, CollectionEntry, ExportContent, ExportPackage, ImportedCollection,
+    ImportedEnvironment, KeyValue, MultipartField, PostmanImport, PreparedRequest, Variable,
+    VariableKind, decrypt_export, effective_variables, encrypt_export,
+    export_collection as export_postman_collection,
+    export_environment as export_postman_environment, export_folder as export_postman_folder,
+    export_request as export_postman_request, export_workspace as export_postman_workspace,
+    flatten as flatten_json, import_postman_json, pointer_for,
 };
-use thandy_storage::{ExecutionRecord, Storage};
+use thandy_storage::{ExecutionRecord, McpAuditRecord, McpSessionRecord, Storage};
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -427,6 +433,7 @@ enum EditableRows {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum InputTarget {
+    ShortcutHotkey,
     ExportPassword,
     ImportPassword,
     WebhookRetention,
@@ -444,6 +451,7 @@ enum InputTarget {
     Timeout,
     ResponseLimit,
     JsonPointer,
+    ShortcutJsonPointer,
     ShortcutOutputSave,
     TreeFilter,
     Method,
@@ -534,6 +542,7 @@ enum AppSection {
     Shortcuts,
     Webhooks,
     History,
+    Mcp,
     Settings,
 }
 
@@ -593,6 +602,7 @@ impl std::fmt::Display for NamedChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextAction {
     Export,
+    ExportPostman,
     NewFolder,
     NewRequest,
     CreateShortcut,
@@ -603,9 +613,126 @@ enum ContextAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClipboardItem {
+    #[serde(default)]
     text: String,
     copied_at: u64,
     favorite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_sha256: Option<String>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+impl ClipboardItem {
+    fn text_item(text: String, copied_at: u64, favorite: bool) -> Self {
+        Self {
+            text,
+            copied_at,
+            favorite,
+            image_png_base64: None,
+            image_width: None,
+            image_height: None,
+            image_sha256: None,
+        }
+    }
+
+    fn image_item(
+        png: &[u8],
+        width: u32,
+        height: u32,
+        copied_at: u64,
+        favorite: bool,
+    ) -> Self {
+        Self {
+            text: String::new(),
+            copied_at,
+            favorite,
+            image_png_base64: Some(base64::engine::general_purpose::STANDARD.encode(png)),
+            image_width: Some(width),
+            image_height: Some(height),
+            image_sha256: Some(sha256_hex(png)),
+        }
+    }
+
+    fn is_image(&self) -> bool {
+        self.image_png_base64.is_some()
+    }
+
+    fn identity(&self) -> String {
+        if let Some(hash) = &self.image_sha256 {
+            format!("image:{hash}")
+        } else if let Some(encoded) = &self.image_png_base64 {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap_or_default();
+            format!("image:{}", sha256_hex(&decoded))
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn image_bytes(&self) -> Option<Vec<u8>> {
+        let encoded = self.image_png_base64.as_ref()?;
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()
+    }
+
+    fn image_label(&self) -> String {
+        match (self.image_width, self.image_height) {
+            (Some(width), Some(height)) => format!("Image {width}×{height} · PNG"),
+            _ => "Image · PNG".to_owned(),
+        }
+    }
+
+    fn display_name(&self) -> String {
+        if self.is_image() {
+            return self.image_label();
+        }
+        if self.text.chars().count() > 40 {
+            format!("{}…", self.text.chars().take(40).collect::<String>())
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn matches_search(&self, search: &str) -> bool {
+        if search.is_empty() {
+            return true;
+        }
+        if self.is_image() {
+            let label = format!("image screenshot png {}", self.image_label()).to_lowercase();
+            return label.contains(search);
+        }
+        self.text.to_lowercase().contains(search)
+    }
+}
+
+fn set_system_clipboard_image(image: &image::RgbaImage) -> Result<(), String> {
+    let (width, height) = image.dimensions();
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| {
+            clipboard.set_image(arboard::ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: std::borrow::Cow::Owned(image.as_raw().clone()),
+            })
+        })
+        .map_err(|error| error.to_string())
 }
 
 struct ActiveExecution {
@@ -614,6 +741,83 @@ struct ActiveExecution {
     request_summary: String,
     started_at: i64,
     started: Instant,
+}
+
+#[derive(Default)]
+enum AudioFeedback {
+    #[default]
+    Idle,
+    Finalizing,
+    Sending,
+    Error(String),
+    Response {
+        status: u16,
+        body: String,
+    },
+}
+
+impl AudioFeedback {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Finalizing | Self::Sending)
+    }
+
+    fn sent(&self) -> bool {
+        matches!(
+            self,
+            Self::Response {
+                status: 200..=299,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldPhase {
+    Recording,
+    Finalizing,
+    Sending,
+}
+
+struct HoldRecording {
+    id: u64,
+    action_id: Uuid,
+    phase: HoldPhase,
+    recorder: Option<recorder::Recorder>,
+    last_trigger: Instant,
+    saw_repeat: bool,
+    repeat: hotkeys::KeyboardRepeat,
+}
+
+impl HoldRecording {
+    fn toggle_mode(&self) -> bool {
+        !self.repeat.enabled
+    }
+
+    fn should_stop(&self, now: Instant) -> bool {
+        self.phase == HoldPhase::Recording
+            && !self.toggle_mode()
+            && self.recorder.is_some()
+            && hold_release_due(self.last_trigger, now, self.saw_repeat, self.repeat)
+    }
+}
+
+fn hold_quiet_timeout(repeat: hotkeys::KeyboardRepeat, saw_repeat: bool) -> Duration {
+    let first_repeat_gap = if saw_repeat {
+        Duration::ZERO
+    } else {
+        repeat.delay
+    };
+    first_repeat_gap + repeat.interval * 4 + Duration::from_millis(120)
+}
+
+fn hold_release_due(
+    last_trigger: Instant,
+    now: Instant,
+    saw_repeat: bool,
+    repeat: hotkeys::KeyboardRepeat,
+) -> bool {
+    now.saturating_duration_since(last_trigger) >= hold_quiet_timeout(repeat, saw_repeat)
 }
 
 struct App {
@@ -646,6 +850,8 @@ struct App {
     active_cancellation: Option<CancellationToken>,
     export_busy: bool,
     import_busy: bool,
+    postman_busy: bool,
+    postman_warnings: Vec<String>,
     windows: HashMap<iced::window::Id, WindowKind>,
     main_window_id: Option<iced::window::Id>,
     clipboard_window_id: Option<iced::window::Id>,
@@ -667,6 +873,9 @@ struct App {
     temporary_upload_files: Vec<PathBuf>,
     startup_prompt_pending: bool,
     clipboard_items: Vec<ClipboardItem>,
+    system_clipboard_enabled: bool,
+    screenshot_clipboard_key: Option<String>,
+    screenshot_clipboard_status: String,
     clipboard_search: String,
     clipboard_feedback: String,
     clipboard_scroll_id: iced::widget::Id,
@@ -692,7 +901,10 @@ struct App {
     shortcut_hotkey: String,
     shortcut_hotkey_feedback: String,
     shortcut_capture_active: bool,
+    shortcut_capture_alt: [bool; 2],
     shortcut_show_advanced: bool,
+    shortcut_hold_to_record: bool,
+    shortcut_json_pointer: String,
     shortcut_request_id: Option<Uuid>,
     shortcut_editing_id: Option<Uuid>,
     shortcut_picker_open: bool,
@@ -712,6 +924,9 @@ struct App {
     webhook_retention: usize,
     webhook_retention_input: String,
     webhook_service: Option<WebhookService>,
+    mcp_sessions: Vec<McpSessionRecord>,
+    mcp_audit: Vec<McpAuditRecord>,
+    mcp_feedback: String,
     data_dir: PathBuf,
     execution_records: Vec<ExecutionRecord>,
     active_execution: Option<ActiveExecution>,
@@ -720,17 +935,23 @@ struct App {
     response_content_type: String,
     response_bytes: Vec<u8>,
     response_json: Option<serde_json::Value>,
+    response_raw_json: Option<serde_json::Value>,
     clipboard_limit: usize,
     clipboard_limit_input: String,
     clipboard_paused: bool,
     clipboard_skip_sensitive: bool,
     recorder: Option<recorder::Recorder>,
     recording_elapsed: String,
+    recorded_audio_files: Vec<PathBuf>,
+    audio_feedback: AudioFeedback,
+    hold_recording: Option<HoldRecording>,
+    next_hold_id: u64,
     screenshot_editor: Option<screenshot_editor::ScreenshotEditor>,
     palette_open: bool,
     palette_query: String,
     palette_selection: usize,
     secret_vault: Option<secret_vault::SecretVault>,
+    auth_secret_visible: bool,
     secret_name: String,
     secret_value: String,
     secret_feedback: String,
@@ -810,7 +1031,7 @@ impl App {
         let last_used_clipboard_text = clipboard_items
             .iter()
             .max_by_key(|item| item.copied_at)
-            .map(|item| item.text.clone());
+            .map(ClipboardItem::identity);
         let clipboard_limit = storage
             .borrow()
             .get_setting::<usize>(CLIPBOARD_LIMIT_SETTING)
@@ -834,6 +1055,11 @@ impl App {
             .borrow()
             .list_executions(EXECUTION_HISTORY_LIMIT)
             .unwrap_or_default();
+        let mcp_sessions = storage
+            .borrow()
+            .list_mcp_sessions(true)
+            .unwrap_or_default();
+        let mcp_audit = storage.borrow().list_mcp_audit(100).unwrap_or_default();
         let data_dir = ProjectDirs::from("com", "Thandy", "Thandy")
             .map(|directories| directories.data_dir().to_path_buf())
             .unwrap_or_else(|| std::env::temp_dir().join("thandy"));
@@ -872,6 +1098,8 @@ impl App {
             active_cancellation: None,
             export_busy: false,
             import_busy: false,
+            postman_busy: false,
+            postman_warnings: Vec::new(),
             windows: HashMap::new(),
             main_window_id: None,
             clipboard_window_id: None,
@@ -893,6 +1121,9 @@ impl App {
             temporary_upload_files: Vec::new(),
             startup_prompt_pending: !startup_prompt_dismissed && !startup_enabled,
             clipboard_items,
+            system_clipboard_enabled: true,
+            screenshot_clipboard_key: None,
+            screenshot_clipboard_status: String::new(),
             clipboard_search: String::new(),
             clipboard_feedback: String::new(),
             clipboard_scroll_id: iced::widget::Id::unique(),
@@ -918,7 +1149,10 @@ impl App {
             shortcut_hotkey: String::new(),
             shortcut_hotkey_feedback: String::new(),
             shortcut_capture_active: false,
+            shortcut_capture_alt: [false; 2],
             shortcut_show_advanced: false,
+            shortcut_hold_to_record: true,
+            shortcut_json_pointer: String::new(),
             shortcut_request_id: None,
             shortcut_editing_id: None,
             shortcut_picker_open: false,
@@ -938,6 +1172,9 @@ impl App {
             webhook_retention,
             webhook_retention_input: webhook_retention.to_string(),
             webhook_service: None,
+            mcp_sessions,
+            mcp_audit,
+            mcp_feedback: String::new(),
             data_dir,
             execution_records,
             active_execution: None,
@@ -946,17 +1183,23 @@ impl App {
             response_content_type: String::new(),
             response_bytes: Vec::new(),
             response_json: None,
+            response_raw_json: None,
             clipboard_limit,
             clipboard_limit_input: clipboard_limit.to_string(),
             clipboard_paused,
             clipboard_skip_sensitive,
             recorder: None,
             recording_elapsed: String::new(),
+            recorded_audio_files: Vec::new(),
+            audio_feedback: AudioFeedback::Idle,
+            hold_recording: None,
+            next_hold_id: 1,
             screenshot_editor: None,
             palette_open: false,
             palette_query: String::new(),
             palette_selection: 0,
             secret_vault,
+            auth_secret_visible: false,
             secret_name: String::new(),
             secret_value: String::new(),
             secret_feedback,
@@ -965,7 +1208,7 @@ impl App {
             shortcut_preprocess_uppercase: false,
             shortcut_preprocess_strip_html: false,
             shortcut_preprocess_base64: false,
-            shortcut_output_copy: false,
+            shortcut_output_copy: true,
             shortcut_output_notify: false,
             shortcut_output_save: String::new(),
             timeout_input: String::new(),
@@ -1005,9 +1248,7 @@ impl App {
                         return self.open_main_window();
                     }
                     Some(ipc::Command::RunAction(id)) => {
-                        let show = self.open_main_window();
-                        let run = self.run_request_shortcut(id);
-                        return Task::batch([show, run]);
+                        return self.handle_run_action(id);
                     }
                     None if self.launch_in_background => {}
                     None => return self.open_main_window(),
@@ -1015,6 +1256,7 @@ impl App {
             }
             Message::Select(selection) => {
                 self.context_menu_target = None;
+                self.auth_secret_visible = false;
                 self.select(selection);
                 if self.section == AppSection::Shortcuts
                     && let Selection::Shortcut(id) = selection
@@ -1030,6 +1272,9 @@ impl App {
                 // otherwise the next keystroke elsewhere would be captured.
                 self.shortcut_capture_active = false;
                 self.shortcut_hotkey_feedback.clear();
+                if section == AppSection::Mcp {
+                    self.refresh_mcp_data();
+                }
             }
             Message::WindowResized(id, size) => {
                 if self.main_window_id == Some(id) {
@@ -1037,6 +1282,15 @@ impl App {
                 }
             }
             Message::WindowEvent(id, event) => {
+                if self.main_window_id == Some(id)
+                    && self.shortcut_capture_active
+                    && matches!(event, iced::window::Event::Unfocused)
+                {
+                    self.shortcut_capture_active = false;
+                    self.shortcut_hotkey_feedback =
+                        "Recording stopped when Thandy lost focus. Type the shortcut or record again."
+                            .to_owned();
+                }
                 if self.clipboard_window_id == Some(id) {
                     match event {
                         iced::window::Event::Focused => self.clipboard_window_focused = true,
@@ -1063,7 +1317,7 @@ impl App {
                 key,
                 physical_key,
                 text,
-                modifiers,
+                mut modifiers,
                 captured,
             } => {
                 if self
@@ -1078,6 +1332,40 @@ impl App {
                     return Task::none();
                 }
                 if self.main_window_id == Some(window_id) {
+                    if self.shortcut_capture_active {
+                        if self.shortcut_capture_alt[0] {
+                            modifiers |= iced::keyboard::Modifiers::ALT;
+                        } else if self.shortcut_capture_alt[1]
+                            && !modifiers.alt()
+                            && key.as_ref()
+                                != iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+                        {
+                            self.shortcut_hotkey_feedback =
+                                "Right Alt is AltGr on this layout. Use left Alt to record Ctrl+Alt."
+                                    .to_owned();
+                            return Task::none();
+                        }
+                        return match shortcut_capture_key(&key, physical_key, modifiers) {
+                            Some(message) => self.update(message),
+                            None => Task::none(),
+                        };
+                    }
+                    if modifiers.command()
+                        && !modifiers.alt()
+                        && let Some(character) = key.to_latin(physical_key)
+                        && let key @ ('z' | 'y') = character.to_ascii_lowercase()
+                    {
+                        let redo = key == 'y' || modifiers.shift();
+                        return Task::batch(self.editable_targets().into_iter().map(|target| {
+                            iced::widget::operation::is_focused(target.widget_id()).map(
+                                move |focused| Message::FocusedWidgetForUndo {
+                                    target,
+                                    focused,
+                                    redo,
+                                },
+                            )
+                        }));
+                    }
                     if self.shortcut_picker_open
                         && !self.palette_open
                         && key.as_ref()
@@ -1114,17 +1402,13 @@ impl App {
                     return self.handle_history_key(key, physical_key, text, modifiers, captured);
                 }
             }
-            Message::UndoRedoRequested { window_id, redo } => {
-                if self.main_window_id == Some(window_id) {
-                    return Task::batch(self.editable_targets().into_iter().map(|target| {
-                        iced::widget::operation::is_focused(target.widget_id()).map(
-                            move |focused| Message::FocusedWidgetForUndo {
-                                target,
-                                focused,
-                                redo,
-                            },
-                        )
-                    }));
+            Message::ShortcutAltChanged {
+                window_id,
+                side,
+                pressed,
+            } => {
+                if self.main_window_id == Some(window_id) && self.shortcut_capture_active {
+                    self.shortcut_capture_alt[side] = pressed;
                 }
             }
             Message::FocusedWidgetForUndo {
@@ -1182,14 +1466,31 @@ impl App {
                 self.shortcut_hotkey_feedback.clear();
                 self.shortcut_capture_active = false;
                 self.shortcut_show_advanced = false;
+                self.shortcut_hold_to_record = true;
+                self.shortcut_json_pointer.clear();
                 self.shortcut_request_id = None;
                 self.shortcut_picker_open = false;
             }
             Message::ShortcutNameChanged(value) => self.shortcut_name = value,
             Message::ShortcutInputKindChanged(value) => self.shortcut_input_kind = value,
+            Message::ShortcutHoldToRecordToggled(value) => self.shortcut_hold_to_record = value,
+            Message::ShortcutJsonPointerChanged(value) => self.shortcut_json_pointer = value,
+            Message::HoldRecordingTick => {
+                let should_stop = self
+                    .hold_recording
+                    .as_ref()
+                    .is_some_and(|hold| hold.should_stop(Instant::now()));
+                if should_stop {
+                    return self.stop_hold_recording();
+                }
+            }
+            Message::HoldRecordingFinished(id, result) => {
+                return self.finish_hold_recording(id, result);
+            }
             Message::ScreenshotCaptured(action_id, result) => match result {
                 Ok(path) => {
                     self.shortcut_screenshot_original = Some(path);
+                    self.screenshot_clipboard_key = None;
                     self.shortcut_screenshot_background = ScreenshotBackground::Aurora;
                     self.shortcut_screenshot_frame = ScreenshotFrame::None;
                     self.screenshot_tool = ScreenshotTool::default();
@@ -1337,6 +1638,9 @@ impl App {
                 self.shortcut_input_editor.perform(action);
             }
             Message::ShortcutInputPickFiles => {
+                let Some(window) = self.shortcut_input_window_id else {
+                    return Task::none();
+                };
                 return Task::perform(
                     async {
                         rfd::AsyncFileDialog::new()
@@ -1350,21 +1654,34 @@ impl App {
                                     .collect::<Vec<_>>()
                             })
                     },
-                    Message::ShortcutInputFilesPicked,
+                    move |paths| Message::ShortcutInputFilesPicked(window, paths),
                 );
             }
-            Message::ShortcutInputFilesPicked(paths) => {
-                if let Some(paths) = paths {
+            Message::ShortcutInputFilesPicked(window, paths) => {
+                if self.shortcut_input_window_id == Some(window)
+                    && !self.audio_feedback.busy()
+                    && let Some(paths) = paths
+                {
                     for path in paths {
                         if !self.shortcut_input_files.contains(&path) {
                             self.shortcut_input_files.push(path);
+                            self.audio_feedback = AudioFeedback::Idle;
                         }
                     }
                 }
             }
             Message::ShortcutInputFileRemoved(index) => {
-                if index < self.shortcut_input_files.len() {
-                    self.shortcut_input_files.remove(index);
+                if !self.audio_feedback.busy() && index < self.shortcut_input_files.len() {
+                    let path = self.shortcut_input_files.remove(index);
+                    if let Some(recorded) = self
+                        .recorded_audio_files
+                        .iter()
+                        .position(|file| *file == path)
+                    {
+                        self.recorded_audio_files.remove(recorded);
+                        let _ = fs::remove_file(path);
+                    }
+                    self.audio_feedback = AudioFeedback::Idle;
                 }
             }
             Message::ShortcutInputSubmit => return self.submit_shortcut_input(),
@@ -1375,9 +1692,15 @@ impl App {
             }
             Message::StartShortcutKeyCapture => {
                 self.shortcut_capture_active = true;
+                self.shortcut_capture_alt = [false; 2];
                 self.shortcut_hotkey_feedback.clear();
             }
             Message::CancelShortcutKeyCapture => {
+                self.shortcut_capture_active = false;
+                self.shortcut_hotkey_feedback.clear();
+            }
+            Message::ShortcutHotkeyChanged(value) => {
+                self.shortcut_hotkey = value;
                 self.shortcut_capture_active = false;
                 self.shortcut_hotkey_feedback.clear();
             }
@@ -1413,6 +1736,11 @@ impl App {
             }
             Message::ShortcutRequestSelected(id) => {
                 self.shortcut_request_id = Some(id);
+                self.shortcut_json_pointer = self
+                    .workspace
+                    .find_request(id)
+                    .and_then(|request| request.json_pointer.clone())
+                    .unwrap_or_default();
                 self.shortcut_picker_open = false;
                 self.shortcut_request_filter.clear();
             }
@@ -1568,9 +1896,7 @@ impl App {
                     }
                     ipc::Command::RunAction(id) => {
                         self.pending_activation_token = activation_token;
-                        let show = self.open_main_window();
-                        let run = self.run_request_shortcut(id);
-                        return Task::batch([show, run]);
+                        return self.handle_run_action(id);
                     }
                 }
             }
@@ -1587,6 +1913,11 @@ impl App {
                                 .to_owned();
                     } else {
                         self.record_clipboard_text(value);
+                    }
+                }
+                clipboard_monitor::Event::Image { png, width, height } => {
+                    if !self.clipboard_paused {
+                        self.record_clipboard_image(png, width, height, None);
                     }
                 }
                 clipboard_monitor::Event::Unavailable(error) => {
@@ -1688,11 +2019,12 @@ impl App {
             }
             Message::ClearClipboardHistory => {
                 self.clipboard_items.retain(|item| item.favorite);
-                if self
-                    .last_used_clipboard_text
-                    .as_ref()
-                    .is_some_and(|text| !self.clipboard_items.iter().any(|item| &item.text == text))
-                {
+                if self.last_used_clipboard_text.as_ref().is_some_and(|selected| {
+                    !self
+                        .clipboard_items
+                        .iter()
+                        .any(|item| item.identity() == *selected)
+                }) {
                     self.last_used_clipboard_text = None;
                 }
                 self.set_clipboard_search(String::new());
@@ -1981,7 +2313,11 @@ impl App {
                     self.persist_workspace("Authorization saved.");
                 }
             }
+            Message::ToggleAuthSecretVisibility => {
+                self.auth_secret_visible = !self.auth_secret_visible;
+            }
             Message::AuthKind(kind) => {
+                self.auth_secret_visible = false;
                 if let Some(request) = self.selected_request_mut() {
                     if auth_kind(&request.auth) == kind {
                         return Task::none();
@@ -2323,6 +2659,107 @@ impl App {
                     Err(error) => self.status = format!("Import failed: {error}"),
                 }
             }
+            Message::PostmanImport => return self.begin_postman_import(),
+            Message::PostmanImportFileSelected(result) => match result {
+                Ok(Some(bytes)) => {
+                    if self.postman_busy {
+                        return Task::none();
+                    }
+                    self.postman_busy = true;
+                    self.postman_warnings.clear();
+                    self.status = "Reading Postman JSON…".to_owned();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                import_postman_json(&bytes).map_err(|error| error.to_string())
+                            })
+                            .await
+                            .map_err(|error| error.to_string())?
+                        },
+                        Message::PostmanImportFinished,
+                    );
+                }
+                Ok(None) => {
+                    self.postman_busy = false;
+                    self.status = "Postman import canceled.".to_owned();
+                }
+                Err(error) => {
+                    self.postman_busy = false;
+                    self.status = format!("Could not read Postman file: {error}");
+                }
+            },
+            Message::PostmanImportFinished(result) => {
+                self.postman_busy = false;
+                match result {
+                    Ok(imported) => {
+                        self.apply_postman_import(imported);
+                    }
+                    Err(error) => self.status = format!("Postman import failed: {error}"),
+                }
+            }
+            Message::PostmanExport => return self.begin_postman_export(),
+            Message::PostmanExportEnvironment => {
+                if let Some(environment) = self
+                    .workspace
+                    .active_environment
+                    .and_then(|id| self.workspace.find_environment(id))
+                {
+                    let document = export_postman_environment(environment);
+                    let path_name = format!(
+                        "{}.postman_environment.json",
+                        safe_file_stem(&environment.name)
+                    );
+                    self.postman_busy = true;
+                    self.status = "Choose where to save the Postman environment…".to_owned();
+                    let document_for_dialog = document.clone();
+                    return Task::perform(
+                        async move {
+                            rfd::AsyncFileDialog::new()
+                                .add_filter("Postman environment", &["json"])
+                                .set_file_name(path_name)
+                                .save_file()
+                                .await
+                                .map(|handle| handle.path().to_path_buf())
+                        },
+                        move |path| {
+                            Message::PostmanExportPathSelected(document_for_dialog.clone(), path)
+                        },
+                    );
+                }
+            }
+            Message::PostmanExportPathSelected(document, path) => match path {
+                Some(path) => {
+                    self.status = "Saving Postman JSON…".to_owned();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let bytes = serde_json::to_vec_pretty(&document)
+                                    .map_err(|error| error.to_string())?;
+                                fs::write(&path, bytes).map_err(|error| error.to_string())?;
+                                Ok::<_, String>(path)
+                            })
+                            .await
+                            .map_err(|error| error.to_string())?
+                        },
+                        Message::PostmanExportFinished,
+                    );
+                }
+                None => {
+                    self.postman_busy = false;
+                    self.status = "Postman export canceled.".to_owned();
+                }
+            },
+            Message::PostmanExportFinished(result) => {
+                self.postman_busy = false;
+                self.status = match result {
+                    Ok(path) => format!("Postman JSON saved to {}.", path.display()),
+                    Err(error) => format!("Postman export failed: {error}"),
+                };
+            }
+            Message::ClearPostmanWarnings => {
+                self.postman_warnings.clear();
+                self.status = "Postman import notes cleared.".to_owned();
+            }
             Message::RunRequest => return self.run_request(),
             Message::CancelRun => {
                 if let Some(cancellation) = &self.active_cancellation {
@@ -2331,14 +2768,64 @@ impl App {
                 }
             }
             Message::RequestFinished(result) => {
+                let audio_upload = matches!(self.audio_feedback, AudioFeedback::Sending);
+                let meta = self.active_execution.take();
+                let background_audio_id =
+                    meta.as_ref()
+                        .and_then(|meta| meta.action_id)
+                        .filter(|action_id| {
+                            self.hold_recording.as_ref().is_some_and(|hold| {
+                                hold.phase == HoldPhase::Sending && hold.action_id == *action_id
+                            })
+                        });
+                let background_name = background_audio_id
+                    .and_then(|action_id| {
+                        self.actions
+                            .iter()
+                            .find(|action| action.id == action_id)
+                            .map(|action| action.name.clone())
+                    })
+                    .unwrap_or_else(|| "Audio shortcut".to_owned());
+                if background_audio_id.is_some() {
+                    self.hold_recording = None;
+                }
+                if audio_upload {
+                    self.audio_feedback = match &result {
+                        Ok(result) => AudioFeedback::Response {
+                            status: result.status,
+                            body: result.body.display_text(),
+                        },
+                        Err(error) => AudioFeedback::Error(error.clone()),
+                    };
+                }
                 self.active_cancellation = None;
                 for path in self.temporary_upload_files.drain(..) {
                     let _ = fs::remove_file(path);
                 }
-                let meta = self.active_execution.take();
                 match result {
                     Ok(result) => {
                         self.show_result(&result);
+                        if (audio_upload || background_audio_id.is_some())
+                            && !(200..300).contains(&result.status)
+                        {
+                            self.record_execution(
+                                meta.as_ref(),
+                                Some(result.status),
+                                self.response_bytes.len() as i64,
+                                Some(format!("Audio upload returned HTTP {}.", result.status)),
+                                "FAILED",
+                            );
+                            if background_audio_id.is_some() {
+                                self.notify_background(
+                                    &background_name,
+                                    &format!(
+                                        "The audio upload failed with HTTP {}.",
+                                        result.status
+                                    ),
+                                );
+                            }
+                            return Task::none();
+                        }
                         let mut output_notes = Vec::new();
                         let mut chain = None;
                         if let Some(action_id) = meta.as_ref().and_then(|meta| meta.action_id)
@@ -2393,7 +2880,16 @@ impl App {
                         self.response = error.clone();
                         self.response_bytes.clear();
                         self.response_json = None;
+                        self.response_raw_json = None;
                         self.status = format!("Request failed: {error}");
+                        if background_audio_id.is_some() {
+                            let message = if cancelled {
+                                "The audio upload was canceled.".to_owned()
+                            } else {
+                                format!("Could not send the recorded audio: {error}")
+                            };
+                            self.notify_background(&background_name, &message);
+                        }
                         self.record_execution(
                             meta.as_ref(),
                             None,
@@ -2408,35 +2904,50 @@ impl App {
                 self.pending_chain = None;
                 return self.run_action_with_text(action_id, text);
             }
-            Message::StartAudioRecording => match recorder::Recorder::start() {
-                Ok(started) => {
-                    self.recorder = Some(started);
-                    self.recording_elapsed = "00:00".to_owned();
-                    self.status =
-                        "Recording microphone audio. Press Stop when finished.".to_owned();
+            Message::StartAudioRecording
+                if self.recorder.is_none() && !self.audio_feedback.busy() =>
+            {
+                match recorder::Recorder::start() {
+                    Ok(started) => {
+                        self.recorder = Some(started);
+                        self.recording_elapsed = "00:00".to_owned();
+                        self.audio_feedback = AudioFeedback::Idle;
+                    }
+                    Err(error) => self.audio_feedback = AudioFeedback::Error(error),
                 }
-                Err(error) => self.status = error,
-            },
+            }
+            Message::StartAudioRecording => {}
             Message::StopAudioRecording => {
-                let Some(started) = self.recorder.take() else {
-                    self.status = "No recording is active.".to_owned();
+                let (Some(started), Some(window)) =
+                    (self.recorder.take(), self.shortcut_input_window_id)
+                else {
                     return Task::none();
                 };
-                match started.stop() {
-                    Ok(path) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("recording.wav")
-                            .to_owned();
-                        if !self.shortcut_input_files.contains(&path) {
-                            self.shortcut_input_files.push(path);
-                        }
-                        self.recording_elapsed.clear();
-                        self.status =
-                            format!("Recorded {name}. It will be uploaded as multipart `file`.");
+                self.audio_feedback = AudioFeedback::Finalizing;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || started.stop())
+                            .await
+                            .map_err(|error| error.to_string())?
+                    },
+                    move |result| Message::AudioRecordingFinished(window, result),
+                );
+            }
+            Message::AudioRecordingFinished(window, result) => {
+                if self.shortcut_input_window_id != Some(window) {
+                    if let Ok(path) = result {
+                        let _ = fs::remove_file(path);
                     }
-                    Err(error) => self.status = error,
+                    return Task::none();
+                }
+                self.recording_elapsed.clear();
+                match result {
+                    Ok(path) => {
+                        self.recorded_audio_files.push(path.clone());
+                        self.shortcut_input_files.push(path);
+                        self.audio_feedback = AudioFeedback::Idle;
+                    }
+                    Err(error) => self.audio_feedback = AudioFeedback::Error(error),
                 }
             }
             Message::AudioRecordingTick => {
@@ -2487,6 +2998,16 @@ impl App {
                 } else {
                     self.status = "There is no screenshot to save.".to_owned();
                 }
+            }
+            Message::ScreenshotCopy => {
+                let Some(image) = self.screenshot_editor.as_ref().map(|editor| editor.render())
+                else {
+                    self.status = "There is no screenshot to copy.".to_owned();
+                    return Task::none();
+                };
+                let feedback = self.publish_screenshot_to_clipboard(&image);
+                self.status = feedback.clone();
+                self.screenshot_clipboard_status = feedback;
             }
             Message::PaletteToggle => {
                 if self.palette_open {
@@ -2548,6 +3069,8 @@ impl App {
                             .update(Message::OpenDialog(Dialog::ClearCopies(WindowKind::Main)));
                     }
                     PaletteAction::ExportSelection => return self.begin_export(),
+                    PaletteAction::ImportPostman => return self.begin_postman_import(),
+                    PaletteAction::ExportPostman => return self.begin_postman_export(),
                     PaletteAction::CancelRun => return self.update(Message::CancelRun),
                 }
             }
@@ -2615,10 +3138,26 @@ impl App {
             }
             Message::JsonPointerChanged(value) => {
                 self.json_pointer_input = value;
-                let pointer = self.json_pointer_input.trim().to_owned();
+                let normalized =
+                    thandy_action_core::normalize_json_pointer(&self.json_pointer_input);
                 if let Some(request) = self.selected_request_mut() {
-                    request.json_pointer = (!pointer.is_empty()).then_some(pointer);
+                    request.json_pointer = normalized.clone();
                     self.persist_workspace("JSON filter saved.");
+                }
+                if normalized.is_none() {
+                    if self.apply_json_pointer_to_current_response(None) {
+                        self.status =
+                            "Showing and copying the whole JSON response again.".to_owned();
+                    }
+                } else if self.apply_json_pointer_to_current_response(normalized.as_deref()) {
+                    self.status = format!(
+                        "Showing and copying only {} for this response.",
+                        normalized.unwrap_or_default()
+                    );
+                } else if self.response_raw_json.is_some() {
+                    self.status =
+                        "JSON field not found in the current response; filter saved for the next run."
+                            .to_owned();
                 }
             }
             Message::ResponseKindChanged(value) => {
@@ -2642,17 +3181,24 @@ impl App {
                 self.edit_environment_scope = !self.edit_environment_scope;
             }
             Message::JsonPointerSelected(pointer) => {
-                self.json_pointer_input = pointer.clone();
+                let normalized = thandy_action_core::normalize_json_pointer(&pointer);
+                self.json_pointer_input = normalized.clone().unwrap_or_default();
                 if let Some(request) = self.selected_request_mut() {
-                    request.json_pointer = (!pointer.is_empty()).then_some(pointer.clone());
-                    self.persist_workspace(
-                        "JSON pointer selected. It will filter the next response.",
-                    );
+                    request.json_pointer = normalized.clone();
                 }
-                self.status = if pointer.is_empty() {
-                    "JSON filter cleared.".to_owned()
-                } else {
-                    format!("JSON filter set to {pointer}.")
+                let applied = self.apply_json_pointer_to_current_response(normalized.as_deref());
+                self.persist_workspace("JSON field filter saved.");
+                self.status = match normalized {
+                    None => match applied {
+                        true => "Showing and copying the whole JSON response again.".to_owned(),
+                        false => "JSON filter cleared.".to_owned(),
+                    },
+                    Some(pointer) if applied => {
+                        format!("Showing and copying only {pointer} for this response.")
+                    }
+                    Some(pointer) => format!(
+                        "Saved JSON field {pointer}; it was not found in the current response."
+                    ),
                 };
             }
             Message::BackupDatabase => {
@@ -2669,26 +3215,69 @@ impl App {
                 Ok(path) => self.status = format!("Database backup written to {}", path.display()),
                 Err(error) => self.status = format!("Backup failed: {error}"),
             },
+            Message::McpRefresh => {
+                self.refresh_mcp_data();
+                self.mcp_feedback = "MCP sessions and audit refreshed.".to_owned();
+            }
+            Message::McpRevokeSession(session_id) => {
+                let timestamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let result = self
+                    .storage
+                    .borrow_mut()
+                    .revoke_mcp_session(&session_id, timestamp);
+                self.mcp_feedback = match result {
+                    Ok(true) => format!("Revoked MCP session {session_id}."),
+                    Ok(false) => {
+                        format!("MCP session {session_id} was already revoked or does not exist.")
+                    }
+                    Err(error) => format!("Could not revoke MCP session: {error}"),
+                };
+                self.refresh_mcp_data();
+            }
         }
         Task::none()
     }
 
+    fn refresh_mcp_data(&mut self) {
+        let (sessions, audit) = {
+            let storage = self.storage.borrow();
+            (
+                storage.list_mcp_sessions(true).unwrap_or_default(),
+                storage.list_mcp_audit(100).unwrap_or_default(),
+            )
+        };
+        self.mcp_sessions = sessions;
+        self.mcp_audit = audit;
+    }
+
     fn subscription(&self) -> iced::Subscription<Message> {
-        iced::Subscription::batch([
+        let mut subscriptions = vec![
             iced::window::close_events().map(Message::WindowClosed),
             iced::window::close_requests().map(Message::WindowCloseRequested),
             hotkeys::subscription().map(Message::Hotkey),
             ipc::subscription().map(Message::LocalCommand),
             clipboard_monitor::subscription().map(Message::ClipboardEvent),
             iced::event::listen_with(history_keyboard_event),
-            iced::event::listen_with(shortcut_capture_event),
             iced::event::listen_with(screenshot_release_event),
             iced::window::events().map(|(id, event)| Message::WindowEvent(id, event)),
             iced::Subscription::run(boot_stream).map(|()| Message::BootFinished),
             iced::window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             iced::time::every(Duration::from_secs(1)).map(|_| Message::WebhookTick),
             iced::time::every(Duration::from_secs(1)).map(|_| Message::AudioRecordingTick),
-        ])
+        ];
+        if self
+            .hold_recording
+            .as_ref()
+            .is_some_and(|hold| hold.phase == HoldPhase::Recording && hold.recorder.is_some())
+        {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(20)).map(|_| Message::HoldRecordingTick),
+            );
+        }
+        iced::Subscription::batch(subscriptions)
     }
 
     fn window_title(&self, id: iced::window::Id) -> String {
@@ -2744,7 +3333,7 @@ impl App {
     ) -> iced::window::Settings {
         let (size, min_size) = match input_kind {
             "screenshot" => ((900.0, 780.0), (720.0, 620.0)),
-            "audio_recording" | "audio" => ((620.0, 430.0), (460.0, 360.0)),
+            "audio_recording" | "audio" => ((620.0, 520.0), (460.0, 360.0)),
             _ => ((620.0, 520.0), (460.0, 360.0)),
         };
         let mut settings = iced::window::Settings {
@@ -2797,31 +3386,39 @@ impl App {
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return;
         };
-        let Ok(value) = clipboard.get_text() else {
-            return;
-        };
-        if value.trim().is_empty() || value.len() > 1_000_000 {
-            return;
+        match clipboard_monitor::read_snapshot(&mut clipboard) {
+            clipboard_monitor::Snapshot::Text(value) => {
+                if self.clipboard_skip_sensitive && clipboard_monitor::looks_sensitive(&value) {
+                    return;
+                }
+                if self.last_used_clipboard_text.as_deref() == Some(value.as_str()) {
+                    return;
+                }
+                self.record_clipboard_text(value);
+            }
+            clipboard_monitor::Snapshot::Image { png, width, height } => {
+                self.record_clipboard_image(png, width, height, None);
+            }
+            clipboard_monitor::Snapshot::Empty
+            | clipboard_monitor::Snapshot::Busy
+            | clipboard_monitor::Snapshot::Error(_) => {}
         }
-        if self.clipboard_skip_sensitive && clipboard_monitor::looks_sensitive(&value) {
-            return;
-        }
-        if self.last_used_clipboard_text.as_deref() == Some(value.as_str()) {
-            return;
-        }
-        self.record_clipboard_text(value);
     }
 
     fn initial_clipboard_selection(&self) -> Option<String> {
         self.last_used_clipboard_text
             .as_ref()
-            .filter(|text| self.clipboard_items.iter().any(|item| &item.text == *text))
+            .filter(|selected| {
+                self.clipboard_items
+                    .iter()
+                    .any(|item| item.identity() == **selected)
+            })
             .cloned()
             .or_else(|| {
                 self.clipboard_items
                     .iter()
                     .max_by_key(|item| item.copied_at)
-                    .map(|item| item.text.clone())
+                    .map(ClipboardItem::identity)
             })
     }
 
@@ -2847,6 +3444,11 @@ impl App {
     }
 
     fn open_shortcut_input_window(&mut self, action_id: Uuid) -> Task<Message> {
+        if let Some(id) = self.shortcut_input_window_id
+            && (self.shortcut_input_action_id == Some(action_id) || self.shortcut_input_is_audio())
+        {
+            return iced::window::gain_focus(id);
+        }
         self.shortcut_input_action_id = Some(action_id);
         self.shortcut_input_editor = text_editor::Content::new();
         self.shortcut_input_files.clear();
@@ -2893,11 +3495,23 @@ impl App {
             self.shortcut_input_action_id = None;
             self.shortcut_input_files.clear();
             self.shortcut_input_editor = text_editor::Content::new();
+            self.recorder = None;
+            self.recording_elapsed.clear();
+            if matches!(self.audio_feedback, AudioFeedback::Sending) {
+                self.temporary_upload_files
+                    .append(&mut self.recorded_audio_files);
+            } else {
+                for path in self.recorded_audio_files.drain(..) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            self.audio_feedback = AudioFeedback::Idle;
             self.shortcut_screenshot_original = None;
             if let Some(path) = self.shortcut_screenshot_preview.take() {
                 let _ = fs::remove_file(path);
             }
             self.screenshot_editor = None;
+            self.screenshot_clipboard_key = None;
             self.screenshot_preview_handle = None;
             self.screenshot_drag = None;
             self.screenshot_pointer = None;
@@ -2938,6 +3552,11 @@ impl App {
                 self.select(selection);
                 self.section = AppSection::Settings;
                 self.context_menu_target = None;
+            }
+            ContextAction::ExportPostman => {
+                self.select(selection);
+                self.context_menu_target = None;
+                return self.begin_postman_export();
             }
             ContextAction::NewFolder => {
                 self.select(selection);
@@ -3164,11 +3783,24 @@ impl App {
         self.shortcut_capture_active = false;
         self.shortcut_hotkey_feedback.clear();
         self.shortcut_show_advanced = false;
+        self.shortcut_hold_to_record = true;
+        self.shortcut_preprocess_trim = false;
+        self.shortcut_preprocess_uppercase = false;
+        self.shortcut_preprocess_strip_html = false;
+        self.shortcut_preprocess_base64 = false;
+        self.shortcut_output_copy = true;
+        self.shortcut_output_notify = false;
+        self.shortcut_output_save.clear();
         self.shortcut_hotkey.clear();
         self.shortcut_request_id = match self.selection {
             Selection::Request(id) => Some(id),
             _ => None,
         };
+        self.shortcut_json_pointer = self
+            .shortcut_request_id
+            .and_then(|id| self.workspace.find_request(id))
+            .and_then(|request| request.json_pointer.clone())
+            .unwrap_or_default();
         self.shortcut_name = self
             .shortcut_request_id
             .and_then(|id| self.workspace.find_request(id))
@@ -3196,6 +3828,7 @@ impl App {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        self.shortcut_hold_to_record = action_hold_to_record(action);
         self.shortcut_hotkey = action
             .trigger
             .config
@@ -3207,6 +3840,10 @@ impl App {
         self.shortcut_hotkey_feedback.clear();
         self.shortcut_show_advanced = false;
         self.shortcut_request_id = request_id;
+        self.shortcut_json_pointer = request_id
+            .and_then(|id| self.workspace.find_request(id))
+            .and_then(|request| request.json_pointer.clone())
+            .unwrap_or_default();
         self.shortcut_picker_open = false;
         self.shortcut_preprocess_trim = action.preprocessing.iter().any(|step| step.kind == "trim");
         self.shortcut_preprocess_uppercase = action
@@ -3259,10 +3896,7 @@ impl App {
         }
         let hotkey = self.shortcut_hotkey.trim();
         if hotkey.is_empty() {
-            issues.push(
-                "Step 3: capture a trigger key with Ctrl, Alt, Shift or Super plus a letter, number or F1–F12."
-                    .to_owned(),
-            );
+            issues.push("Step 3: enter a shortcut such as Ctrl+Alt+R or Ctrl+Space.".to_owned());
         } else if let Err(error) = hotkeys::gnome_binding(hotkey) {
             issues.push(format!("Step 3: {error}"));
         } else if shortcut_hotkey_conflict(hotkey, self.shortcut_editing_id, &self.actions) {
@@ -3276,15 +3910,17 @@ impl App {
 
     fn save_request_shortcut(&mut self) {
         let name = self.shortcut_name.trim().to_owned();
-        let hotkey = self.shortcut_hotkey.trim().to_owned();
+        let hotkey = self.shortcut_hotkey.trim();
         let Some(request_id) = self.shortcut_request_id else {
             self.status = "Choose a request before saving this shortcut.".to_owned();
             return;
         };
-        let Some(request) = self.workspace.find_request(request_id).cloned() else {
+        let Some(mut request) = self.workspace.find_request(request_id).cloned() else {
             self.status = "The selected request no longer exists.".to_owned();
             return;
         };
+        request.json_pointer =
+            thandy_action_core::normalize_json_pointer(&self.shortcut_json_pointer);
         if name.is_empty() {
             self.status = "Enter a name for this shortcut.".to_owned();
             return;
@@ -3293,13 +3929,22 @@ impl App {
             self.status = "Record a keyboard shortcut before saving.".to_owned();
             return;
         }
-        if let Err(error) = hotkeys::gnome_binding(&hotkey) {
-            self.status = format!("That keyboard shortcut is not supported: {error}");
-            return;
-        }
+        let hotkey = match hotkeys::normalize_shortcut(hotkey) {
+            Ok(hotkey) => hotkey,
+            Err(error) => {
+                self.status = format!("That keyboard shortcut is not supported: {error}");
+                return;
+            }
+        };
         if shortcut_hotkey_conflict(&hotkey, self.shortcut_editing_id, &self.actions) {
             self.status =
                 "That key combination is already assigned. Choose another one.".to_owned();
+            return;
+        }
+        if let Some(conflict) = hotkeys::gnome_shortcut_conflict(self.shortcut_editing_id, &hotkey)
+        {
+            self.shortcut_hotkey_feedback.clone_from(&conflict);
+            self.status = conflict;
             return;
         }
         let mut action = self
@@ -3316,7 +3961,7 @@ impl App {
         };
         action.input = ProviderConfig {
             kind: self.shortcut_input_kind.provider_kind().to_owned(),
-            config: json!({"file_path": self.shortcut_file_path.clone()}),
+            config: shortcut_input_config(&self.shortcut_file_path, self.shortcut_hold_to_record),
         };
         action.execution = ProviderConfig::new("http_request");
         let (preprocessing, outputs) = shortcut_pipeline(ShortcutPipelineOptions {
@@ -3358,6 +4003,14 @@ impl App {
                 }
                 self.actions.sort_by_key(|item| item.name.to_lowercase());
                 self.shortcut_editing_id = Some(id);
+                self.shortcut_hotkey = hotkey.clone();
+                self.shortcut_hotkey_feedback.clear();
+                let json_pointer = request.json_pointer.clone();
+                self.shortcut_json_pointer = json_pointer.clone().unwrap_or_default();
+                if let Some(saved) = self.workspace.find_request_mut(request_id) {
+                    saved.json_pointer = json_pointer;
+                }
+                self.persist_workspace("Shortcut and response filter saved.");
                 self.select(Selection::Shortcut(id));
                 self.status = match shortcut_setup {
                     Ok(()) => format!("Shortcut saved. Press {hotkey} to run it."),
@@ -3367,6 +4020,208 @@ impl App {
                 };
             }
             Err(error) => self.status = format!("Could not save shortcut: {error}"),
+        }
+    }
+
+    fn handle_run_action(&mut self, id: Uuid) -> Task<Message> {
+        if let Some(action) = self.actions.iter().find(|action| action.id == id).cloned()
+            && action_starts_hold_recording(&action)
+        {
+            return self.trigger_hold_recording(&action);
+        }
+        let show = self.open_main_window();
+        let run = self.run_request_shortcut(id);
+        Task::batch([show, run])
+    }
+
+    fn notify_background(&self, title: &str, body: &str) {
+        let _ = outputs::execute(
+            &[thandy_action_engine::OutputAction::Notify {
+                title: title.to_owned(),
+                body: body.to_owned(),
+            }],
+            &self.data_dir,
+        );
+    }
+
+    fn trigger_hold_recording(&mut self, action: &ActionDefinition) -> Task<Message> {
+        if let Some(hold) = self.hold_recording.as_ref() {
+            if hold.action_id != action.id || hold.phase != HoldPhase::Recording {
+                return Task::none();
+            }
+            if hold.toggle_mode() {
+                return self.stop_hold_recording();
+            }
+            if let Some(hold) = self.hold_recording.as_mut() {
+                hold.last_trigger = Instant::now();
+                hold.saw_repeat = true;
+            }
+            return Task::none();
+        }
+        if self.active_cancellation.is_some() {
+            self.notify_background(
+                &action.name,
+                "Another Thandy request is still running. Try again when it finishes.",
+            );
+            return Task::none();
+        }
+        if self.recorder.is_some() {
+            self.notify_background(
+                &action.name,
+                "The audio window is already recording. Finish it before using the hold shortcut.",
+            );
+            return Task::none();
+        }
+        let repeat = hotkeys::keyboard_repeat_settings();
+        match recorder::Recorder::start() {
+            Ok(recorder) => {
+                let id = self.next_hold_id;
+                self.next_hold_id += 1;
+                let hotkey = action
+                    .trigger
+                    .config
+                    .get("hotkey")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("the shortcut");
+                self.hold_recording = Some(HoldRecording {
+                    id,
+                    action_id: action.id,
+                    phase: HoldPhase::Recording,
+                    recorder: Some(recorder),
+                    last_trigger: Instant::now(),
+                    saw_repeat: false,
+                    repeat,
+                });
+                self.status = if repeat.enabled {
+                    format!("Recording. Release {hotkey} to send to {}.", action.name)
+                } else {
+                    format!(
+                        "Recording. Press {hotkey} again to send to {}.",
+                        action.name
+                    )
+                };
+                Task::none()
+            }
+            Err(error) => {
+                self.status = format!("Could not start background recording: {error}");
+                self.notify_background(
+                    &action.name,
+                    &format!("Could not start recording: {error}"),
+                );
+                Task::none()
+            }
+        }
+    }
+
+    fn stop_hold_recording(&mut self) -> Task<Message> {
+        let Some(hold) = self.hold_recording.as_mut() else {
+            return Task::none();
+        };
+        if hold.phase != HoldPhase::Recording {
+            return Task::none();
+        }
+        let Some(recorder) = hold.recorder.take() else {
+            return Task::none();
+        };
+        let id = hold.id;
+        hold.phase = HoldPhase::Finalizing;
+        self.status = "Finishing recording…".to_owned();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || recorder.stop())
+                    .await
+                    .map_err(|error| error.to_string())?
+            },
+            move |result| Message::HoldRecordingFinished(id, result),
+        )
+    }
+
+    fn finish_hold_recording(&mut self, id: u64, result: Result<PathBuf, String>) -> Task<Message> {
+        let matching = self
+            .hold_recording
+            .as_ref()
+            .is_some_and(|hold| hold.id == id && hold.phase == HoldPhase::Finalizing);
+        if !matching {
+            if let Ok(path) = result {
+                let _ = fs::remove_file(path);
+            }
+            return Task::none();
+        }
+        let action = self
+            .hold_recording
+            .as_ref()
+            .and_then(|hold| {
+                self.actions
+                    .iter()
+                    .find(|action| action.id == hold.action_id)
+            })
+            .cloned();
+        let Some(action) = action else {
+            self.hold_recording = None;
+            if let Ok(path) = result {
+                let _ = fs::remove_file(path);
+            }
+            return Task::none();
+        };
+        match result {
+            Err(error) => {
+                self.hold_recording = None;
+                self.status = format!("Recording failed: {error}");
+                self.notify_background(
+                    &action.name,
+                    &format!("Could not finish recording: {error}"),
+                );
+                Task::none()
+            }
+            Ok(path) => {
+                let Some(request_id) = request_id_from_shortcut(&action) else {
+                    self.hold_recording = None;
+                    let _ = fs::remove_file(path);
+                    self.notify_background(
+                        &action.name,
+                        "This shortcut is not linked to a saved request anymore.",
+                    );
+                    return Task::none();
+                };
+                if self.workspace.find_request(request_id).is_none() {
+                    self.hold_recording = None;
+                    let _ = fs::remove_file(path);
+                    self.notify_background(
+                        &action.name,
+                        "The linked API request is missing from this workspace.",
+                    );
+                    return Task::none();
+                }
+                if self.active_cancellation.is_some() {
+                    self.hold_recording = None;
+                    let _ = fs::remove_file(path);
+                    self.notify_background(
+                        &action.name,
+                        "Another Thandy request is still running. The recording was discarded.",
+                    );
+                    return Task::none();
+                }
+                if let Some(hold) = self.hold_recording.as_mut() {
+                    hold.phase = HoldPhase::Sending;
+                }
+                self.temporary_upload_files.push(path.clone());
+                let run = self.launch_shortcut_request(
+                    action.id,
+                    action.name.clone(),
+                    request_id,
+                    vec![path.clone()],
+                    None,
+                );
+                if self.active_cancellation.is_none() {
+                    self.hold_recording = None;
+                    self.temporary_upload_files.retain(|file| file != &path);
+                    let _ = fs::remove_file(&path);
+                    let message = self.status.clone();
+                    self.notify_background(&action.name, &message);
+                    return Task::none();
+                }
+                run
+            }
         }
     }
 
@@ -3484,6 +4339,11 @@ impl App {
         files: Vec<PathBuf>,
         text: Option<String>,
     ) -> Task<Message> {
+        if self.active_cancellation.is_some() {
+            self.status =
+                "A request is already running. Wait for it to finish, then try again.".to_owned();
+            return Task::none();
+        }
         self.shortcut_upload_files = files;
         self.shortcut_upload_text = text;
         self.launch_action = Some((action_id, action_name));
@@ -3492,7 +4352,43 @@ impl App {
         self.run_request()
     }
 
+    fn shortcut_input_is_audio(&self) -> bool {
+        self.actions.iter().any(|action| {
+            Some(action.id) == self.shortcut_input_action_id
+                && matches!(action.input.kind.as_str(), "audio_recording" | "audio")
+        })
+    }
+
     fn submit_shortcut_input(&mut self) -> Task<Message> {
+        let audio = self.shortcut_input_is_audio();
+        if audio
+            && (self.audio_feedback.busy() || self.audio_feedback.sent() || self.recorder.is_some())
+        {
+            return Task::none();
+        }
+        let already_running = self.active_cancellation.is_some();
+        let run = self.send_shortcut_input();
+        if already_running || self.active_cancellation.is_none() {
+            if audio {
+                self.audio_feedback = AudioFeedback::Error(self.status.clone());
+            }
+            return run;
+        }
+        if audio {
+            self.audio_feedback = AudioFeedback::Sending;
+            return run;
+        }
+        if let Some(path) = self.shortcut_screenshot_preview.take() {
+            self.temporary_upload_files.push(path);
+        }
+        let close = self
+            .shortcut_input_window_id
+            .map(|id| self.close_window(id))
+            .unwrap_or_else(Task::none);
+        Task::batch([run, close])
+    }
+
+    fn send_shortcut_input(&mut self) -> Task<Message> {
         let Some(action_id) = self.shortcut_input_action_id else {
             self.status = "This shortcut input window is no longer active.".to_owned();
             return Task::none();
@@ -3531,24 +4427,13 @@ impl App {
             .find(|action| action.id == action_id)
             .map(|action| action.name.clone())
             .unwrap_or_else(|| "Shortcut".to_owned());
-        self.launch_action = Some((action_id, action_name));
-        self.shortcut_upload_files = input_files;
-        self.shortcut_upload_text = (text_is_relevant && !text.trim().is_empty()).then_some(text);
-        self.section = AppSection::Api;
-        self.select(Selection::Request(request_id));
-        let request_was_running = self.active_cancellation.is_some();
-        let run = self.run_request();
-        if !request_was_running
-            && self.active_cancellation.is_some()
-            && let Some(path) = self.shortcut_screenshot_preview.take()
-        {
-            self.temporary_upload_files.push(path);
-        }
-        let close = self
-            .shortcut_input_window_id
-            .map(|id| self.close_window(id))
-            .unwrap_or_else(Task::none);
-        Task::batch([run, close])
+        self.launch_shortcut_request(
+            action_id,
+            action_name,
+            request_id,
+            input_files,
+            (text_is_relevant && !text.trim().is_empty()).then_some(text),
+        )
     }
 
     fn reset_screenshot_editor(&mut self) -> Result<(), String> {
@@ -3599,24 +4484,54 @@ impl App {
     /// Writes the current composition to the upload file and refreshes the
     /// in-memory handle so the preview repaints without decoding the PNG again.
     fn sync_screenshot_preview(&mut self) -> Result<(), String> {
-        let editor = self
-            .screenshot_editor
-            .as_ref()
-            .ok_or_else(|| "There is no screenshot to edit.".to_owned())?;
-        let path = self
-            .shortcut_screenshot_preview
-            .as_ref()
-            .ok_or_else(|| "The screenshot preview file is missing.".to_owned())?
-            .clone();
-        editor.save_png_to(&path)?;
-        let image = editor.render();
+        let (path, image) = {
+            let editor = self
+                .screenshot_editor
+                .as_ref()
+                .ok_or_else(|| "There is no screenshot to edit.".to_owned())?;
+            let path = self
+                .shortcut_screenshot_preview
+                .as_ref()
+                .ok_or_else(|| "The screenshot preview file is missing.".to_owned())?
+                .clone();
+            editor.save_png_to(&path)?;
+            (path, editor.render())
+        };
+        let _ = path;
         let (width, height) = image.dimensions();
         self.screenshot_preview_handle = Some(iced::widget::image::Handle::from_rgba(
             width,
             height,
-            image.into_raw(),
+            image.as_raw().clone(),
         ));
+        self.screenshot_clipboard_status = self.publish_screenshot_to_clipboard(&image);
         Ok(())
+    }
+
+    /// Mirrors the composed screenshot to the system clipboard and records it
+    /// in clipboard history. Editing updates the same history entry instead of
+    /// adding a new row for every stroke.
+    fn publish_screenshot_to_clipboard(&mut self, image: &image::RgbaImage) -> String {
+        let (width, height) = image.dimensions();
+        let png = match clipboard_monitor::encode_png(image) {
+            Ok(png) => png,
+            Err(error) => return format!("Could not encode screenshot for clipboard: {error}"),
+        };
+        let replacement = self.screenshot_clipboard_key.clone();
+        let key = self.record_clipboard_image(png, width, height, replacement);
+        self.screenshot_clipboard_key = key;
+        if !self.system_clipboard_enabled {
+            return format!("Screenshot stored in clipboard history ({}×{}).", width, height);
+        }
+        match set_system_clipboard_image(image) {
+            Ok(()) => format!(
+                "Screenshot copied to clipboard and history ({}×{}).",
+                width, height
+            ),
+            Err(error) => format!(
+                "Screenshot saved to clipboard history, but clipboard copy failed: {error}"
+            ),
+        }
     }
 
     fn screenshot_image_rect(&self) -> iced::Rectangle {
@@ -4010,18 +4925,22 @@ impl App {
         let favorite = self
             .clipboard_items
             .iter()
-            .find(|item| item.text == value)
+            .find(|item| !item.is_image() && item.text == value)
             .is_some_and(|item| item.favorite);
         self.last_used_clipboard_text = Some(value.clone());
-        self.clipboard_items.retain(|item| item.text != value);
-        self.clipboard_items.push(ClipboardItem {
-            text: value,
-            copied_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            favorite,
-        });
+        self.clipboard_items
+            .retain(|item| item.is_image() || item.text != value);
+        self.clipboard_items.insert(
+            0,
+            ClipboardItem::text_item(
+                value,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                favorite,
+            ),
+        );
         self.clipboard_items.sort_by(|left, right| {
             right
                 .favorite
@@ -4031,6 +4950,74 @@ impl App {
         self.trim_clipboard_history();
         self.set_clipboard_search(self.clipboard_search.clone());
         self.persist_clipboard_history();
+    }
+
+    /// Stores a PNG clipboard image, deduplicating identical images and
+    /// optionally replacing the previous item produced by the screenshot
+    /// editor so edits update one history entry instead of spamming the list.
+    fn record_clipboard_image(
+        &mut self,
+        png: Vec<u8>,
+        width: u32,
+        height: u32,
+        replacement_key: Option<String>,
+    ) -> Option<String> {
+        if png.is_empty() || png.len() > clipboard_monitor::MAX_IMAGE_PNG_BYTES {
+            return None;
+        }
+        let candidate = ClipboardItem::image_item(&png, width, height, 0, false);
+        let identity = candidate.identity();
+        let mut favorite = false;
+        let previous_last = self.last_used_clipboard_text.clone();
+        let previous_selected = self.selected_clipboard_text.clone();
+        self.clipboard_items.retain(|item| {
+            let item_identity = item.identity();
+            let matches_identity = item_identity == identity;
+            let matches_replacement = replacement_key
+                .as_deref()
+                .is_some_and(|key| key == item_identity);
+            if matches_identity || matches_replacement {
+                favorite |= item.favorite;
+                false
+            } else {
+                true
+            }
+        });
+        self.clipboard_items.insert(
+            0,
+            ClipboardItem::image_item(
+                &png,
+                width,
+                height,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                favorite,
+            ),
+        );
+        self.last_used_clipboard_text = Some(identity.clone());
+        if previous_selected.as_deref() == replacement_key.as_deref()
+            || previous_selected.as_deref() == Some(identity.as_str())
+        {
+            self.selected_clipboard_text = Some(identity.clone());
+        } else if previous_selected.is_none() {
+            self.selected_clipboard_text = Some(identity.clone());
+        }
+        if previous_last.is_some_and(|key| key != identity) {
+            // Keep the newly copied image as the current item.
+            self.selected_clipboard_text.get_or_insert_with(|| identity.clone());
+        }
+        self.clipboard_items.sort_by(|left, right| {
+            right
+                .favorite
+                .cmp(&left.favorite)
+                .then_with(|| right.copied_at.cmp(&left.copied_at))
+        });
+        self.trim_clipboard_history();
+        self.set_clipboard_search(self.clipboard_search.clone());
+        self.persist_clipboard_history();
+        Some(identity)
     }
 
     fn toggle_clipboard_favorite(&mut self, index: usize) {
@@ -4045,10 +5032,10 @@ impl App {
         let latest = self
             .last_used_clipboard_text
             .as_ref()
-            .and_then(|text| {
+            .and_then(|selected| {
                 self.clipboard_items
                     .iter()
-                    .position(|item| &item.text == text)
+                    .position(|item| item.identity() == *selected)
             })
             .or_else(|| {
                 self.clipboard_items
@@ -4065,12 +5052,8 @@ impl App {
         let item = &mut self.clipboard_items[index];
         let already_favorite = item.favorite;
         item.favorite = true;
-        self.last_used_clipboard_text = Some(item.text.clone());
-        let name = if item.text.chars().count() > 40 {
-            format!("{}…", item.text.chars().take(40).collect::<String>())
-        } else {
-            item.text.clone()
-        };
+        self.last_used_clipboard_text = Some(item.identity());
+        let name = item.display_name();
         self.sort_and_trim_clipboard_history();
         self.set_clipboard_search(self.clipboard_search.clone());
         self.persist_clipboard_history();
@@ -4116,12 +5099,12 @@ impl App {
             .is_some_and(|selected| {
                 matching
                     .iter()
-                    .any(|index| self.clipboard_items[*index].text == *selected)
+                    .any(|index| self.clipboard_items[*index].identity() == *selected)
             })
         {
             self.selected_clipboard_text = matching
                 .first()
-                .map(|index| self.clipboard_items[*index].text.clone());
+                .map(|index| self.clipboard_items[*index].identity());
         }
         self.ensure_clipboard_selection_visible();
     }
@@ -4135,7 +5118,7 @@ impl App {
         self.clipboard_items
             .iter()
             .enumerate()
-            .filter(|(_, item)| search.is_empty() || item.text.to_lowercase().contains(&search))
+            .filter(|(_, item)| item.matches_search(&search))
             .map(|(index, _)| index)
             .collect()
     }
@@ -4144,7 +5127,7 @@ impl App {
         let selected = self.selected_clipboard_text.as_ref()?;
         self.matching_clipboard_indices()
             .iter()
-            .position(|index| self.clipboard_items[*index].text == *selected)
+            .position(|index| self.clipboard_items[*index].identity() == *selected)
     }
 
     /// Keeps the scroll window around the selection using fixed-height rows, so
@@ -4175,7 +5158,7 @@ impl App {
         let current = self.selected_clipboard_text.as_ref().and_then(|selected| {
             matching
                 .iter()
-                .position(|index| self.clipboard_items[*index].text == *selected)
+                .position(|index| self.clipboard_items[*index].identity() == *selected)
         });
         let position = match current {
             Some(position) => position
@@ -4184,7 +5167,7 @@ impl App {
             None if direction < 0 => matching.len() - 1,
             None => 0,
         };
-        self.selected_clipboard_text = Some(self.clipboard_items[matching[position]].text.clone());
+        self.selected_clipboard_text = Some(self.clipboard_items[matching[position]].identity());
         self.ensure_clipboard_selection_visible();
     }
 
@@ -4227,7 +5210,7 @@ impl App {
                     && let Some(index) = self
                         .clipboard_items
                         .iter()
-                        .position(|item| &item.text == selected)
+                        .position(|item| item.identity() == *selected)
                 {
                     return self.select_clipboard_item(index);
                 }
@@ -4280,17 +5263,34 @@ impl App {
     }
 
     fn select_clipboard_item(&mut self, index: usize) -> Task<Message> {
-        let Some(value) = self
-            .clipboard_items
-            .get(index)
-            .map(|item| item.text.clone())
-        else {
+        let Some(item) = self.clipboard_items.get(index).cloned() else {
             return Task::none();
         };
-        self.last_used_clipboard_text = Some(value.clone());
-        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(value)) {
+        let identity = item.identity();
+        self.last_used_clipboard_text = Some(identity);
+        let result = if !self.system_clipboard_enabled {
+            Ok(())
+        } else if item.is_image() {
+            item.image_bytes()
+                .ok_or_else(|| "stored image data is missing".to_owned())
+                .and_then(|png| {
+                    image::load_from_memory(&png)
+                        .map_err(|error| format!("invalid stored PNG: {error}"))
+                        .map(|decoded| decoded.to_rgba8())
+                })
+                .and_then(|image| set_system_clipboard_image(&image))
+        } else {
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(item.text.clone()))
+                .map_err(|error| error.to_string())
+        };
+        match result {
             Ok(()) => {
-                self.status = "Clipboard item restored.".to_owned();
+                self.status = if item.is_image() {
+                    "Image restored to clipboard.".to_owned()
+                } else {
+                    "Clipboard item restored.".to_owned()
+                };
                 if let Some(id) = self.clipboard_window_id {
                     return self.close_window(id);
                 }
@@ -4358,6 +5358,7 @@ impl App {
             InputTarget::ImportPassword,
             InputTarget::WebhookRetention,
             InputTarget::ShortcutRequestFilter,
+            InputTarget::ShortcutHotkey,
             InputTarget::ShortcutName,
             InputTarget::WebhookName,
             InputTarget::WebhookDuration,
@@ -4372,6 +5373,7 @@ impl App {
             InputTarget::Timeout,
             InputTarget::ResponseLimit,
             InputTarget::JsonPointer,
+            InputTarget::ShortcutJsonPointer,
             InputTarget::ShortcutOutputSave,
             InputTarget::Method,
             InputTarget::Url,
@@ -4450,10 +5452,12 @@ impl App {
                 InputTarget::Timeout => Some(self.timeout_input.clone()),
                 InputTarget::ResponseLimit => Some(self.response_limit_input.clone()),
                 InputTarget::JsonPointer => Some(self.json_pointer_input.clone()),
+                InputTarget::ShortcutJsonPointer => Some(self.shortcut_json_pointer.clone()),
                 InputTarget::ShortcutOutputSave => Some(self.shortcut_output_save.clone()),
                 InputTarget::WebhookRetention => Some(self.webhook_retention_input.clone()),
                 InputTarget::ShortcutRequestFilter => Some(self.shortcut_request_filter.clone()),
                 InputTarget::ShortcutName => Some(self.shortcut_name.clone()),
+                InputTarget::ShortcutHotkey => Some(self.shortcut_hotkey.clone()),
                 InputTarget::WebhookName => Some(self.webhook_name.clone()),
                 InputTarget::WebhookDuration => Some(self.webhook_duration.clone()),
                 InputTarget::WebhookStatus => Some(self.webhook_status.clone()),
@@ -4557,10 +5561,12 @@ impl App {
             InputTarget::Timeout => Message::TimeoutChanged(value),
             InputTarget::ResponseLimit => Message::ResponseLimitChanged(value),
             InputTarget::JsonPointer => Message::JsonPointerChanged(value),
+            InputTarget::ShortcutJsonPointer => Message::ShortcutJsonPointerChanged(value),
             InputTarget::ShortcutOutputSave => Message::ShortcutOutputSaveChanged(value),
             InputTarget::WebhookRetention => Message::WebhookRetentionChanged(value),
             InputTarget::ShortcutRequestFilter => Message::ShortcutRequestFilterChanged(value),
             InputTarget::ShortcutName => Message::ShortcutNameChanged(value),
+            InputTarget::ShortcutHotkey => Message::ShortcutHotkeyChanged(value),
             InputTarget::WebhookName => Message::WebhookNameChanged(value),
             InputTarget::WebhookDuration => Message::WebhookDurationChanged(value),
             InputTarget::WebhookStatus => Message::WebhookStatusChanged(value),
@@ -5234,6 +6240,239 @@ impl App {
         Ok(())
     }
 
+    fn begin_postman_import(&mut self) -> Task<Message> {
+        if self.postman_busy {
+            return Task::none();
+        }
+        self.postman_busy = true;
+        self.postman_warnings.clear();
+        self.status = "Choose a Postman JSON file to import…".to_owned();
+        Task::perform(
+            async move {
+                let Some(handle) = rfd::AsyncFileDialog::new()
+                    .add_filter("Postman JSON", &["json"])
+                    .pick_file()
+                    .await
+                else {
+                    return Ok(None);
+                };
+                let metadata = tokio::fs::metadata(handle.path())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if metadata.len() > 64 * 1024 * 1024 {
+                    return Err("Postman file exceeds the 64 MiB import limit".to_owned());
+                }
+                let bytes = handle.read().await;
+                Ok(Some(bytes))
+            },
+            Message::PostmanImportFileSelected,
+        )
+    }
+
+    fn begin_postman_export(&mut self) -> Task<Message> {
+        if self.postman_busy {
+            return Task::none();
+        }
+        let Some((document, path_name)) = self.postman_export_document() else {
+            self.status = "Select a workspace, collection, folder, request, or saved shortcut request to export to Postman.".to_owned();
+            return Task::none();
+        };
+        self.postman_busy = true;
+        self.status = "Choose where to save the Postman JSON…".to_owned();
+        let document_for_dialog = document.clone();
+        Task::perform(
+            async move {
+                rfd::AsyncFileDialog::new()
+                    .add_filter("Postman JSON", &["json"])
+                    .set_file_name(path_name)
+                    .save_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
+            },
+            move |path| Message::PostmanExportPathSelected(document_for_dialog.clone(), path),
+        )
+    }
+
+    fn postman_export_document(&self) -> Option<(serde_json::Value, String)> {
+        let (document, name, suffix) = match self.selection {
+            Selection::Workspace => (
+                export_postman_workspace(&self.workspace),
+                self.workspace.name.clone(),
+                "postman_collection.json",
+            ),
+            Selection::Collection(id) => {
+                let collection = self.workspace.find_collection(id)?;
+                (
+                    export_postman_collection(collection),
+                    collection.name.clone(),
+                    "postman_collection.json",
+                )
+            }
+            Selection::Folder(id) => {
+                let folder = self.workspace.find_folder(id)?;
+                (
+                    export_postman_folder(folder),
+                    folder.name.clone(),
+                    "postman_collection.json",
+                )
+            }
+            Selection::Request(id) => {
+                let request = self.workspace.find_request(id)?;
+                (
+                    export_postman_request(request),
+                    request.name.clone(),
+                    "postman_collection.json",
+                )
+            }
+            Selection::Shortcut(id) => {
+                let action = self
+                    .actions
+                    .iter()
+                    .find(|action| action.id == id && action.trigger.kind == "global_shortcut")?;
+                let request = request_id_from_shortcut(action)
+                    .and_then(|request_id| self.workspace.find_request(request_id))
+                    .cloned()
+                    .or_else(|| {
+                        action
+                            .platform
+                            .get("request_snapshot")
+                            .and_then(|snapshot| {
+                                serde_json::from_value::<ApiRequest>(snapshot.clone()).ok()
+                            })
+                    })?;
+                (
+                    export_postman_request(&request),
+                    request.name.clone(),
+                    "postman_collection.json",
+                )
+            }
+        };
+        Some((document, format!("{}.{suffix}", safe_file_stem(&name))))
+    }
+
+    fn apply_postman_import(&mut self, imported: PostmanImport) {
+        let mut warnings = Vec::new();
+        let mut collections_added = 0usize;
+        let mut requests_added = 0usize;
+        let mut environments_added = 0usize;
+        let mut imported_environment_target = None;
+
+        let mut add_collection = |this: &mut Self, item: ImportedCollection| {
+            let mut collection = item.collection;
+            regenerate_collection_ids(&mut collection);
+            collection.name = unique_name(
+                &collection.name,
+                this.workspace.collections.iter().map(|c| c.name.as_str()),
+            );
+            let id = collection.id;
+            requests_added += count_entries_requests(&collection.entries);
+            this.workspace.collections.push(collection);
+            collections_added += 1;
+            Some(id)
+        };
+        let mut add_environment = |this: &mut Self, imported: ImportedEnvironment| {
+            let mut environment = ApiEnvironment {
+                id: Uuid::new_v4(),
+                name: imported.name,
+                variables: imported.variables,
+            };
+            for variable in &mut environment.variables {
+                variable.id = Uuid::new_v4();
+            }
+            environment.name = unique_name(
+                &environment.name,
+                this.workspace.environments.iter().map(|e| e.name.as_str()),
+            );
+            let id = environment.id;
+            this.workspace.environments.push(environment);
+            environments_added += 1;
+            Some(id)
+        };
+
+        match imported {
+            PostmanImport::Collection(item) => {
+                warnings.extend(item.warnings.iter().cloned());
+                if let Some(id) = add_collection(self, item) {
+                    self.select(Selection::Collection(id));
+                }
+            }
+            PostmanImport::Environment(item) => {
+                warnings.extend(item.warnings.iter().cloned());
+                imported_environment_target = add_environment(self, item);
+                if let Some(id) = imported_environment_target {
+                    self.workspace.active_environment = Some(id);
+                    self.edit_environment_scope = true;
+                }
+                self.select(Selection::Workspace);
+            }
+            PostmanImport::Bundle {
+                collections,
+                environments,
+                warnings: bundle_warnings,
+            } => {
+                warnings.extend(bundle_warnings);
+                for item in collections {
+                    warnings.extend(item.warnings.iter().cloned());
+                    if add_collection(self, item).is_some() {
+                        // Selection is chosen below once every item is added.
+                    }
+                }
+                for item in environments {
+                    warnings.extend(item.warnings.iter().cloned());
+                    if imported_environment_target.is_none() {
+                        imported_environment_target = add_environment(self, item);
+                    } else if let Some(id) = add_environment(self, item) {
+                        let _ = id;
+                    }
+                }
+                if self.workspace.active_environment.is_none()
+                    && let Some(id) = imported_environment_target
+                {
+                    self.workspace.active_environment = Some(id);
+                }
+                self.select(Selection::Workspace);
+                if collections_added == 0 && environments_added > 0 {
+                    self.edit_environment_scope = true;
+                }
+                if let Some(first_collection) = self.workspace.collections.last()
+                    && collections_added > 0
+                    && environments_added == 0
+                {
+                    let id = first_collection.id;
+                    self.select(Selection::Collection(id));
+                }
+            }
+        }
+        let mut summary = Vec::new();
+        if collections_added > 0 {
+            summary.push(format!(
+                "{collections_added} collection{} ({requests_added} request{})",
+                if collections_added == 1 { "" } else { "s" },
+                if requests_added == 1 { "" } else { "s" }
+            ));
+        }
+        if environments_added > 0 {
+            summary.push(format!(
+                "{environments_added} environment{}",
+                if environments_added == 1 { "" } else { "s" }
+            ));
+        }
+        let status = if summary.is_empty() {
+            "The Postman file did not contain any importable requests or variables.".to_owned()
+        } else if warnings.is_empty() {
+            format!("Imported from Postman: {}.", summary.join(" and "))
+        } else {
+            format!(
+                "Imported from Postman: {} · {} note{}.",
+                summary.join(" and "),
+                warnings.len(),
+                if warnings.len() == 1 { "" } else { "s" }
+            )
+        };
+        self.postman_warnings = warnings;
+        self.persist_workspace(&status);
+    }
+
     fn restore_shortcut_request(
         &mut self,
         action: &mut ActionDefinition,
@@ -5408,6 +6647,8 @@ impl App {
         self.response.clear();
         self.response_headers.clear();
         self.response_status.clear();
+        self.response_json = None;
+        self.response_raw_json = None;
         self.status = "Sending request…".to_owned();
         Task::perform(
             async move {
@@ -5425,6 +6666,27 @@ impl App {
         )
     }
 
+    fn apply_json_pointer_to_current_response(&mut self, pointer: Option<&str>) -> bool {
+        let Some(raw) = self.response_raw_json.clone() else {
+            return false;
+        };
+        let selected = match pointer {
+            Some(pointer) => raw.pointer(pointer).cloned(),
+            None => Some(raw),
+        };
+        let Some(value) = selected else {
+            return false;
+        };
+        let body = thandy_action_engine::ResponseBody::Json(value);
+        self.response = body.display_text();
+        self.response_bytes = body.bytes();
+        self.response_json = match &body {
+            thandy_action_engine::ResponseBody::Json(value) => Some(value.clone()),
+            _ => None,
+        };
+        true
+    }
+
     fn show_result(&mut self, result: &ExecutionResult) {
         self.response_status = format!("HTTP {}", result.status);
         self.response = result.body.display_text();
@@ -5434,6 +6696,11 @@ impl App {
             thandy_action_engine::ResponseBody::Json(value) => Some(value.clone()),
             thandy_action_engine::ResponseBody::Text(text) => serde_json::from_str(text).ok(),
             thandy_action_engine::ResponseBody::Binary(_) => None,
+        };
+        self.response_raw_json = match &result.raw_body {
+            Some(thandy_action_engine::ResponseBody::Json(value)) => Some(value.clone()),
+            Some(thandy_action_engine::ResponseBody::Text(text)) => serde_json::from_str(text).ok(),
+            _ => self.response_json.clone(),
         };
         let body_size = self.response_bytes.len();
         self.status = format!("{} · {} bytes", self.response_status, body_size);
@@ -5446,12 +6713,29 @@ impl App {
     }
 
     fn inject_runtime_inputs(&self, input: &mut thandy_action_engine::ExecutionInput) {
-        let clipboard = self.selected_clipboard_text.clone().or_else(|| {
-            self.clipboard_items
-                .iter()
-                .max_by_key(|item| item.copied_at)
-                .map(|item| item.text.clone())
-        });
+        let clipboard = self
+            .selected_clipboard_text
+            .as_ref()
+            .and_then(|selected| {
+                if let Some(item) = self
+                    .clipboard_items
+                    .iter()
+                    .find(|item| item.identity() == *selected)
+                {
+                    (!item.is_image()).then(|| item.text.clone())
+                } else if selected.starts_with("image:") {
+                    None
+                } else {
+                    Some(selected.clone())
+                }
+            })
+            .or_else(|| {
+                self.clipboard_items
+                    .iter()
+                    .filter(|item| !item.is_image())
+                    .max_by_key(|item| item.copied_at)
+                    .map(|item| item.text.clone())
+            });
         if let Some(text) = clipboard {
             input.values.insert(
                 "input.clipboard".to_owned(),
@@ -5803,6 +7087,13 @@ impl App {
                     neutral_button_style
                 })
                 .on_press(Message::SectionChanged(AppSection::History)),
+            button(text("MCP").size(12))
+                .style(if self.section == AppSection::Mcp {
+                    selected_button_style
+                } else {
+                    neutral_button_style
+                })
+                .on_press(Message::SectionChanged(AppSection::Mcp)),
             button(text("Settings").size(12))
                 .style(if self.section == AppSection::Settings {
                     selected_button_style
@@ -5830,9 +7121,10 @@ impl App {
             AppSection::Shortcuts => self.shortcuts_view(),
             AppSection::Webhooks => self.webhooks_view(),
             AppSection::History => self.history_view(),
+            AppSection::Mcp => self.mcp_view(),
             AppSection::Api => row![
                 container(self.navigation())
-                    .width(Length::Fixed(if compact { 220.0 } else { 280.0 }))
+                    .width(Length::Fixed(if compact { 232.0 } else { 280.0 }))
                     .height(Length::Fill)
                     .padding(if compact { 8 } else { 10 })
                     .style(sidebar_style),
@@ -6052,6 +7344,205 @@ impl App {
         .into()
     }
 
+    fn mcp_view(&self) -> Element<'_, Message> {
+        let active_sessions = self
+            .mcp_sessions
+            .iter()
+            .filter(|session| session.revoked_at.is_none())
+            .count();
+        let mut session_rows = column![].spacing(5);
+        for session in &self.mcp_sessions {
+            let active = session.revoked_at.is_none();
+            let status_color = if active { SUCCESS_COLOR } else { MUTED_COLOR };
+            let scopes = if session.scopes.is_empty() {
+                "no scopes".to_owned()
+            } else {
+                session.scopes.join(" · ")
+            };
+            let last_call = session
+                .last_call_at
+                .map(|timestamp| format!("last call {}", format_relative_time(timestamp / 1000)))
+                .unwrap_or_else(|| "never called".to_owned());
+            let created = format_relative_time(session.created_at / 1000);
+            let mut right = column![
+                text(if active { "Active" } else { "Revoked" })
+                    .size(10)
+                    .color(status_color),
+                text(format!(
+                    "{} · {}",
+                    session.transport, session.client_name
+                ))
+                .size(10)
+                .color(MUTED_COLOR),
+            ]
+            .spacing(2)
+            .align_x(Alignment::End);
+            if active {
+                right = right.push(
+                    button(text("Revoke").size(11))
+                        .style(danger_button_style)
+                        .on_press(Message::McpRevokeSession(session.id.clone())),
+                );
+            }
+            let details = column![
+                row![
+                    text(session.label.clone()).size(13).color(TEXT_COLOR),
+                    text(session.id.clone()).size(10).color(MUTED_COLOR),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(format!("Scopes: {scopes}"))
+                    .size(11)
+                    .color(MUTED_COLOR),
+                text(format!("created {created} · {last_call}"))
+                    .size(10)
+                    .color(MUTED_COLOR),
+            ]
+            .spacing(2);
+            session_rows = session_rows.push(
+                container(
+                    row![details.width(Length::Fill), right]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                )
+                .padding([6, 8])
+                .style(elevated_style),
+            );
+        }
+        if self.mcp_sessions.is_empty() {
+            session_rows = session_rows.push(
+                container(
+                    column![
+                        text("No MCP sessions yet").size(15).color(TEXT_COLOR),
+                        text(
+                            "Create one with `thandy-mcp sessions create` or start a transport, for example `thandy-mcp --stdio`."
+                        )
+                        .size(12)
+                        .color(MUTED_COLOR),
+                    ]
+                    .spacing(5),
+                )
+                .padding(12),
+            );
+        }
+
+        let mut audit_rows = column![].spacing(4);
+        for record in &self.mcp_audit {
+            let target = if record.target.is_empty() {
+                "—".to_owned()
+            } else {
+                record.target.clone()
+            };
+            audit_rows = audit_rows.push(
+                container(
+                    row![
+                        column![
+                            text(record.tool.clone()).size(12).color(TEXT_COLOR),
+                            text(format!("{target} · session {}", record.session_id))
+                                .size(10)
+                                .color(MUTED_COLOR),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        text(format_relative_time(record.timestamp / 1000))
+                            .size(10)
+                            .color(MUTED_COLOR),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+                .style(elevated_style),
+            );
+        }
+        if self.mcp_audit.is_empty() {
+            audit_rows = audit_rows.push(
+                container(
+                    text("No mutating or execution tool calls recorded yet.")
+                        .size(12)
+                        .color(MUTED_COLOR),
+                )
+                .padding(10),
+            );
+        }
+
+        let mut body = column![
+            row![
+                column![
+                    text("MCP Server").size(24).color(TEXT_COLOR),
+                    text(
+                        "Local Model Context Protocol sessions, scoped bearer credentials and append-only tool audit."
+                    )
+                    .size(12)
+                    .color(MUTED_COLOR),
+                ]
+                .spacing(2),
+                iced::widget::Space::new().width(Length::Fill),
+                button("Refresh").on_press(Message::McpRefresh),
+            ]
+            .align_y(Alignment::Center),
+            rule::horizontal(1).style(subtle_rule_style),
+        ]
+        .spacing(10)
+        .padding([6, 4]);
+        if !self.mcp_feedback.is_empty() {
+            body = body.push(
+                text(self.mcp_feedback.clone())
+                    .size(11)
+                    .color(MUTED_COLOR),
+            );
+        }
+        body = body.push(
+            container(
+                column![
+                    row![
+                        text("Sessions").size(14).color(TEXT_COLOR),
+                        iced::widget::Space::new().width(Length::Fill),
+                        text(format!(
+                            "{active_sessions} active · {} total",
+                            self.mcp_sessions.len()
+                        ))
+                        .size(10)
+                        .color(MUTED_COLOR),
+                    ]
+                    .align_y(Alignment::Center),
+                    session_rows,
+                ]
+                .spacing(8),
+            )
+            .padding(10)
+            .style(elevated_style),
+        );
+        body = body.push(
+            container(
+                column![
+                    row![
+                        text("Audit log").size(14).color(TEXT_COLOR),
+                        iced::widget::Space::new().width(Length::Fill),
+                        text(format!("{} recent entries", self.mcp_audit.len()))
+                            .size(10)
+                            .color(MUTED_COLOR),
+                    ]
+                    .align_y(Alignment::Center),
+                    text("Only mutating and execution tool calls are recorded; reads are not audited.")
+                        .size(11)
+                        .color(MUTED_COLOR),
+                    audit_rows,
+                ]
+                .spacing(8),
+            )
+            .padding(10)
+            .style(elevated_style),
+        );
+
+        container(scrollable(body).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(if self.window_width < 1100.0 { 8 } else { 12 })
+            .style(panel_style)
+            .into()
+    }
+
     fn settings_view(&self) -> Element<'_, Message> {
         let mut secret_rows = column![].spacing(4);
         if let Some(vault) = &self.secret_vault {
@@ -6116,7 +7607,7 @@ impl App {
 
         let clipboard_settings = column![
             text("Clipboard history").size(17).color(TEXT_COLOR),
-            text("Text copies are stored locally. Pause monitoring for private sessions or enable the token filter.")
+            text("Copied text and PNG images are stored locally. Pause monitoring for private sessions or enable the token filter for text.")
                 .size(12)
                 .color(MUTED_COLOR),
             row![
@@ -6203,6 +7694,89 @@ impl App {
         ]
         .spacing(8);
 
+        let postman_notes: Element<'_, Message> = if self.postman_warnings.is_empty() {
+            text("Postman scripts, events, examples and unsupported fields are kept in the workspace for future round-trips.")
+                .size(11)
+                .color(MUTED_COLOR)
+                .into()
+        } else {
+            let mut notes = column![
+                row![
+                    text(format!(
+                        "{} note{} from the last Postman import",
+                        self.postman_warnings.len(),
+                        if self.postman_warnings.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ))
+                    .size(11)
+                    .color(ACCENT_COLOR),
+                    iced::widget::Space::new().width(Length::Fill),
+                    button("Dismiss")
+                        .style(neutral_button_style)
+                        .on_press(Message::ClearPostmanWarnings),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4);
+            for warning in self.postman_warnings.iter().take(8) {
+                notes = notes.push(text(format!("• {warning}")).size(11).color(MUTED_COLOR));
+            }
+            if self.postman_warnings.len() > 8 {
+                notes = notes.push(
+                    text(format!(
+                        "…and {} more note{}.",
+                        self.postman_warnings.len() - 8,
+                        if self.postman_warnings.len() - 8 == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ))
+                    .size(11)
+                    .color(MUTED_COLOR),
+                );
+            }
+            container(notes).padding(8).style(elevated_style).into()
+        };
+        let selection_label = match self.selection {
+            Selection::Workspace => format!("workspace · {}", self.workspace.name),
+            _ => self
+                .selection_name(self.selection)
+                .unwrap_or_else(|| "selected item".to_owned()),
+        };
+        let postman = column![
+            text("Postman").size(17).color(TEXT_COLOR),
+            text("Import a Postman Collection (v2.1), environment, globals, or data dump. Export the selected item as Postman collection JSON.")
+                .size(12)
+                .color(MUTED_COLOR),
+            text(format!("Export selection: {selection_label}"))
+                .size(11)
+                .color(MUTED_COLOR),
+            row![
+                button(if self.postman_busy {
+                    "Working…"
+                } else {
+                    "Import Postman JSON"
+                })
+                .style(primary_button_style)
+                .on_press_maybe((!self.postman_busy).then_some(Message::PostmanImport)),
+                button("Export Postman JSON")
+                    .on_press_maybe((!self.postman_busy).then_some(Message::PostmanExport)),
+                button("Export active environment")
+                    .on_press_maybe(
+                        (!self.postman_busy && self.workspace.active_environment.is_some())
+                            .then_some(Message::PostmanExportEnvironment)
+                    ),
+            ]
+            .spacing(8)
+            .wrap(),
+            postman_notes,
+        ]
+        .spacing(8);
+
         let shortcuts = column![
             text("Keyboard shortcuts").size(17).color(TEXT_COLOR),
             row![
@@ -6278,6 +7852,8 @@ impl App {
                     backup,
                     rule::horizontal(1).style(subtle_rule_style),
                     transfer,
+                    rule::horizontal(1).style(subtle_rule_style),
+                    postman,
                     rule::horizontal(1).style(subtle_rule_style),
                     shortcuts,
                     rule::horizontal(1).style(subtle_rule_style),
@@ -6386,9 +7962,23 @@ impl App {
                 || "the request you pick in step 2".to_owned(),
                 |request| format!("{} ({} {})", request.name, request.method, request.url),
             );
+            let background_audio =
+                matches!(self.shortcut_input_kind, ShortcutInputKind::AudioRecording)
+                    && self.shortcut_hold_to_record;
             let summary_line = if self.shortcut_hotkey.is_empty() {
+                if background_audio {
+                    format!(
+                        "Record audio in the background and send it to {request_phrase} when you release the key — the trigger key is still missing."
+                    )
+                } else {
+                    format!(
+                        "Capture {input_label}, send it to {request_phrase} — the trigger key is still missing."
+                    )
+                }
+            } else if background_audio {
                 format!(
-                    "Capture {input_label}, send it to {request_phrase} — the trigger key is still missing."
+                    "Hold {} to record in the background and send the audio to {} when you release it.",
+                    self.shortcut_hotkey, request_phrase
                 )
             } else {
                 format!(
@@ -6415,37 +8005,58 @@ impl App {
                 ..container::Style::default()
             });
 
+            let mut capture_controls = column![
+                iced::widget::pick_list(
+                    ShortcutInputKind::ALL,
+                    Some(self.shortcut_input_kind),
+                    Message::ShortcutInputKindChanged,
+                )
+                .text_size(13)
+                .padding([7, 9])
+                .style(method_pick_style)
+                .menu_style(pick_menu_style)
+                .width(Length::Fill),
+                text(format!(
+                    "{}: {}",
+                    self.shortcut_input_kind,
+                    self.shortcut_input_kind.explanation()
+                ))
+                .size(11)
+                .color(MUTED_COLOR),
+            ]
+            .spacing(6);
+            if matches!(self.shortcut_input_kind, ShortcutInputKind::AudioRecording) {
+                capture_controls = capture_controls
+                    .push(
+                        checkbox(self.shortcut_hold_to_record)
+                            .label("Start recording when I press the shortcut")
+                            .text_size(13)
+                            .on_toggle(Message::ShortcutHoldToRecordToggled),
+                    )
+                    .push(
+                        text(if self.shortcut_hold_to_record {
+                            "Records in the background while you hold the key and sends automatically when you release it. If keyboard repeat is off, press once to start and again to send."
+                        } else {
+                            "Opens the small audio window so you can record, review and send manually."
+                        })
+                        .size(11)
+                        .color(MUTED_COLOR),
+                    );
+            }
             let capture_step = shortcut_step(
                 "STEP 1",
                 "What should this shortcut capture?",
-                "Pick where the content comes from. Screenshot, audio and text/file open a small window first; clipboard and selected text are collected silently.",
-                column![
-                    iced::widget::pick_list(
-                        ShortcutInputKind::ALL,
-                        Some(self.shortcut_input_kind),
-                        Message::ShortcutInputKindChanged,
-                    )
-                    .text_size(13)
-                    .padding([7, 9])
-                    .style(method_pick_style)
-                    .menu_style(pick_menu_style)
-                    .width(Length::Fill),
-                    text(format!(
-                        "{}: {}",
-                        self.shortcut_input_kind,
-                        self.shortcut_input_kind.explanation()
-                    ))
-                    .size(11)
-                    .color(MUTED_COLOR),
-                ]
-                .spacing(6)
-                .into(),
+                "Pick where the content comes from. Screenshot, audio and text/file can open a small window first; clipboard, selected text and background recording are collected silently.",
+                capture_controls.into(),
             );
 
             let request_step = shortcut_step(
                 "STEP 2",
                 "Which request receives it?",
                 match self.shortcut_input_kind {
+                    ShortcutInputKind::AudioRecording if self.shortcut_hold_to_record => {
+                        "Choose a saved request with an upload URL. When you release the shortcut, the recording is uploaded automatically as multipart form data."
+                    }
                     ShortcutInputKind::Screenshot
                     | ShortcutInputKind::AudioRecording
                     | ShortcutInputKind::SelectedFile => {
@@ -6495,6 +8106,18 @@ impl App {
             } else {
                 button("Clear").on_press(Message::ClearShortcutKey).into()
             };
+            let trigger_input = if self.shortcut_capture_active {
+                text_input("Press your shortcut…", "")
+                    .style(input_style)
+                    .size(13)
+                    .padding([7, 9])
+            } else {
+                input(
+                    InputTarget::ShortcutHotkey,
+                    "e.g. Ctrl+Alt+R or Ctrl+Space",
+                    &self.shortcut_hotkey,
+                )
+            };
             let key_step = shortcut_step(
                 "STEP 3",
                 "Choose the trigger key and name it",
@@ -6502,19 +8125,16 @@ impl App {
                 column![
                     text("Trigger key").size(12).color(MUTED_COLOR),
                     row![
+                        trigger_input.width(Length::Fill),
                         button(if self.shortcut_capture_active {
-                            "Listening… press the combination (click to stop)"
-                        } else if self.shortcut_hotkey.is_empty() {
-                            "Click here, then press the combination"
+                            "Stop recording"
                         } else {
-                            &self.shortcut_hotkey
+                            "Record keys"
                         })
                         .style(if self.shortcut_capture_active {
                             selected_button_style
-                        } else if self.shortcut_hotkey.is_empty() {
-                            accent_button_style
                         } else {
-                            selected_button_style
+                            neutral_button_style
                         })
                         .padding([8, 12])
                         .on_press(if self.shortcut_capture_active {
@@ -6523,16 +8143,15 @@ impl App {
                             Message::StartShortcutKeyCapture
                         }),
                         clear_key,
-                        iced::widget::Space::new().width(Length::Fill),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                     text(if !self.shortcut_hotkey_feedback.is_empty() {
                         self.shortcut_hotkey_feedback.as_str()
                     } else if self.shortcut_capture_active {
-                        "Listening… hold Ctrl, Alt, Shift or Super and press a letter, number or F1–F12. Esc cancels without changing the key."
+                        "Hold Ctrl, Alt, Shift, or Super and press a letter, number, Space, or F1–F12. Press Esc to cancel."
                     } else {
-                        "Click the button, then press the combination (for example Ctrl+Alt+R). It needs at least one of Ctrl, Alt, Shift or Super. Ctrl+Alt+H, Ctrl+Alt+K and Ctrl+Alt+F are reserved by Thandy."
+                        "Record or type a shortcut. Use left Alt on keyboards with AltGr. If the desktop uses a combination, choose another one."
                     })
                     .size(11)
                     .width(Length::Fill)
@@ -6589,10 +8208,19 @@ impl App {
                 ]
                 .spacing(12)
                 .wrap(),
+                text("JSON field to show and copy (optional)").size(12).color(MUTED_COLOR),
+                input(
+                    InputTarget::ShortcutJsonPointer,
+                    "e.g. result.text or /result/text",
+                    &self.shortcut_json_pointer,
+                ),
+                text("When set, both the response display and the clipboard receive only this field. Leave empty to use the whole response.")
+                    .size(11)
+                    .color(MUTED_COLOR),
                 text("After the response").size(12).color(MUTED_COLOR),
                 row![
                     checkbox(self.shortcut_output_copy)
-                        .label("Copy result")
+                        .label("Copy response to clipboard")
                         .on_toggle(Message::ShortcutOutputCopyToggled),
                     checkbox(self.shortcut_output_notify)
                         .label("Notify")
@@ -6606,6 +8234,9 @@ impl App {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
+                text("Copy response to clipboard is on by default. It copies the selected JSON field, or the whole response when no field is set.")
+                    .size(11)
+                    .color(MUTED_COLOR),
                 text("Paths support {timestamp}, {date} and {action}. Relative paths are saved under the Thandy data folder.")
                     .size(11)
                     .color(MUTED_COLOR),
@@ -6615,7 +8246,7 @@ impl App {
             let advanced_body: Element<'_, Message> = if self.shortcut_show_advanced {
                 advanced_content
             } else {
-                text("Fixed file, text cleanup, and what to do with the response.")
+                text("Fixed file, JSON field, text cleanup, and response outputs.")
                     .size(11)
                     .color(MUTED_COLOR)
                     .into()
@@ -6748,7 +8379,12 @@ impl App {
                 );
             }
             column![
-                scrollable(form).height(Length::Fill),
+                scrollable(form.padding(iced::Padding {
+                    right: 12.0,
+                    bottom: 10.0,
+                    ..iced::Padding::default()
+                }))
+                .height(Length::Fill),
                 validation,
                 form_actions,
             ]
@@ -6908,7 +8544,7 @@ impl App {
         let page: Element<'_, Message> = row![
             container(sidebar)
                 .width(Length::Fixed(if self.window_width < 1100.0 {
-                    220.0
+                    232.0
                 } else {
                     280.0
                 }))
@@ -7044,9 +8680,11 @@ impl App {
         let input_kind = action
             .map(|action| action.input.kind.as_str())
             .unwrap_or("text_file");
+        if matches!(input_kind, "audio_recording" | "audio") {
+            return self.audio_input_view(window_id, &request_name);
+        }
         let title = match input_kind {
             "screenshot" => "SCREENSHOT EDITOR",
-            "audio_recording" | "audio" => "AUDIO FILE INPUT",
             _ => "TEXT / FILE INPUT",
         };
         let mut attachments = column![].spacing(4);
@@ -7267,13 +8905,23 @@ impl App {
                             button("Blur").on_press(Message::ScreenshotBlur),
                             button("Clear drawings").on_press(Message::ScreenshotClear),
                             iced::widget::Space::new().width(Length::Fill),
+                            button("Copy to clipboard")
+                                .style(primary_button_style)
+                                .on_press(Message::ScreenshotCopy),
                             button("Save copy").on_press(Message::ScreenshotSave),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
-                        text("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded.")
+                        text("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded and copied to the clipboard.")
                             .size(11)
                             .color(MUTED_COLOR),
+                        text(if self.screenshot_clipboard_status.is_empty() {
+                            "The capture is copied to your clipboard automatically."
+                        } else {
+                            &self.screenshot_clipboard_status
+                        })
+                        .size(11)
+                        .color(ACCENT_COLOR),
                     ]
                     .spacing(10),
                 );
@@ -7290,48 +8938,6 @@ impl App {
                 .height(Length::Fill)
                 .into()
             }
-            "audio_recording" | "audio" => column![
-                text("Record from the microphone or choose an existing audio file")
-                    .size(12)
-                    .color(MUTED_COLOR),
-                row![
-                    if self.recorder.is_some() {
-                        button(text(format!("■ Stop · {}", self.recording_elapsed)))
-                            .style(danger_button_style)
-                            .on_press(Message::StopAudioRecording)
-                    } else {
-                        button("● Start recording")
-                            .style(accent_button_style)
-                            .on_press(Message::StartAudioRecording)
-                    },
-                    text(match &self.recorder {
-                        Some(recording) => format!(
-                            "Recording with {} · {}",
-                            match recording.backend() {
-                                recorder::Backend::PipeWire => "PipeWire",
-                                recorder::Backend::PulseAudio => "PulseAudio",
-                                recorder::Backend::Alsa => "ALSA",
-                            },
-                            self.recording_elapsed
-                        ),
-                        None => "16 kHz mono WAV".to_owned(),
-                    })
-                    .size(11)
-                    .color(MUTED_COLOR),
-                    iced::widget::Space::new().width(Length::Fill),
-                    button("＋ Choose audio file")
-                        .style(neutral_button_style)
-                        .on_press(Message::ShortcutInputPickFiles),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                scrollable(attachments).height(Length::Fixed(150.0)),
-                text("Audio files are sent as multipart `file`. Recording uses pw-record, parecord or arecord from your Linux desktop.")
-                    .size(11)
-                    .color(MUTED_COLOR),
-            ]
-            .spacing(8)
-            .into(),
             _ => column![
                 text("Text").size(12).color(MUTED_COLOR),
                 text_editor(&self.shortcut_input_editor)
@@ -7386,6 +8992,178 @@ impl App {
             .padding(12)
             .style(panel_style)
             .into()
+    }
+
+    fn audio_input_view(
+        &self,
+        window: iced::window::Id,
+        request_name: &str,
+    ) -> Element<'_, Message> {
+        let recording = self.recorder.is_some();
+        let busy = self.audio_feedback.busy();
+        let sending = matches!(self.audio_feedback, AudioFeedback::Sending);
+        let sent = self.audio_feedback.sent();
+        let can_send = !busy && !sent && !recording && !self.shortcut_input_files.is_empty();
+
+        let mut attachments = column![].spacing(6);
+        for (index, path) in self.shortcut_input_files.iter().enumerate() {
+            let filename = if self.recorded_audio_files.contains(path) {
+                format!("Microphone recording {} · WAV", index + 1)
+            } else {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            attachments = attachments.push(
+                row![
+                    text(filename)
+                        .size(13)
+                        .color(TEXT_COLOR)
+                        .width(Length::Fill),
+                    button("Remove").on_press_maybe(
+                        (!busy).then_some(Message::ShortcutInputFileRemoved(index))
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        if self.shortcut_input_files.is_empty() {
+            attachments =
+                attachments.push(text("No audio attached yet.").size(13).color(MUTED_COLOR));
+        }
+
+        let response = match &self.audio_feedback {
+            AudioFeedback::Response { status, body } => Some(editor_section(
+                "RESPONSE",
+                column![
+                    text(if sent {
+                        format!("Audio sent · HTTP {status}")
+                    } else {
+                        format!("Upload failed · HTTP {status}")
+                    })
+                    .size(15)
+                    .color(if sent { SUCCESS_COLOR } else { DANGER_COLOR }),
+                    text(if body.trim().is_empty() {
+                        "The server returned no response body."
+                    } else {
+                        body
+                    })
+                    .size(13)
+                    .color(TEXT_COLOR),
+                ]
+                .spacing(8),
+            )),
+            _ => None,
+        };
+        let capture = editor_section(
+            "MICROPHONE",
+            column![
+                text(if recording {
+                    format!("Recording · {}", self.recording_elapsed)
+                } else if matches!(self.audio_feedback, AudioFeedback::Finalizing) {
+                    "Finishing recording…".to_owned()
+                } else {
+                    "Record a new clip or attach an audio file.".to_owned()
+                })
+                .size(14)
+                .color(if recording { DANGER_COLOR } else { TEXT_COLOR }),
+                row![
+                    if recording {
+                        button("Stop recording")
+                            .style(danger_button_style)
+                            .on_press(Message::StopAudioRecording)
+                    } else {
+                        button("Start recording")
+                            .style(accent_button_style)
+                            .on_press_maybe((!busy).then_some(Message::StartAudioRecording))
+                    },
+                    button("Choose audio file").on_press_maybe(
+                        (!busy && !recording).then_some(Message::ShortcutInputPickFiles)
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        );
+        let feedback = match &self.audio_feedback {
+            AudioFeedback::Error(error) => Some(text(error).size(12).color(DANGER_COLOR)),
+            AudioFeedback::Sending => Some(
+                text("Uploading audio and waiting for the API response…")
+                    .size(12)
+                    .color(MUTED_COLOR),
+            ),
+            AudioFeedback::Response { .. } if !sent => Some(
+                text("Your audio is still attached. Check the response and try again.")
+                    .size(12)
+                    .color(MUTED_COLOR),
+            ),
+            AudioFeedback::Response { status, .. } => Some(
+                text(format!("Audio sent · HTTP {status}"))
+                    .size(12)
+                    .color(SUCCESS_COLOR),
+            ),
+            _ => None,
+        };
+        let send_button = if sending {
+            button("Sending…").style(primary_button_style)
+        } else if sent {
+            button("Done")
+                .style(primary_button_style)
+                .on_press(Message::ShortcutInputCancel)
+        } else {
+            button("Send audio")
+                .style(primary_button_style)
+                .on_press_maybe(can_send.then_some(Message::ShortcutInputSubmit))
+        };
+        container(
+            column![
+                self.window_titlebar(window, "AUDIO RECORDING", false),
+                column![
+                    text("Record or upload audio").size(22).color(TEXT_COLOR),
+                    text(format!("Send to {request_name}"))
+                        .size(13)
+                        .color(MUTED_COLOR),
+                ]
+                .spacing(4),
+                scrollable(
+                    column![
+                        response,
+                        capture,
+                        editor_section("ATTACHMENTS", attachments),
+                    ]
+                    .spacing(12)
+                    .padding(iced::Padding {
+                        right: 12.0,
+                        ..iced::Padding::default()
+                    })
+                )
+                .height(Length::Fill),
+                rule::horizontal(1).style(subtle_rule_style),
+                feedback,
+                row![
+                    if sending {
+                        Some(button("Cancel upload").on_press(Message::CancelRun))
+                    } else if sent {
+                        None
+                    } else {
+                        Some(button("Cancel").on_press(Message::ShortcutInputCancel))
+                    },
+                    iced::widget::Space::new().width(Length::Fill),
+                    send_button,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(14)
+        .style(panel_style)
+        .into()
     }
 
     fn webhooks_view(&self) -> Element<'_, Message> {
@@ -7685,7 +9463,7 @@ impl App {
         row![
             container(sidebar)
                 .width(Length::Fixed(if self.window_width < 1100.0 {
-                    220.0
+                    232.0
                 } else {
                     280.0
                 }))
@@ -7776,19 +9554,46 @@ impl App {
         let visible_count = visible_indices.len();
         for index in visible_indices {
             let item = &self.clipboard_items[index];
-            let preview = item.text.chars().take(220).collect::<String>();
-            let preview = if item.text.chars().count() > 220 {
-                format!("{preview}…")
+            let identity = item.identity();
+            let content: Element<'_, Message> = if item.is_image() {
+                let thumbnail: Element<'_, Message> = match item.image_bytes() {
+                    Some(bytes) => iced::widget::image(iced::widget::image::Handle::from_bytes(
+                        bytes,
+                    ))
+                    .width(Length::Fixed(52.0))
+                    .height(Length::Fixed(36.0))
+                    .content_fit(iced::ContentFit::Contain)
+                    .into(),
+                    None => text("PNG").size(12).color(MUTED_COLOR).into(),
+                };
+                row![
+                    thumbnail,
+                    column![
+                        text(item.image_label()).size(12).color(TEXT_COLOR),
+                        text("Image copied to clipboard").size(10).color(MUTED_COLOR),
+                    ]
+                    .spacing(1),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
             } else {
-                preview
+                let preview = item.text.chars().take(220).collect::<String>();
+                let preview = if item.text.chars().count() > 220 {
+                    format!("{preview}…")
+                } else {
+                    preview
+                };
+                text(preview).size(13).color(TEXT_COLOR).into()
             };
             entries = entries.push(
                 container(
                     row![
-                        button(text(preview).size(13).color(TEXT_COLOR))
+                        button(content)
+                            .padding([2, 4])
                             .style(
                                 if self.selected_clipboard_text.as_deref()
-                                    == Some(item.text.as_str())
+                                    == Some(identity.as_str())
                                 {
                                     selected_button_style
                                 } else {
@@ -7818,7 +9623,7 @@ impl App {
                 container(
                     column![
                         text(if self.clipboard_items.is_empty() {
-                            "Your copied text will appear here."
+                            "Your copied text and images will appear here."
                         } else {
                             "No clipboard items match this search."
                         })
@@ -8052,13 +9857,13 @@ impl App {
                 column![text("RESPONSE").size(11).color(MUTED_COLOR), badge,].spacing(3),
                 iced::widget::Space::new().width(Length::Fill),
                 labeled_control(
-                    "JSON response filter",
+                    "JSON field filter",
                     input(
                         InputTarget::JsonPointer,
-                        "e.g. /data/items/0",
+                        "e.g. result.text",
                         &self.json_pointer_input
                     )
-                    .width(Length::Fixed(176.0))
+                    .width(Length::Fixed(190.0))
                 ),
                 response_tab_button(
                     "Body",
@@ -8192,7 +9997,12 @@ impl App {
             ));
             items = self.append_entries(items, &collection.entries, 1);
         }
-        scrollable(items.spacing(6)).height(Length::Fill).into()
+        scrollable(items.spacing(6).padding(iced::Padding {
+            right: 12.0,
+            ..iced::Padding::default()
+        }))
+        .height(Length::Fill)
+        .into()
     }
 
     fn matches_tree_filter(&self, value: &str) -> bool {
@@ -8379,11 +10189,21 @@ impl App {
             .spacing(3)
             .into()
         } else {
-            let mut actions = column![].spacing(2).push(
-                button("Export…")
-                    .on_press(Message::ContextAction(selection, ContextAction::Export))
-                    .width(Length::Fill),
-            );
+            let mut actions = column![]
+                .spacing(2)
+                .push(
+                    button("Export…")
+                        .on_press(Message::ContextAction(selection, ContextAction::Export))
+                        .width(Length::Fill),
+                )
+                .push(
+                    button("Export as Postman JSON…")
+                        .on_press(Message::ContextAction(
+                            selection,
+                            ContextAction::ExportPostman,
+                        ))
+                        .width(Length::Fill),
+                );
             if matches!(selection, Selection::Collection(_) | Selection::Folder(_)) {
                 actions = actions
                     .push(
@@ -8525,34 +10345,40 @@ impl App {
                         button(text(if self.request_options_open { "▾ Options" } else { "▸ Options" }).size(12))
                             .on_press(Message::ToggleRequestOptions),
                     ].spacing(8).align_y(Alignment::Center),
-                    self.request_options_open.then(|| row![
-                        labeled_control("Timeout (ms)", input(InputTarget::Timeout, "30000", &self.timeout_input)
-                            .width(Length::Fixed(104.0))),
-                        labeled_control("Max response (bytes)", input(
-                            InputTarget::ResponseLimit, "10485760", &self.response_limit_input,
-                        ).width(Length::Fixed(132.0))),
-                        labeled_control("Response format", iced::widget::pick_list(
-                            &["auto", "json", "text", "binary"][..],
-                            Some(request
-                                .map(|request| request.response_kind.as_str())
-                                .unwrap_or("auto")),
-                            |kind| Message::ResponseKindChanged(kind.to_owned()),
-                        )
-                        .text_size(11)
-                        .padding([7, 9])
-                        .width(Length::Fixed(108.0))
-                        .style(method_pick_style)
-                        .menu_style(pick_menu_style)),
-                        checkbox(
-                            request
-                                .map(|request| request.follow_redirects)
-                                .unwrap_or(true),
-                        )
-                        .label("Follow redirects")
-                        .on_toggle(Message::FollowRedirectsToggled),
+                    self.request_options_open.then(|| column![
+                        row![
+                            labeled_control("Timeout (ms)", input(InputTarget::Timeout, "30000", &self.timeout_input)
+                                .width(Length::Fixed(104.0))),
+                            labeled_control("Max response (bytes)", input(
+                                InputTarget::ResponseLimit, "10485760", &self.response_limit_input,
+                            ).width(Length::Fixed(132.0))),
+                            labeled_control("Response format", iced::widget::pick_list(
+                                &["auto", "json", "text", "binary"][..],
+                                Some(request
+                                    .map(|request| request.response_kind.as_str())
+                                    .unwrap_or("auto")),
+                                |kind| Message::ResponseKindChanged(kind.to_owned()),
+                            )
+                            .text_size(11)
+                            .padding([7, 9])
+                            .width(Length::Fixed(108.0))
+                            .style(method_pick_style)
+                            .menu_style(pick_menu_style)),
+                            checkbox(
+                                request
+                                    .map(|request| request.follow_redirects)
+                                    .unwrap_or(true),
+                            )
+                            .label("Follow redirects")
+                            .on_toggle(Message::FollowRedirectsToggled),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::End),
+                        text("Max response limits how much of a large body Thandy reads and stores (10485760 bytes = 10 MB).")
+                            .size(10)
+                            .color(MUTED_COLOR),
                     ]
-                    .spacing(10)
-                    .align_y(Alignment::End)),
+                    .spacing(5)),
                     rule::horizontal(1).style(|_| rule::Style {
                         color: BORDER_COLOR,
                         radius: 0.0.into(),
@@ -8914,30 +10740,6 @@ impl App {
             Selection::Request(_) => "request",
             Selection::Shortcut(_) => "shortcut",
         };
-        let how_to = container(
-            column![
-                text("HOW VARIABLES WORK").size(10).color(ACCENT_COLOR),
-                text("1 · Give it a name, then reuse it as {{name}} in the URL, params, headers, auth or body.")
-                    .size(12)
-                    .color(TEXT_COLOR),
-                text("2 · Right before sending, Thandy replaces {{name}} with the value. The saved request keeps the placeholder.")
-                    .size(12)
-                    .color(TEXT_COLOR),
-                text(format!(
-                    "3 · These live in the {scope}. Closer scopes win: request › folder › collection › workspace or environment."
-                ))
-                .size(11)
-                .color(MUTED_COLOR),
-            ]
-            .spacing(4),
-        )
-        .padding([9, 11])
-        .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(ACCENT_DARK)),
-            border: Border::default().rounded(8),
-            ..container::Style::default()
-        });
         let mut content = column![
             row![
                 column![
@@ -8952,7 +10754,6 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            how_to,
         ]
         .spacing(10);
         if variables.is_empty() {
@@ -8963,9 +10764,11 @@ impl App {
                         text("Click “＋ Add variable”, name it (for example api_key) and type a value.")
                             .size(12)
                             .color(MUTED_COLOR),
-                        text("Then use {{api_key}} wherever you would otherwise paste the value.")
-                            .size(12)
-                            .color(MUTED_COLOR),
+                        text(format!(
+                            "Use {{{{api_key}}}} wherever you would paste the value. These live in the {scope}; closer scopes win: request › folder › collection › workspace or environment."
+                        ))
+                        .size(12)
+                        .color(MUTED_COLOR),
                     ]
                     .spacing(5),
                 )
@@ -8974,6 +10777,13 @@ impl App {
                 .style(panel_style),
             );
         } else {
+            content = content.push(
+                text(format!(
+                    "Use {{{{name}}}} anywhere in a request. Thandy substitutes the value at send time; these live in the {scope}, and closer scopes win."
+                ))
+                .size(11)
+                .color(MUTED_COLOR),
+            );
             for (index, variable) in variables.iter().enumerate() {
                 let value_control: Element<'_, Message> = if variable.kind == VariableKind::Select {
                     let selected = variable
@@ -9107,7 +10917,12 @@ impl App {
                 );
             }
         }
-        scrollable(content.spacing(8)).height(Length::Fill).into()
+        scrollable(content.spacing(8).padding(iced::Padding {
+            right: 12.0,
+            ..iced::Padding::default()
+        }))
+        .height(Length::Fill)
+        .into()
     }
 
     fn auth_panel<'a>(
@@ -9136,20 +10951,46 @@ impl App {
             .menu_style(pick_menu_style)
         ),]
         .spacing(12);
+        let secret_visible = self.auth_secret_visible;
+        let secret_input = |placeholder: &'static str, value: &str| -> Element<'_, Message> {
+            row![
+                input(InputTarget::AuthValue, placeholder, value)
+                    .secure(!secret_visible)
+                    .width(Length::Fill),
+                button(text(if secret_visible { "Hide" } else { "Show" }).size(11))
+                    .style(neutral_button_style)
+                    .on_press(Message::ToggleAuthSecretVisibility),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        };
         let fields: Element<'_, Message> = match auth {
-            AuthConfig::Bearer { token } => labeled_control("Bearer token",
-                input(InputTarget::AuthValue, "Token or {{token}}", token).secure(true)),
+            AuthConfig::Bearer { token } => labeled_control(
+                "Bearer token",
+                secret_input("Token or {{token}}", token),
+            ),
             AuthConfig::Basic { username, password } => row![
                 labeled_control("Username", input(InputTarget::AuthName, "Username", username)),
-                labeled_control("Password", input(InputTarget::AuthValue, "Password", password).secure(true)),
-            ].spacing(10).into(),
+                labeled_control(
+                    "Password",
+                    secret_input("Password or {{password}}", password),
+                ),
+            ]
+            .spacing(10)
+            .into(),
             AuthConfig::ApiKey { name, value, location } => row![
                 labeled_control(
                     if *location == ApiKeyLocation::Header { "Header name" } else { "Parameter name" },
                     input(InputTarget::AuthName,
                         if *location == ApiKeyLocation::Header { "X-API-Key" } else { "api_key" }, name)),
-                labeled_control("Key value", input(InputTarget::AuthValue, "Key or {{api_key}}", value).secure(true)),
-            ].spacing(10).into(),
+                labeled_control(
+                    "Key value",
+                    secret_input("Key or {{api_key}}", value),
+                ),
+            ]
+            .spacing(10)
+            .into(),
             AuthConfig::None => text("No authorization will be added. Choose a type if the endpoint requires credentials.")
                 .size(12).color(MUTED_COLOR).into(),
         };
@@ -10074,6 +11915,35 @@ fn unique_name<'a>(base: &str, existing: impl Iterator<Item = &'a str>) -> Strin
     }
 }
 
+fn count_entries_requests(entries: &[CollectionEntry]) -> usize {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            CollectionEntry::Request(_) => 1,
+            CollectionEntry::Folder(folder) => count_entries_requests(&folder.entries),
+        })
+        .sum()
+}
+
+fn safe_file_stem(value: &str) -> String {
+    let stem: String = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches('-').to_owned();
+    if stem.is_empty() {
+        "thandy".to_owned()
+    } else {
+        stem
+    }
+}
+
 fn request_id_from_shortcut(action: &ActionDefinition) -> Option<Uuid> {
     if action.trigger.kind != "global_shortcut" {
         return None;
@@ -10091,9 +11961,12 @@ fn shortcut_hotkey_conflict(
     editing_id: Option<Uuid>,
     actions: &[ActionDefinition],
 ) -> bool {
+    let Ok(hotkey) = hotkeys::normalize_shortcut(hotkey) else {
+        return false;
+    };
     RESERVED_SHORTCUTS
         .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(hotkey))
+        .any(|reserved| *reserved == hotkey)
         || actions.iter().any(|action| {
             Some(action.id) != editing_id
                 && action
@@ -10101,7 +11974,8 @@ fn shortcut_hotkey_conflict(
                     .config
                     .get("hotkey")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|existing| existing.eq_ignore_ascii_case(hotkey))
+                    .and_then(|existing| hotkeys::normalize_shortcut(existing).ok())
+                    .is_some_and(|existing| existing == hotkey)
         })
 }
 
@@ -10115,6 +11989,37 @@ fn shortcut_input_label(kind: &str) -> &'static str {
         "selected_text" => "Selected text",
         _ => "Custom",
     }
+}
+
+fn shortcut_input_config(file_path: &str, hold_to_record: bool) -> serde_json::Value {
+    json!({
+        "file_path": file_path,
+        "hold_to_record": hold_to_record,
+    })
+}
+
+/// Audio shortcuts record in the background on key press by default. Older
+/// shortcuts saved before this option existed keep the same behavior, while an
+/// explicit `false` opens the audio window as before.
+fn action_hold_to_record(action: &ActionDefinition) -> bool {
+    matches!(action.input.kind.as_str(), "audio_recording" | "audio")
+        && action
+            .input
+            .config
+            .get("hold_to_record")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+}
+
+fn action_starts_hold_recording(action: &ActionDefinition) -> bool {
+    action.trigger.kind == "global_shortcut"
+        && action_hold_to_record(action)
+        && action
+            .input
+            .config
+            .get("file_path")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|path| path.trim().is_empty())
 }
 
 fn attach_input_text(prepared: &mut PreparedRequest, text: &str) {
@@ -10736,12 +12641,17 @@ fn attach_upload_files(prepared: &mut PreparedRequest, paths: &[PathBuf], text: 
             .file_name()
             .and_then(|filename| filename.to_str())
             .unwrap_or("upload.bin");
+        let content_type = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| extension.eq_ignore_ascii_case("wav"))
+            .map(|_| "audio/wav");
         fields.push(json!({
             "name": "file",
             "type": "file",
             "value": format!("{{{{{variable}}}}}"),
             "filename": filename,
-            "content_type": null
+            "content_type": content_type
         }));
         prepared.input = std::mem::take(&mut prepared.input).with_file(variable, path.clone());
     }
@@ -11148,9 +13058,10 @@ enum Message {
         modifiers: iced::keyboard::Modifiers,
         captured: bool,
     },
-    UndoRedoRequested {
+    ShortcutAltChanged {
         window_id: iced::window::Id,
-        redo: bool,
+        side: usize,
+        pressed: bool,
     },
     FocusedWidgetForUndo {
         target: EditableTarget,
@@ -11172,6 +13083,10 @@ enum Message {
     CreateRequestShortcutWithInput(ShortcutInputKind),
     ShortcutNameChanged(String),
     ShortcutInputKindChanged(ShortcutInputKind),
+    ShortcutHoldToRecordToggled(bool),
+    ShortcutJsonPointerChanged(String),
+    HoldRecordingTick,
+    HoldRecordingFinished(u64, Result<PathBuf, String>),
     ScreenshotCaptured(Uuid, Result<PathBuf, String>),
     ScreenshotBackgroundChanged(ScreenshotBackground),
     ScreenshotFrameChanged(ScreenshotFrame),
@@ -11189,11 +13104,12 @@ enum Message {
     ClearShortcutFile,
     ShortcutInputBodyAction(text_editor::Action),
     ShortcutInputPickFiles,
-    ShortcutInputFilesPicked(Option<Vec<PathBuf>>),
+    ShortcutInputFilesPicked(iced::window::Id, Option<Vec<PathBuf>>),
     ShortcutInputFileRemoved(usize),
     ShortcutInputSubmit,
     ShortcutInputCancel,
     StartShortcutKeyCapture,
+    ShortcutHotkeyChanged(String),
     ShortcutKeyCaptured(String),
     ShortcutKeyRejected(String),
     ToggleShortcutAdvanced,
@@ -11266,6 +13182,7 @@ enum Message {
     RemoveRow(EditableRows, usize),
     AuthFieldChanged(InputTarget, String),
     AuthKind(String),
+    ToggleAuthSecretVisibility,
     BodyKind(String),
     AddMultipartField,
     MultipartNameChanged(usize, String),
@@ -11288,6 +13205,14 @@ enum Message {
     Import,
     ImportFileSelected(Result<Option<Vec<u8>>, String>),
     ImportFinished(Result<ExportPackage, String>),
+    PostmanImport,
+    PostmanImportFileSelected(Result<Option<Vec<u8>>, String>),
+    PostmanImportFinished(Result<PostmanImport, String>),
+    PostmanExport,
+    PostmanExportEnvironment,
+    PostmanExportPathSelected(serde_json::Value, Option<PathBuf>),
+    PostmanExportFinished(Result<PathBuf, String>),
+    ClearPostmanWarnings,
     RunRequest,
     CancelRun,
     RequestFinished(Result<ExecutionResult, String>),
@@ -11299,12 +13224,14 @@ enum Message {
     ToggleClipboardPause,
     StartAudioRecording,
     StopAudioRecording,
+    AudioRecordingFinished(iced::window::Id, Result<PathBuf, String>),
     AudioRecordingTick,
     ScreenshotUndo,
     ScreenshotRedo,
     ScreenshotBlur,
     ScreenshotCropSquare,
     ScreenshotSave,
+    ScreenshotCopy,
     PaletteToggle,
     PaletteQueryChanged(String),
     PaletteUp,
@@ -11333,6 +13260,8 @@ enum Message {
     JsonPointerSelected(String),
     BackupDatabase,
     BackupFinished(Result<PathBuf, String>),
+    McpRefresh,
+    McpRevokeSession(String),
 }
 
 fn history_keyboard_event(
@@ -11340,6 +13269,24 @@ fn history_keyboard_event(
     status: iced::event::Status,
     window_id: iced::window::Id,
 ) -> Option<Message> {
+    use iced::keyboard::{
+        Event::{KeyPressed, KeyReleased},
+        key::{Code, Physical},
+    };
+    let alt = match &event {
+        iced::Event::Keyboard(KeyPressed { physical_key, .. }) => Some((*physical_key, true)),
+        iced::Event::Keyboard(KeyReleased { physical_key, .. }) => Some((*physical_key, false)),
+        _ => None,
+    };
+    if let Some((physical, pressed)) = alt
+        && let Physical::Code(code @ (Code::AltLeft | Code::AltRight)) = physical
+    {
+        return Some(Message::ShortcutAltChanged {
+            window_id,
+            side: usize::from(code == Code::AltRight),
+            pressed,
+        });
+    }
     let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
         key,
         physical_key,
@@ -11350,18 +13297,6 @@ fn history_keyboard_event(
     else {
         return None;
     };
-    if modifiers.command()
-        && !modifiers.alt()
-        && let Some(character) = key.to_latin(physical_key)
-    {
-        let key = character.to_ascii_lowercase();
-        if key == 'z' || key == 'y' {
-            return Some(Message::UndoRedoRequested {
-                window_id,
-                redo: key == 'y' || (key == 'z' && modifiers.shift()),
-            });
-        }
-    }
     Some(Message::HistoryKeyPressed {
         window_id,
         key,
@@ -11378,6 +13313,11 @@ fn shortcut_key_label(
 ) -> Option<String> {
     use iced::keyboard::key::{Code, Named, Physical};
 
+    if physical_key == Physical::Code(Code::Space)
+        || *key == iced::keyboard::Key::Named(Named::Space)
+    {
+        return Some("Space".to_owned());
+    }
     if let Physical::Code(code) = physical_key {
         let letter = match code {
             Code::KeyA => Some('A'),
@@ -11461,21 +13401,12 @@ fn screenshot_release_event(
     }
 }
 
-fn shortcut_capture_event(
-    event: iced::Event,
-    _status: iced::event::Status,
-    _window_id: iced::window::Id,
+fn shortcut_capture_key(
+    key: &iced::keyboard::Key,
+    physical_key: iced::keyboard::key::Physical,
+    modifiers: iced::keyboard::Modifiers,
 ) -> Option<Message> {
-    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-        key,
-        physical_key,
-        modifiers,
-        ..
-    }) = event
-    else {
-        return None;
-    };
-    if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
+    if *key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
         return Some(Message::CancelShortcutKeyCapture);
     }
     if matches!(
@@ -11483,15 +13414,16 @@ fn shortcut_capture_event(
         iced::keyboard::Key::Named(
             iced::keyboard::key::Named::Control
                 | iced::keyboard::key::Named::Alt
+                | iced::keyboard::key::Named::AltGraph
                 | iced::keyboard::key::Named::Shift
                 | iced::keyboard::key::Named::Super
         )
     ) {
         return None;
     }
-    let Some(key_label) = shortcut_key_label(&key, physical_key) else {
+    let Some(key_label) = shortcut_key_label(key, physical_key) else {
         return Some(Message::ShortcutKeyRejected(
-            "Unsupported key. Use a letter, a number or F1–F12.".to_owned(),
+            "Unsupported key. Use a letter, number, Space, or F1–F12.".to_owned(),
         ));
     };
     if !modifiers.control() && !modifiers.alt() && !modifiers.shift() && !modifiers.logo() {
@@ -11534,6 +13466,52 @@ fn shortcut_capture_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thandy_api_workbench::import_postman_value;
+
+    #[test]
+    fn mcp_panel_lists_sessions_audit_and_revokes_in_one_click() {
+        let mut app = test_app();
+        let session = McpSessionRecord {
+            id: "mcp-panel-session".to_owned(),
+            label: "Agent".to_owned(),
+            client_name: "desktop-test".to_owned(),
+            transport: "stdio".to_owned(),
+            scopes: vec!["read".to_owned(), "write".to_owned()],
+            created_at: 1_700_000_000_000,
+            last_call_at: Some(1_700_000_010_000),
+            revoked_at: None,
+        };
+        app.storage
+            .borrow_mut()
+            .create_mcp_session(&session, "panel-token-hash")
+            .unwrap();
+        app.storage
+            .borrow_mut()
+            .record_mcp_audit("mcp-panel-session", "workspace.create", "workspace:1", 1_700_000_011_000)
+            .unwrap();
+
+        let _ = app.update(Message::SectionChanged(AppSection::Mcp));
+        assert_eq!(app.section, AppSection::Mcp);
+        assert_eq!(app.mcp_sessions.len(), 1);
+        assert_eq!(app.mcp_sessions[0].label, "Agent");
+        assert_eq!(app.mcp_audit.len(), 1);
+        assert_eq!(app.mcp_audit[0].tool, "workspace.create");
+
+        let _ = app.update(Message::McpRevokeSession(session.id.clone()));
+        assert!(app.mcp_sessions[0].revoked_at.is_some());
+        assert!(app.mcp_feedback.contains("Revoked MCP session"));
+        assert!(
+            !app.storage
+                .borrow()
+                .list_mcp_sessions(false)
+                .unwrap()
+                .iter()
+                .any(|item| item.id == session.id)
+        );
+
+        let _ = app.update(Message::McpRefresh);
+        assert!(app.mcp_feedback.contains("refreshed"));
+    }
 
     #[test]
     fn workspaces_are_persisted_and_switching_updates_active_id() {
@@ -11648,7 +13626,339 @@ mod tests {
     }
 
     #[test]
+    fn hold_recording_waits_for_the_gnome_repeat_stream_then_releases() {
+        let repeat = hotkeys::KeyboardRepeat {
+            enabled: true,
+            delay: Duration::from_millis(500),
+            interval: Duration::from_millis(30),
+        };
+        let start = Instant::now();
+        // Before the first auto-repeat fires, wait long enough for the repeat
+        // delay plus a few missed repeats before calling the key released.
+        assert!(!hold_release_due(
+            start,
+            start + Duration::from_millis(700),
+            false,
+            repeat
+        ));
+        assert!(hold_release_due(
+            start,
+            start + Duration::from_millis(740),
+            false,
+            repeat
+        ));
+        // Once repeats have started, the key releases after a short quiet gap.
+        assert!(!hold_release_due(
+            start,
+            start + Duration::from_millis(200),
+            true,
+            repeat
+        ));
+        assert!(hold_release_due(
+            start,
+            start + Duration::from_millis(240),
+            true,
+            repeat
+        ));
+
+        let disabled = hotkeys::KeyboardRepeat {
+            enabled: false,
+            ..repeat
+        };
+        let hold = HoldRecording {
+            id: 1,
+            action_id: Uuid::new_v4(),
+            phase: HoldPhase::Recording,
+            recorder: None,
+            last_trigger: start,
+            saw_repeat: false,
+            repeat: disabled,
+        };
+        assert!(hold.toggle_mode());
+        assert!(!hold.should_stop(start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn audio_shortcut_defaults_to_background_recording_and_copies_the_result() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcribe");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request selected");
+        };
+        app.selected_request_mut().unwrap().json_pointer = Some("result.text".to_owned());
+        app.begin_request_shortcut_with_input(ShortcutInputKind::AudioRecording);
+        assert!(app.shortcut_hold_to_record);
+        assert!(app.shortcut_output_copy);
+        assert_eq!(app.shortcut_json_pointer, "result.text");
+
+        let mut audio = ActionDefinition::new("Record audio");
+        audio.trigger = ProviderConfig::new("global_shortcut");
+        audio.input = ProviderConfig::new("audio_recording");
+        audio
+            .platform
+            .insert("request_id".to_owned(), json!(request_id.to_string()));
+        assert!(action_starts_hold_recording(&audio));
+        audio.input.config = json!({"hold_to_record": false});
+        assert!(!action_starts_hold_recording(&audio));
+        audio.input.config = json!({"hold_to_record": true, "file_path": "/tmp/fixed.wav"});
+        assert!(!action_starts_hold_recording(&audio));
+    }
+
+    #[test]
+    fn loading_a_shortcut_restores_hold_copy_and_json_pointer_options() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcribe");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request selected");
+        };
+        app.selected_request_mut().unwrap().json_pointer = Some("/result/text".to_owned());
+        let mut action = ActionDefinition::new("Voice note");
+        action.trigger = ProviderConfig {
+            kind: "global_shortcut".to_owned(),
+            config: json!({"hotkey": "Ctrl+Space"}),
+        };
+        action.input = ProviderConfig {
+            kind: "audio_recording".to_owned(),
+            config: json!({"hold_to_record": false}),
+        };
+        action.outputs = vec![ProviderConfig::new("copy_to_clipboard")];
+        action
+            .platform
+            .insert("request_id".to_owned(), json!(request_id.to_string()));
+        let action_id = action.id;
+        app.actions.push(action);
+
+        app.load_request_shortcut(action_id);
+        assert!(!app.shortcut_hold_to_record);
+        assert!(app.shortcut_output_copy);
+        assert_eq!(app.shortcut_json_pointer, "/result/text");
+    }
+
+    #[test]
+    fn selecting_a_json_field_filters_the_display_and_persists_to_the_request() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcribe");
+        let full = json!({
+            "fileName": "call.wav",
+            "id": 42,
+            "result": {"score": 0.9, "text": "hello"}
+        });
+        let result = ExecutionResult {
+            execution_id: Uuid::new_v4(),
+            action_id: Uuid::new_v4(),
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            content_type: "application/json".to_owned(),
+            body: thandy_action_engine::ResponseBody::Json(full.clone()),
+            raw_body: None,
+        };
+        app.show_result(&result);
+        assert!(app.response.contains("call.wav"));
+
+        let _ = app.update(Message::JsonPointerSelected("/result/text".to_owned()));
+        assert_eq!(app.response, "hello");
+        assert_eq!(app.response_json, Some(json!("hello")));
+        assert_eq!(
+            app.selected_request().unwrap().json_pointer.as_deref(),
+            Some("/result/text")
+        );
+        assert_eq!(app.json_pointer_input, "/result/text");
+
+        let _ = app.update(Message::JsonPointerSelected(String::new()));
+        assert!(app.response.contains("call.wav"));
+        assert_eq!(app.selected_request().unwrap().json_pointer, None);
+    }
+
+    #[test]
+    fn filtering_a_live_response_can_be_widened_back_to_the_full_json() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcribe");
+        let full = json!({
+            "fileName": "call.wav",
+            "result": {"score": 0.9, "text": "hello"}
+        });
+        let result = ExecutionResult {
+            execution_id: Uuid::new_v4(),
+            action_id: Uuid::new_v4(),
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            content_type: "application/json".to_owned(),
+            body: thandy_action_engine::ResponseBody::Json(json!("hello")),
+            raw_body: Some(thandy_action_engine::ResponseBody::Json(full.clone())),
+        };
+        app.show_result(&result);
+        assert_eq!(app.response, "hello");
+        assert_eq!(app.response_raw_json.as_ref(), Some(&full));
+
+        let _ = app.update(Message::JsonPointerChanged("result.score".to_owned()));
+        assert_eq!(app.response, "0.9");
+        assert_eq!(app.json_pointer_input, "result.score");
+
+        let _ = app.update(Message::JsonPointerChanged(String::new()));
+        assert!(app.response.contains("call.wav"));
+        assert_eq!(app.response_json.as_ref(), Some(&full));
+        assert!(app.status.contains("whole JSON"));
+    }
+
+    #[test]
+    fn postman_import_adds_collections_and_environments_with_round_trip_export() {
+        let mut app = test_app();
+        let collection_doc = json!({
+            "info": {
+                "name": "Postman API",
+                "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+            },
+            "variable": [{"key": "baseUrl", "value": "https://api.example.test"}],
+            "item": [
+                {
+                    "name": "List items",
+                    "request": {
+                        "method": "GET",
+                        "url": {
+                            "raw": "{{baseUrl}}/items?limit=10",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["items"],
+                            "query": [{"key": "limit", "value": "10"}]
+                        },
+                        "header": [{"key": "Accept", "value": "application/json"}]
+                    }
+                },
+                {
+                    "name": "Admin",
+                    "item": [
+                        {
+                            "name": "Create item",
+                            "request": {
+                                "method": "POST",
+                                "url": "{{baseUrl}}/items",
+                                "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "abc"}]},
+                                "body": {
+                                    "mode": "raw",
+                                    "raw": "{\"name\":\"Ada\"}",
+                                    "options": {"raw": {"language": "json"}}
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let imported = import_postman_value(&collection_doc).expect("collection import");
+        app.apply_postman_import(imported);
+        assert_eq!(app.workspace.collections.len(), 2);
+        let imported_collection = app
+            .workspace
+            .collections
+            .iter()
+            .find(|collection| collection.name == "Postman API")
+            .expect("imported collection");
+        assert_eq!(imported_collection.variables[0].name, "baseUrl");
+        let Selection::Collection(selected) = app.selection else {
+            panic!("imported collection selected");
+        };
+        assert_eq!(selected, imported_collection.id);
+
+        let exported = app
+            .postman_export_document()
+            .expect("selected collection exports");
+        assert_eq!(
+            exported.0["info"]["schema"],
+            "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+        );
+        assert_eq!(exported.0["item"].as_array().unwrap().len(), 2);
+        assert_eq!(exported.1, "Postman-API.postman_collection.json");
+
+        let environment_doc = json!({
+            "name": "Staging",
+            "values": [
+                {"key": "baseUrl", "value": "https://staging.example.test", "enabled": true, "type": "default"},
+                {"key": "token", "value": "hidden", "enabled": true, "type": "secret"}
+            ],
+            "_postman_variable_scope": "environment"
+        });
+        let imported = import_postman_value(&environment_doc).expect("environment import");
+        app.apply_postman_import(imported);
+        assert_eq!(app.workspace.environments.len(), 1);
+        let environment = &app.workspace.environments[0];
+        assert_eq!(environment.name, "Staging");
+        assert!(environment.variables[1].secret);
+        assert_eq!(app.workspace.active_environment, Some(environment.id));
+        assert!(app.edit_environment_scope);
+        assert!(app.status.contains("1 environment"));
+    }
+
+    #[test]
+    fn background_hold_submission_cleans_up_without_opening_the_audio_window() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcribe");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request selected");
+        };
+        app.selected_request_mut().unwrap().url = "http://127.0.0.1/transcribe".to_owned();
+        let mut action = ActionDefinition::new("Voice note");
+        action.trigger = ProviderConfig::new("global_shortcut");
+        action.input = ProviderConfig::new("audio_recording");
+        action
+            .platform
+            .insert("request_id".to_owned(), json!(request_id.to_string()));
+        let action_id = action.id;
+        app.actions.push(action);
+
+        let path = std::env::temp_dir().join(format!("thandy-hold-{}.wav", Uuid::new_v4()));
+        fs::write(&path, b"RIFF").expect("write temporary recording");
+        app.hold_recording = Some(HoldRecording {
+            id: 9,
+            action_id,
+            phase: HoldPhase::Finalizing,
+            recorder: None,
+            last_trigger: Instant::now(),
+            saw_repeat: true,
+            repeat: hotkeys::KeyboardRepeat::default(),
+        });
+        let _task = app.finish_hold_recording(9, Ok(path.clone()));
+        assert_eq!(
+            app.hold_recording.as_ref().unwrap().phase,
+            HoldPhase::Sending
+        );
+        assert!(app.active_cancellation.is_some());
+        assert!(app.temporary_upload_files.contains(&path));
+        assert!(app.shortcut_input_window_id.is_none());
+        assert!(matches!(app.audio_feedback, AudioFeedback::Idle));
+
+        let result = ExecutionResult {
+            execution_id: Uuid::new_v4(),
+            action_id,
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            content_type: "application/json".to_owned(),
+            body: thandy_action_engine::ResponseBody::Json(json!({"text": "done"})),
+            raw_body: None,
+        };
+        let _ = app.update(Message::RequestFinished(Ok(result)));
+        assert!(app.hold_recording.is_none());
+        assert!(app.active_cancellation.is_none());
+        assert!(!path.exists());
+        assert!(app.shortcut_input_window_id.is_none());
+    }
+
+    #[test]
     fn shortcut_toggles_map_to_ordered_preprocessing_and_outputs() {
+        assert_eq!(shortcut_input_config("", true)["hold_to_record"], true);
+        assert_eq!(
+            shortcut_input_config("/tmp/a.wav", false)["hold_to_record"],
+            false
+        );
+        let mut audio = ActionDefinition::new("Record");
+        audio.input = ProviderConfig {
+            kind: "audio_recording".to_owned(),
+            config: json!({}),
+        };
+        assert!(action_hold_to_record(&audio));
+        audio.input.config = json!({"hold_to_record": false});
+        assert!(!action_hold_to_record(&audio));
+        audio.input.kind = "text_file".to_owned();
+        audio.input.config = json!({"hold_to_record": true});
+        assert!(!action_hold_to_record(&audio));
         let (preprocessing, outputs) = shortcut_pipeline(ShortcutPipelineOptions {
             trim: true,
             uppercase: true,
@@ -11803,7 +14113,7 @@ mod tests {
         let mut workspace = ApiWorkspace::new("Test");
         workspace.add_collection("API");
         let workspace_id = workspace.id;
-        App::new(
+        let mut app = App::new(
             storage,
             vec![workspace],
             workspace_id,
@@ -11811,7 +14121,44 @@ mod tests {
             None,
             false,
             None,
-        )
+        );
+        app.system_clipboard_enabled = false;
+        app
+    }
+
+    #[test]
+    fn audio_upload_keeps_its_window_and_attachment_through_failure_and_retry() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcription");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request was not selected");
+        };
+        app.selected_request_mut().unwrap().url = "http://127.0.0.1/transcribe".to_owned();
+        let mut shortcut = ActionDefinition::new("Record audio");
+        shortcut.trigger = ProviderConfig::new("global_shortcut");
+        shortcut.input = ProviderConfig::new("audio_recording");
+        shortcut
+            .platform
+            .insert("request_id".to_owned(), json!(request_id));
+        app.shortcut_input_action_id = Some(shortcut.id);
+        app.actions.push(shortcut);
+        let window = iced::window::Id::unique();
+        app.shortcut_input_window_id = Some(window);
+        let file = PathBuf::from("recording.wav");
+        app.shortcut_input_files.push(file.clone());
+
+        let _ = app.submit_shortcut_input();
+        assert!(matches!(app.audio_feedback, AudioFeedback::Sending));
+        assert_eq!(app.shortcut_input_window_id, Some(window));
+        let _ = app.update(Message::RequestFinished(Err(
+            "Connection refused".to_owned()
+        )));
+        assert!(matches!(app.audio_feedback, AudioFeedback::Error(_)));
+        assert_eq!(app.shortcut_input_files, vec![file]);
+        assert_eq!(app.shortcut_input_window_id, Some(window));
+
+        let _ = app.submit_shortcut_input();
+        assert!(matches!(app.audio_feedback, AudioFeedback::Sending));
     }
 
     #[test]
@@ -11862,12 +14209,114 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clipboard_history_stores_searches_deduplicates_and_replaces_images() {
+        let mut app = test_app();
+        let first = image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255]));
+        let first_png = clipboard_monitor::encode_png(&first).expect("png");
+        let first_key = app
+            .record_clipboard_image(first_png.clone(), 4, 3, None)
+            .expect("record image");
+        assert_eq!(app.clipboard_items.len(), 1);
+        let item = &app.clipboard_items[0];
+        assert!(item.is_image());
+        assert_eq!(item.identity(), first_key);
+        assert_eq!(item.image_width, Some(4));
+        assert_eq!(item.image_height, Some(3));
+        assert_eq!(item.image_bytes().as_deref(), Some(first_png.as_slice()));
+        assert_eq!(app.last_used_clipboard_text.as_deref(), Some(first_key.as_str()));
+
+        // The same image is deduplicated instead of filling the limit.
+        let duplicate_key = app
+            .record_clipboard_image(first_png.clone(), 4, 3, None)
+            .expect("dedup image");
+        assert_eq!(duplicate_key, first_key);
+        assert_eq!(app.clipboard_items.len(), 1);
+
+        app.toggle_clipboard_favorite(0);
+        app.clipboard_search = "image".to_owned();
+        assert_eq!(app.matching_clipboard_indices(), vec![0]);
+        app.clipboard_search = "4×3".to_owned();
+        assert_eq!(app.matching_clipboard_indices(), vec![0]);
+
+        // Editing a screenshot replaces its tracked image item and keeps favorite.
+        let second = image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 20, 30, 255]));
+        let second_png = clipboard_monitor::encode_png(&second).expect("png");
+        let second_key = app
+            .record_clipboard_image(second_png.clone(), 4, 3, Some(first_key.clone()))
+            .expect("replace image");
+        assert_ne!(second_key, first_key);
+        assert_eq!(app.clipboard_items.len(), 1);
+        assert!(app.clipboard_items[0].favorite);
+        assert_eq!(
+            app.clipboard_items[0].image_bytes().as_deref(),
+            Some(second_png.as_slice())
+        );
+
+        // The persisted JSON includes the PNG payload and reloads identically.
+        let stored = serde_json::to_string(&app.clipboard_items).expect("serialize");
+        let reloaded: Vec<ClipboardItem> = serde_json::from_str(&stored).expect("deserialize");
+        assert_eq!(reloaded[0].identity(), second_key);
+        assert_eq!(
+            reloaded[0].image_bytes().as_deref(),
+            Some(second_png.as_slice())
+        );
+
+        // Legacy text-only rows still deserialize with default image fields.
+        let legacy: ClipboardItem =
+            serde_json::from_str(r#"{"text":"legacy","copied_at":1,"favorite":false}"#)
+                .expect("legacy item");
+        assert!(!legacy.is_image());
+        assert_eq!(legacy.identity(), "legacy");
+
+        // Images never become the runtime input.clipboard text value.
+        app.clipboard_search.clear();
+        app.record_clipboard_text("plain text".to_owned());
+        app.selected_clipboard_text = Some(second_key.clone());
+        let mut input = thandy_action_engine::ExecutionInput::default();
+        app.inject_runtime_inputs(&mut input);
+        assert_eq!(input.values["input.clipboard"], "plain text");
+
+        let _ = app.update(Message::ClipboardItemSelected(0));
+        assert_eq!(app.status, "Image restored to clipboard.");
+    }
+
+    #[test]
+    fn screenshot_edits_mirror_one_image_to_clipboard_history() {
+        let mut app = test_app();
+        let image = image::RgbaImage::from_pixel(8, 6, image::Rgba([30, 40, 50, 255]));
+        let directory = std::env::temp_dir().join(format!("thandy-shot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let preview = directory.join("preview.png");
+        app.screenshot_editor = Some(screenshot_editor::ScreenshotEditor::from_image(image));
+        app.shortcut_screenshot_preview = Some(preview.clone());
+        app.sync_screenshot_preview().expect("sync preview");
+        assert_eq!(app.clipboard_items.len(), 1);
+        assert!(app.clipboard_items[0].is_image());
+        assert!(app.screenshot_clipboard_key.is_some());
+        assert!(app.screenshot_clipboard_status.contains("clipboard history"));
+        let first_key = app.screenshot_clipboard_key.clone();
+
+        app.screenshot_editor
+            .as_mut()
+            .expect("editor")
+            .add_shape(screenshot_editor::Shape::Stroke {
+                points: vec![(0.0, 0.0), (4.0, 3.0)],
+                color: screenshot_editor::ANNOTATION_COLOR,
+                width: 2,
+            });
+        app.sync_screenshot_preview().expect("sync after edit");
+        assert_eq!(app.clipboard_items.len(), 1, "edits update one history item");
+        assert_ne!(app.screenshot_clipboard_key, first_key);
+        assert!(preview.exists());
+
+        let _ = app.update(Message::ScreenshotCopy);
+        assert!(app.status.contains("clipboard history"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     fn clipboard_item(text: &str, copied_at: u64, favorite: bool) -> ClipboardItem {
-        ClipboardItem {
-            text: text.to_owned(),
-            copied_at,
-            favorite,
-        }
+        ClipboardItem::text_item(text.to_owned(), copied_at, favorite)
     }
 
     #[test]
@@ -12016,6 +14465,7 @@ mod tests {
         assert!(!shortcut_hotkey_conflict("Ctrl+Alt+R", None, &[]));
         assert!(shortcut_hotkey_conflict("Ctrl+Alt+H", None, &[]));
         assert!(shortcut_hotkey_conflict("ctrl+alt+k", None, &[]));
+        assert!(shortcut_hotkey_conflict("alt + control + f", None, &[]));
 
         let mut action = ActionDefinition::new("Existing");
         action.trigger = ProviderConfig {
@@ -12049,11 +14499,120 @@ mod tests {
     }
 
     fn capture(event: iced::Event) -> Option<Message> {
-        shortcut_capture_event(
-            event,
-            iced::event::Status::Ignored,
-            iced::window::Id::unique(),
-        )
+        let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            ..
+        }) = event
+        else {
+            return None;
+        };
+        shortcut_capture_key(&key, physical_key, modifiers)
+    }
+
+    #[test]
+    fn shortcut_recorder_accepts_ctrl_space_and_ctrl_alt_in_the_main_window() {
+        use iced::keyboard::key::{Code, Named, Physical};
+        use iced::keyboard::{Key, Modifiers};
+
+        let mut app = test_app();
+        let main_window = iced::window::Id::unique();
+        app.main_window_id = Some(main_window);
+
+        for (key, code, modifiers, expected) in [
+            (
+                Key::Named(Named::Space),
+                Code::Space,
+                Modifiers::CTRL,
+                "Ctrl+Space",
+            ),
+            (
+                Key::Character("®".into()),
+                Code::KeyR,
+                Modifiers::CTRL | Modifiers::ALT,
+                "Ctrl+Alt+R",
+            ),
+        ] {
+            let _ = app.update(Message::StartShortcutKeyCapture);
+            let event = key_pressed(key, Physical::Code(code), modifiers);
+            let status = iced::event::Status::Captured;
+            let message =
+                history_keyboard_event(event.clone(), status, iced::window::Id::unique()).unwrap();
+            let _ = app.update(message);
+            assert!(app.shortcut_capture_active);
+
+            let message = history_keyboard_event(event, status, main_window).unwrap();
+            let _ = app.update(message);
+            assert_eq!(app.shortcut_hotkey, expected);
+            assert!(!app.shortcut_capture_active);
+        }
+
+        assert_eq!(
+            hotkeys::gnome_binding("control + space").unwrap(),
+            "<Control>space"
+        );
+        assert_eq!(
+            hotkeys::gnome_binding("Alt+Ctrl+R").unwrap(),
+            "<Control><Alt>r"
+        );
+        assert_eq!(
+            hotkeys::normalize_shortcut(" Alt + Control + r ").unwrap(),
+            "Ctrl+Alt+R"
+        );
+        assert!(hotkeys::gnome_binding("Space").is_err());
+    }
+
+    #[test]
+    fn shortcut_recorder_keeps_physical_left_alt_and_does_not_silently_drop_altgr() {
+        use iced::keyboard::key::{Code, Named, Physical};
+        use iced::keyboard::{Key, Modifiers};
+
+        let mut app = test_app();
+        let window = iced::window::Id::unique();
+        app.main_window_id = Some(window);
+        let send_key = |app: &mut App, key, code, modifiers| {
+            let message = history_keyboard_event(
+                key_pressed(key, Physical::Code(code), modifiers),
+                iced::event::Status::Ignored,
+                window,
+            )
+            .unwrap();
+            let _ = app.update(message);
+        };
+
+        let _ = app.update(Message::StartShortcutKeyCapture);
+        send_key(
+            &mut app,
+            Key::Named(Named::Alt),
+            Code::AltLeft,
+            Modifiers::CTRL,
+        );
+        send_key(
+            &mut app,
+            Key::Character("r".into()),
+            Code::KeyR,
+            Modifiers::CTRL,
+        );
+        assert_eq!(app.shortcut_hotkey, "Ctrl+Alt+R");
+        assert!(!app.shortcut_capture_active);
+
+        let _ = app.update(Message::StartShortcutKeyCapture);
+        send_key(
+            &mut app,
+            Key::Named(Named::AltGraph),
+            Code::AltRight,
+            Modifiers::CTRL,
+        );
+        send_key(
+            &mut app,
+            Key::Character("p".into()),
+            Code::KeyP,
+            Modifiers::CTRL,
+        );
+        assert!(app.shortcut_capture_active);
+        assert!(app.shortcut_hotkey_feedback.contains("AltGr"));
+        assert_eq!(app.shortcut_hotkey, "Ctrl+Alt+R");
     }
 
     #[test]

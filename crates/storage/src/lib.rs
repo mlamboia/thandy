@@ -35,6 +35,32 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX executions_started_at ON executions (started_at DESC);
      CREATE INDEX executions_action_id ON executions (action_id);",
+    // v3
+    "CREATE TABLE mcp_sessions (
+         id TEXT PRIMARY KEY NOT NULL,
+         token_hash TEXT NOT NULL UNIQUE,
+         label TEXT NOT NULL DEFAULT '',
+         client_name TEXT NOT NULL DEFAULT '',
+         transport TEXT NOT NULL DEFAULT '',
+         scopes TEXT NOT NULL,
+         created_at INTEGER NOT NULL,
+         last_call_at INTEGER,
+         revoked_at INTEGER
+     );
+     CREATE INDEX mcp_sessions_token_hash ON mcp_sessions (token_hash);
+     CREATE TABLE mcp_audit (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         session_id TEXT NOT NULL,
+         tool TEXT NOT NULL,
+         target TEXT NOT NULL DEFAULT '',
+         timestamp INTEGER NOT NULL
+     );
+     CREATE INDEX mcp_audit_timestamp ON mcp_audit (timestamp DESC, id DESC);
+     CREATE INDEX mcp_audit_session ON mcp_audit (session_id);
+     CREATE TRIGGER mcp_audit_no_update BEFORE UPDATE ON mcp_audit
+     BEGIN SELECT RAISE(ABORT, 'mcp_audit is append-only'); END;
+     CREATE TRIGGER mcp_audit_no_delete BEFORE DELETE ON mcp_audit
+     BEGIN SELECT RAISE(ABORT, 'mcp_audit is append-only'); END;",
 ];
 
 const DATABASE_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -53,6 +79,39 @@ pub struct ExecutionRecord {
     pub response_bytes: i64,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSessionRecord {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub client_name: String,
+    #[serde(default)]
+    pub transport: String,
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_call_at: Option<i64>,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
+impl McpSessionRecord {
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuditRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub target: String,
+    pub timestamp: i64,
 }
 
 pub struct Storage {
@@ -170,6 +229,32 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_execution(&self, id: &str) -> Result<Option<ExecutionRecord>, StorageError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, action_id, action_name, request_summary, state, status,
+                        started_at, duration_ms, response_bytes, error
+                 FROM executions WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(ExecutionRecord {
+                        id: row.get(0)?,
+                        action_id: row.get(1)?,
+                        action_name: row.get(2)?,
+                        request_summary: row.get(3)?,
+                        state: row.get(4)?,
+                        status: row.get(5)?,
+                        started_at: row.get(6)?,
+                        duration_ms: row.get(7)?,
+                        response_bytes: row.get(8)?,
+                        error: row.get(9)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn list_executions(&self, limit: usize) -> Result<Vec<ExecutionRecord>, StorageError> {
         let limit = limit.clamp(1, 5_000) as i64;
         let mut statement = self.connection.prepare(
@@ -216,6 +301,146 @@ impl Storage {
         )?)
     }
 
+    pub fn create_mcp_session(
+        &mut self,
+        session: &McpSessionRecord,
+        token_hash: &str,
+    ) -> Result<(), StorageError> {
+        self.connection.execute(
+            "INSERT INTO mcp_sessions (
+                 id, token_hash, label, client_name, transport, scopes,
+                 created_at, last_call_at, revoked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                session.id,
+                token_hash,
+                session.label,
+                session.client_name,
+                session.transport,
+                serde_json::to_string(&session.scopes)?,
+                session.created_at,
+                session.last_call_at,
+                session.revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_mcp_session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<McpSessionRecord>, StorageError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, label, client_name, transport, scopes, created_at,
+                        last_call_at, revoked_at
+                 FROM mcp_sessions WHERE token_hash = ?1",
+                [token_hash],
+                parse_mcp_session,
+            )
+            .optional()?
+            .transpose()?)
+    }
+
+    pub fn get_mcp_session(&self, id: &str) -> Result<Option<McpSessionRecord>, StorageError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, label, client_name, transport, scopes, created_at,
+                        last_call_at, revoked_at
+                 FROM mcp_sessions WHERE id = ?1",
+                [id],
+                parse_mcp_session,
+            )
+            .optional()?
+            .transpose()?)
+    }
+
+    pub fn list_mcp_sessions(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<McpSessionRecord>, StorageError> {
+        let query = if include_revoked {
+            "SELECT id, label, client_name, transport, scopes, created_at,
+                    last_call_at, revoked_at
+             FROM mcp_sessions ORDER BY created_at DESC, rowid DESC"
+        } else {
+            "SELECT id, label, client_name, transport, scopes, created_at,
+                    last_call_at, revoked_at
+             FROM mcp_sessions WHERE revoked_at IS NULL
+             ORDER BY created_at DESC, rowid DESC"
+        };
+        let mut statement = self.connection.prepare(query)?;
+        let rows = statement.query_map([], parse_mcp_session)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row??);
+        }
+        Ok(sessions)
+    }
+
+    pub fn touch_mcp_session(
+        &mut self,
+        id: &str,
+        timestamp: i64,
+    ) -> Result<bool, StorageError> {
+        Ok(self.connection.execute(
+            "UPDATE mcp_sessions SET last_call_at = ?2
+             WHERE id = ?1 AND revoked_at IS NULL",
+            params![id, timestamp],
+        )? > 0)
+    }
+
+    pub fn revoke_mcp_session(
+        &mut self,
+        id: &str,
+        timestamp: i64,
+    ) -> Result<bool, StorageError> {
+        Ok(self.connection.execute(
+            "UPDATE mcp_sessions SET revoked_at = ?2
+             WHERE id = ?1 AND revoked_at IS NULL",
+            params![id, timestamp],
+        )? > 0)
+    }
+
+    pub fn record_mcp_audit(
+        &mut self,
+        session_id: &str,
+        tool: &str,
+        target: &str,
+        timestamp: i64,
+    ) -> Result<(), StorageError> {
+        self.connection.execute(
+            "INSERT INTO mcp_audit (session_id, tool, target, timestamp)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, tool, target, timestamp],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mcp_audit(&self, limit: usize) -> Result<Vec<McpAuditRecord>, StorageError> {
+        let limit = limit.clamp(1, 10_000) as i64;
+        let mut statement = self.connection.prepare(
+            "SELECT id, session_id, tool, target, timestamp
+             FROM mcp_audit ORDER BY timestamp DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            Ok(McpAuditRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                tool: row.get(2)?,
+                target: row.get(3)?,
+                timestamp: row.get(4)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
     /// Creates a consistent SQLite backup without modifying the live database.
     /// The destination must not exist yet.
     pub fn backup_to(&self, path: impl AsRef<Path>) -> Result<(), StorageError> {
@@ -227,6 +452,22 @@ impl Storage {
             .execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
         Ok(())
     }
+}
+
+fn parse_mcp_session(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<McpSessionRecord, serde_json::Error>> {
+    let scopes: String = row.get(4)?;
+    Ok(serde_json::from_str(&scopes).map(|scopes| McpSessionRecord {
+        id: row.get_unwrap(0),
+        label: row.get_unwrap(1),
+        client_name: row.get_unwrap(2),
+        transport: row.get_unwrap(3),
+        scopes,
+        created_at: row.get_unwrap(5),
+        last_call_at: row.get_unwrap(6),
+        revoked_at: row.get_unwrap(7),
+    }))
 }
 
 fn migrate(connection: &Connection) -> Result<(), StorageError> {
@@ -323,7 +564,7 @@ mod tests {
     #[test]
     fn executions_are_ordered_pruned_and_cleared() {
         let mut storage = Storage::in_memory().expect("open storage");
-        assert_eq!(storage.schema_version().expect("version"), 2);
+        assert_eq!(storage.schema_version().expect("version"), 3);
         for index in 0..5 {
             storage.record_execution(&record(index)).expect("record");
         }
@@ -362,7 +603,7 @@ mod tests {
         }
 
         let storage = Storage::open(&path).expect("migrate database");
-        assert_eq!(storage.schema_version().expect("version"), 2);
+        assert_eq!(storage.schema_version().expect("version"), 3);
         assert_eq!(
             storage
                 .get_setting::<String>("legacy")
@@ -375,6 +616,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn mcp_sessions_and_audit_are_persisted_with_append_only_audit() {
+        let mut storage = Storage::in_memory().expect("open storage");
+        let session = McpSessionRecord {
+            id: "session-1".to_owned(),
+            label: "Read only".to_owned(),
+            client_name: "test-client".to_owned(),
+            transport: "stdio".to_owned(),
+            scopes: vec!["read".to_owned()],
+            created_at: 100,
+            last_call_at: None,
+            revoked_at: None,
+        };
+        storage
+            .create_mcp_session(&session, "hash-1")
+            .expect("create session");
+        assert_eq!(
+            storage
+                .find_mcp_session_by_token_hash("hash-1")
+                .expect("lookup"),
+            Some(session.clone())
+        );
+        assert!(storage.touch_mcp_session("session-1", 120).expect("touch"));
+        storage
+            .record_mcp_audit("session-1", "workspace.list", "", 121)
+            .expect("audit");
+        let audit = storage.list_mcp_audit(10).expect("list audit");
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].tool, "workspace.list");
+
+        let connection = &storage.connection;
+        assert!(
+            connection
+                .execute("UPDATE mcp_audit SET tool = 'tampered'", [])
+                .is_err()
+        );
+        assert!(connection.execute("DELETE FROM mcp_audit", []).is_err());
+
+        assert!(storage.revoke_mcp_session("session-1", 130).expect("revoke"));
+        let listed = storage.list_mcp_sessions(false).expect("active");
+        assert!(listed.is_empty());
+        let all = storage.list_mcp_sessions(true).expect("all");
+        assert_eq!(all[0].revoked_at, Some(130));
+        assert_eq!(all[0].last_call_at, Some(120));
+        assert!(!storage.touch_mcp_session("session-1", 140).expect("touch"));
     }
 
     #[test]

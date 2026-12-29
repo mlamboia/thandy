@@ -180,6 +180,7 @@ mod tests {
             headers: BTreeMap::new(),
             content_type: "application/json".to_owned(),
             body,
+            raw_body: None,
         }
     }
 
@@ -217,6 +218,17 @@ mod tests {
             &plan[2],
             OutputAction::Notify { title, body } if title == "Summarize done" && body.contains("answer")
         ));
+    }
+
+    #[test]
+    fn clipboard_copies_the_selected_json_value_without_quotes() {
+        let action = action_with(vec![provider("copy_to_clipboard", json!({}))]);
+        let result = result(ResponseBody::Json(json!("transcribed text")));
+        let plan = plan_outputs(&action, &result).expect("plan clipboard");
+        assert_eq!(
+            plan,
+            vec![OutputAction::CopyText("transcribed text".to_owned())]
+        );
     }
 
     #[test]

@@ -85,4 +85,4 @@ The current desktop crate enables Iced's X11 and Wayland backends with the softw
 
 An example HTTP action preset is in [presets/http-json-echo.json](presets/http-json-echo.json). Its `.invalid` endpoint is a placeholder.
 
-See [docs/architecture.md](docs/architecture.md) for implementation boundaries and format details, and [docs/ROADMAP.md](docs/ROADMAP.md) for the complete MCP server design and performance targets.
+See [docs/architecture.md](docs/architecture.md) for implementation boundaries and format details, [docs/ROADMAP.md](docs/ROADMAP.md) for the complete MCP server design and performance targets, and [docs/EXPECTATIONS.md](docs/EXPECTATIONS.md) for the point-by-point project expectations and status checklist.

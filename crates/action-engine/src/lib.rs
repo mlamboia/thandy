@@ -95,13 +95,13 @@ impl ActionEngine {
         match result {
             Ok((status, headers, content_type, bytes)) => {
                 self.emit(execution_id, action_id, ExecutionState::ProcessingResponse);
-                let body = match response::handle(
+                let handled = match response::handle(
                     &action.response.kind,
                     &action.response.config,
                     &content_type,
                     bytes,
                 ) {
-                    Ok(body) => body,
+                    Ok(handled) => handled,
                     Err(error) => {
                         self.emit(execution_id, action_id, ExecutionState::Failed);
                         return Err(error.into());
@@ -115,7 +115,8 @@ impl ActionEngine {
                     status,
                     headers,
                     content_type,
-                    body,
+                    body: handled.body,
+                    raw_body: handled.raw_body,
                 })
             }
             Err(EngineError::Cancelled) => {
@@ -203,6 +204,8 @@ pub struct ExecutionResult {
     pub headers: BTreeMap<String, String>,
     pub content_type: String,
     pub body: ResponseBody,
+    /// Full JSON body when the action configured a response pointer filter.
+    pub raw_body: Option<ResponseBody>,
 }
 
 #[derive(Debug, Error)]

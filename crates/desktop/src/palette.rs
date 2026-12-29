@@ -10,6 +10,8 @@ pub enum PaletteAction {
     ToggleClipboardPause,
     ClearClipboard,
     ExportSelection,
+    ImportPostman,
+    ExportPostman,
     CancelRun,
 }
 
@@ -81,6 +83,18 @@ pub const COMMANDS: &[Command] = &[
         title: "Export encrypted selection",
         hint: "Save the current resource as a .thandy file",
         keywords: "backup transfer age",
+    },
+    Command {
+        action: PaletteAction::ImportPostman,
+        title: "Import Postman JSON",
+        hint: "Bring in a Postman collection, environment or data dump",
+        keywords: "postman collection environment import migrate json",
+    },
+    Command {
+        action: PaletteAction::ExportPostman,
+        title: "Export Postman JSON",
+        hint: "Save the selected item as a Postman collection file",
+        keywords: "postman collection export share json",
     },
     Command {
         action: PaletteAction::CancelRun,

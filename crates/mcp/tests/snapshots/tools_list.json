@@ -1,0 +1,2874 @@
+[
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "workspace.list"
+    },
+    "description": "List API workspaces stored in Thandy.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "workspace.list",
+    "outputSchema": {
+      "description": "Structured result returned by workspace.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "workspace.get"
+    },
+    "description": "Get one workspace, including its collections and environments. Secret variable values are redacted.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "workspace.get",
+    "outputSchema": {
+      "description": "Structured result returned by workspace.get.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "collection.list"
+    },
+    "description": "List API collections with folder and request counts.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "collection.list",
+    "outputSchema": {
+      "description": "Structured result returned by collection.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "folder.list"
+    },
+    "description": "List folders and requests directly inside a collection or folder.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "parent_folder_id": {
+          "type": "string"
+        },
+        "recursive": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "collection_id"
+      ],
+      "type": "object"
+    },
+    "name": "folder.list",
+    "outputSchema": {
+      "description": "Structured result returned by folder.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "request.list"
+    },
+    "description": "Search requests by workspace, collection, folder, method or text.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "request.list",
+    "outputSchema": {
+      "description": "Structured result returned by request.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "request.get"
+    },
+    "description": "Get one request with its scope path. Secret values are redacted.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "name": "request.get",
+    "outputSchema": {
+      "description": "Structured result returned by request.get.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "variable.list"
+    },
+    "description": "List variables grouped by workspace, environment, collection, folder and request scope. Secret values are redacted.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "variable.list",
+    "outputSchema": {
+      "description": "Structured result returned by variable.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "variable.resolve"
+    },
+    "description": "Resolve effective variables with Thandy's precedence rules. Secret values are redacted.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "folder_path": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          },
+          "type": "object"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "variable.resolve",
+    "outputSchema": {
+      "description": "Structured result returned by variable.resolve.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "history.list"
+    },
+    "description": "List recent execution history with redaction.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "history.list",
+    "outputSchema": {
+      "description": "Structured result returned by history.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "execution.list"
+    },
+    "description": "List recent executions (alias of history.list).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "execution.list",
+    "outputSchema": {
+      "description": "Structured result returned by execution.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "history.get"
+    },
+    "description": "Inspect one execution record.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "execution_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "execution_id"
+      ],
+      "type": "object"
+    },
+    "name": "history.get",
+    "outputSchema": {
+      "description": "Structured result returned by history.get.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "execution.get"
+    },
+    "description": "Inspect one execution record (alias of history.get).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "execution_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "execution_id"
+      ],
+      "type": "object"
+    },
+    "name": "execution.get",
+    "outputSchema": {
+      "description": "Structured result returned by execution.get.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "shortcut.list"
+    },
+    "description": "List shortcuts and their provider configuration with secrets redacted.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "shortcut.list",
+    "outputSchema": {
+      "description": "Structured result returned by shortcut.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "webhook.list"
+    },
+    "description": "List webhook endpoints and optionally their received requests.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "include_requests": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "webhook.list",
+    "outputSchema": {
+      "description": "Structured result returned by webhook.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "settings.get"
+    },
+    "description": "Read safe application settings through a whitelist.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "settings.get",
+    "outputSchema": {
+      "description": "Structured result returned by settings.get.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "response.inspect"
+    },
+    "description": "Inspect an HTTP response using status, headers, size and an optional JSON pointer projection.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {},
+        "content_type": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "object"
+        },
+        "json_pointer": {
+          "type": "string"
+        },
+        "max_bytes": {
+          "maximum": 262144,
+          "minimum": 64,
+          "type": "integer"
+        },
+        "status": {
+          "maximum": 999,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "response.inspect",
+    "outputSchema": {
+      "description": "Structured result returned by response.inspect.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "read"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "secret.list"
+    },
+    "description": "List secret vault entry names. Values are never returned.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "secret.list",
+    "outputSchema": {
+      "description": "Structured result returned by secret.list.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "workspace.create"
+    },
+    "description": "Create an API workspace and make it active.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "workspace.create",
+    "outputSchema": {
+      "description": "Structured result returned by workspace.create.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "workspace.rename"
+    },
+    "description": "Rename an API workspace.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "workspace.rename",
+    "outputSchema": {
+      "description": "Structured result returned by workspace.rename.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "workspace.duplicate"
+    },
+    "description": "Duplicate a workspace with fresh entity IDs.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "workspace.duplicate",
+    "outputSchema": {
+      "description": "Structured result returned by workspace.duplicate.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "workspace.delete"
+    },
+    "description": "Delete a workspace. The last workspace cannot be removed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "name": "workspace.delete",
+    "outputSchema": {
+      "description": "Structured result returned by workspace.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "collection.create"
+    },
+    "description": "Create a collection in a workspace.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "collection.create",
+    "outputSchema": {
+      "description": "Structured result returned by collection.create.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "collection.rename"
+    },
+    "description": "Rename a collection.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "collection_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "collection.rename",
+    "outputSchema": {
+      "description": "Structured result returned by collection.rename.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "collection.duplicate"
+    },
+    "description": "Duplicate a collection into the same or another workspace.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "collection_id"
+      ],
+      "type": "object"
+    },
+    "name": "collection.duplicate",
+    "outputSchema": {
+      "description": "Structured result returned by collection.duplicate.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "collection.delete"
+    },
+    "description": "Recursively delete a collection and everything inside it.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "collection_id"
+      ],
+      "type": "object"
+    },
+    "name": "collection.delete",
+    "outputSchema": {
+      "description": "Structured result returned by collection.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "collection.move"
+    },
+    "description": "Move a collection to another workspace.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "collection_id",
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "name": "collection.move",
+    "outputSchema": {
+      "description": "Structured result returned by collection.move.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "collection.reorder"
+    },
+    "description": "Move a collection to another position inside its workspace.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "index": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "collection_id",
+        "index"
+      ],
+      "type": "object"
+    },
+    "name": "collection.reorder",
+    "outputSchema": {
+      "description": "Structured result returned by collection.reorder.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "folder.create"
+    },
+    "description": "Create a folder inside a collection or another folder.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "parent_folder_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "collection_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "folder.create",
+    "outputSchema": {
+      "description": "Structured result returned by folder.create.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "folder.rename"
+    },
+    "description": "Rename a folder.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "folder_id": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "folder_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "folder.rename",
+    "outputSchema": {
+      "description": "Structured result returned by folder.rename.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "folder.duplicate"
+    },
+    "description": "Duplicate a folder and its contents.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "folder_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "folder_id"
+      ],
+      "type": "object"
+    },
+    "name": "folder.duplicate",
+    "outputSchema": {
+      "description": "Structured result returned by folder.duplicate.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "folder.delete"
+    },
+    "description": "Recursively delete a folder and everything inside it.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "folder_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "folder_id"
+      ],
+      "type": "object"
+    },
+    "name": "folder.delete",
+    "outputSchema": {
+      "description": "Structured result returned by folder.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "folder.move"
+    },
+    "description": "Move a folder into another collection or folder.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "parent_folder_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "folder_id",
+        "collection_id"
+      ],
+      "type": "object"
+    },
+    "name": "folder.move",
+    "outputSchema": {
+      "description": "Structured result returned by folder.move.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "folder.reorder"
+    },
+    "description": "Move a folder to another position inside its parent.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "folder_id": {
+          "type": "string"
+        },
+        "index": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "folder_id",
+        "index"
+      ],
+      "type": "object"
+    },
+    "name": "folder.reorder",
+    "outputSchema": {
+      "description": "Structured result returned by folder.reorder.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "request.create"
+    },
+    "description": "Create an API request inside a collection or folder.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "auth": {
+          "type": "object"
+        },
+        "body": {
+          "type": "object"
+        },
+        "collection_id": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "follow_redirects": {
+          "type": "boolean"
+        },
+        "headers": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "json_pointer": {
+          "type": "string"
+        },
+        "max_response_bytes": {
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "query": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "response_kind": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        },
+        "variables": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "collection_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "request.create",
+    "outputSchema": {
+      "description": "Structured result returned by request.create.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "request.update"
+    },
+    "description": "Patch fields of an API request.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "auth": {
+          "type": "object"
+        },
+        "body": {
+          "type": "object"
+        },
+        "description": {
+          "type": "string"
+        },
+        "follow_redirects": {
+          "type": "boolean"
+        },
+        "headers": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "json_pointer": {
+          "type": "string"
+        },
+        "max_response_bytes": {
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        },
+        "query": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "response_kind": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        },
+        "variables": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "name": "request.update",
+    "outputSchema": {
+      "description": "Structured result returned by request.update.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "request.duplicate"
+    },
+    "description": "Duplicate a request, optionally into another collection or folder.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "name": "request.duplicate",
+    "outputSchema": {
+      "description": "Structured result returned by request.duplicate.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "request.delete"
+    },
+    "description": "Delete an API request.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "name": "request.delete",
+    "outputSchema": {
+      "description": "Structured result returned by request.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "request.move"
+    },
+    "description": "Move a request into another collection or folder.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "collection_id"
+      ],
+      "type": "object"
+    },
+    "name": "request.move",
+    "outputSchema": {
+      "description": "Structured result returned by request.move.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "request.reorder"
+    },
+    "description": "Move a request to another position inside its parent.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "index"
+      ],
+      "type": "object"
+    },
+    "name": "request.reorder",
+    "outputSchema": {
+      "description": "Structured result returned by request.reorder.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "environment.create"
+    },
+    "description": "Create an environment in a workspace.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "environment.create",
+    "outputSchema": {
+      "description": "Structured result returned by environment.create.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "environment.rename"
+    },
+    "description": "Rename an environment.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "environment_id": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "environment.rename",
+    "outputSchema": {
+      "description": "Structured result returned by environment.rename.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "environment.delete"
+    },
+    "description": "Delete an environment.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "environment_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment_id"
+      ],
+      "type": "object"
+    },
+    "name": "environment.delete",
+    "outputSchema": {
+      "description": "Structured result returned by environment.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "environment.select"
+    },
+    "description": "Select the active environment for a workspace, or clear it.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "environment_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "environment.select",
+    "outputSchema": {
+      "description": "Structured result returned by environment.select.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "variable.set"
+    },
+    "description": "Create or update a variable in a workspace, environment, collection, folder or request scope.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "environment_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "text",
+            "select"
+          ],
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "create",
+            "update"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "workspace",
+            "global",
+            "environment",
+            "collection",
+            "folder",
+            "request"
+          ],
+          "type": "string"
+        },
+        "secret": {
+          "type": "boolean"
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "name": "variable.set",
+    "outputSchema": {
+      "description": "Structured result returned by variable.set.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "variable.delete"
+    },
+    "description": "Delete a variable by name or ID from a variable scope.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "environment_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "workspace",
+            "global",
+            "environment",
+            "collection",
+            "folder",
+            "request",
+            "vault",
+            "secret"
+          ],
+          "type": "string"
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "variable.delete",
+    "outputSchema": {
+      "description": "Structured result returned by variable.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "history.clear"
+    },
+    "description": "Clear execution history.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "history.clear",
+    "outputSchema": {
+      "description": "Structured result returned by history.clear.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "execute"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+      "title": "history.replay"
+    },
+    "description": "Replay a previous execution using its originating shortcut and current workspace data.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "execution_id": {
+          "type": "string"
+        },
+        "input_text": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "execution_id"
+      ],
+      "type": "object"
+    },
+    "name": "history.replay",
+    "outputSchema": {
+      "description": "Structured result returned by history.replay.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "shortcut.create"
+    },
+    "description": "Create a shortcut and optionally link it to an API request.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "object"
+        },
+        "body": {
+          "type": "object"
+        },
+        "category": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "execution": {
+          "type": "object"
+        },
+        "follow_redirects": {
+          "type": "boolean"
+        },
+        "headers": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "icon": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object"
+        },
+        "json_pointer": {
+          "type": "string"
+        },
+        "max_response_bytes": {
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "outputs": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "preprocessing": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "query": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "response": {
+          "type": "object"
+        },
+        "response_kind": {
+          "type": "string"
+        },
+        "snapshot": {
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "maximum": 600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "trigger": {
+          "type": "object"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "shortcut.create",
+    "outputSchema": {
+      "description": "Structured result returned by shortcut.create.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "shortcut.update"
+    },
+    "description": "Update a shortcut and optionally relink it to an API request.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "object"
+        },
+        "body": {
+          "type": "object"
+        },
+        "category": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "execution": {
+          "type": "object"
+        },
+        "follow_redirects": {
+          "type": "boolean"
+        },
+        "headers": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "icon": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object"
+        },
+        "json_pointer": {
+          "type": "string"
+        },
+        "max_response_bytes": {
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "outputs": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "preprocessing": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "query": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "response": {
+          "type": "object"
+        },
+        "response_kind": {
+          "type": "string"
+        },
+        "shortcut_id": {
+          "type": "string"
+        },
+        "snapshot": {
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "maximum": 600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "trigger": {
+          "type": "object"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "shortcut_id"
+      ],
+      "type": "object"
+    },
+    "name": "shortcut.update",
+    "outputSchema": {
+      "description": "Structured result returned by shortcut.update.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "shortcut.delete"
+    },
+    "description": "Delete a shortcut.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "shortcut_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "shortcut_id"
+      ],
+      "type": "object"
+    },
+    "name": "shortcut.delete",
+    "outputSchema": {
+      "description": "Structured result returned by shortcut.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "execute"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+      "title": "shortcut.run"
+    },
+    "description": "Execute a shortcut with the normal preprocessing, HTTP, response and output pipeline.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "input_text": {
+          "type": "string"
+        },
+        "shortcut_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "shortcut_id"
+      ],
+      "type": "object"
+    },
+    "name": "shortcut.run",
+    "outputSchema": {
+      "description": "Structured result returned by shortcut.run.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "webhooks"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "webhook.create"
+    },
+    "description": "Create a webhook endpoint with a configurable response.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_hours": {
+          "maximum": 168,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "response_body": {
+          "type": "string"
+        },
+        "response_content_type": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "response_status": {
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "webhook.create",
+    "outputSchema": {
+      "description": "Structured result returned by webhook.create.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "webhooks"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "webhook.update"
+    },
+    "description": "Update a webhook endpoint.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_hours": {
+          "maximum": 168,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "response_body": {
+          "type": "string"
+        },
+        "response_content_type": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "response_status": {
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+        },
+        "webhook_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "webhook_id"
+      ],
+      "type": "object"
+    },
+    "name": "webhook.update",
+    "outputSchema": {
+      "description": "Structured result returned by webhook.update.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "webhooks"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "webhook.delete"
+    },
+    "description": "Delete a webhook endpoint and its received requests.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "webhook_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "webhook_id"
+      ],
+      "type": "object"
+    },
+    "name": "webhook.delete",
+    "outputSchema": {
+      "description": "Structured result returned by webhook.delete.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "webhooks"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "webhook.start"
+    },
+    "description": "Start a webhook endpoint for a bounded number of hours.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_hours": {
+          "maximum": 168,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "webhook_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "webhook_id"
+      ],
+      "type": "object"
+    },
+    "name": "webhook.start",
+    "outputSchema": {
+      "description": "Structured result returned by webhook.start.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "webhooks"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "webhook.stop"
+    },
+    "description": "Stop a webhook endpoint.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "webhook_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "webhook_id"
+      ],
+      "type": "object"
+    },
+    "name": "webhook.stop",
+    "outputSchema": {
+      "description": "Structured result returned by webhook.stop.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "export"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "export.workspace"
+    },
+    "description": "Export a workspace into an encrypted .thandy package.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "passphrase": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "passphrase"
+      ],
+      "type": "object"
+    },
+    "name": "export.workspace",
+    "outputSchema": {
+      "description": "Structured result returned by export.workspace.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "export"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "export.collection"
+    },
+    "description": "Export a collection into an encrypted .thandy package.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "passphrase": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "collection_id",
+        "passphrase"
+      ],
+      "type": "object"
+    },
+    "name": "export.collection",
+    "outputSchema": {
+      "description": "Structured result returned by export.collection.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "export"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "export.shortcuts"
+    },
+    "description": "Export all shortcuts into an encrypted .thandy package.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "passphrase": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "passphrase"
+      ],
+      "type": "object"
+    },
+    "name": "export.shortcuts",
+    "outputSchema": {
+      "description": "Structured result returned by export.shortcuts.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "export",
+        "write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "import.package"
+    },
+    "description": "Decrypt and import a .thandy package. Imported IDs are regenerated.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "collection_id": {
+          "type": "string"
+        },
+        "folder_id": {
+          "type": "string"
+        },
+        "package_base64": {
+          "type": "string"
+        },
+        "passphrase": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "passphrase",
+        "package_base64"
+      ],
+      "type": "object"
+    },
+    "name": "import.package",
+    "outputSchema": {
+      "description": "Structured result returned by import.package.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "execute"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true,
+      "title": "request.prepare"
+    },
+    "description": "Render a request with effective variables and return the HTTP action that would be sent.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "input_text": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "name": "request.prepare",
+    "outputSchema": {
+      "description": "Structured result returned by request.prepare.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "execute"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false,
+      "title": "request.send"
+    },
+    "description": "Send a request using the normal preprocessing, auth, timeout, cancellation and response pipeline.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "input_text": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "name": "request.send",
+    "outputSchema": {
+      "description": "Structured result returned by request.send.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "secrets:write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "secret.set"
+    },
+    "description": "Store a write-only secret in the encrypted vault.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "value": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "name": "secret.set",
+    "outputSchema": {
+      "description": "Structured result returned by secret.set.",
+      "type": "object"
+    }
+  },
+  {
+    "_meta": {
+      "thandy/scopes": [
+        "secrets:write"
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "secret.delete"
+    },
+    "description": "Delete a secret from the encrypted vault.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "secret.delete",
+    "outputSchema": {
+      "description": "Structured result returned by secret.delete.",
+      "type": "object"
+    }
+  }
+]

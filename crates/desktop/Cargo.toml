@@ -7,7 +7,8 @@ license.workspace = true
 
 [dependencies]
 axum = "0.8.9"
-arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control", "image-data"] }
+base64 = "0.22"
 ashpd = { version = "0.11.1", default-features = false }
 auto-launch = "0.6.0"
 directories = "6.0"
