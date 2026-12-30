@@ -120,25 +120,36 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
     let mut explicit_mode: Option<Mode> = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "-h" | "--help" => return Ok(Options { mode: Mode::Help, ..options }),
+            "-h" | "--help" => {
+                return Ok(Options {
+                    mode: Mode::Help,
+                    ..options
+                });
+            }
             "--stdio" => {
                 if explicit_mode.is_some() {
-                    return Err("choose only one transport (--stdio, --http or --unix-socket)".to_owned());
+                    return Err(
+                        "choose only one transport (--stdio, --http or --unix-socket)".to_owned(),
+                    );
                 }
                 explicit_mode = Some(Mode::Stdio);
             }
             "--http" => {
                 if explicit_mode.is_some() {
-                    return Err("choose only one transport (--stdio, --http or --unix-socket)".to_owned());
+                    return Err(
+                        "choose only one transport (--stdio, --http or --unix-socket)".to_owned(),
+                    );
                 }
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--http requires an address such as 127.0.0.1:8787".to_owned())?;
+                let value = iter.next().ok_or_else(|| {
+                    "--http requires an address such as 127.0.0.1:8787".to_owned()
+                })?;
                 explicit_mode = Some(Mode::Http(value));
             }
             "--unix-socket" => {
                 if explicit_mode.is_some() {
-                    return Err("choose only one transport (--stdio, --http or --unix-socket)".to_owned());
+                    return Err(
+                        "choose only one transport (--stdio, --http or --unix-socket)".to_owned(),
+                    );
                 }
                 let value = iter
                     .next()
@@ -256,9 +267,7 @@ fn resolve_http_address(input: &str) -> Result<SocketAddr, String> {
     let address = addresses
         .into_iter()
         .find(|address| address.ip().is_loopback())
-        .ok_or_else(|| {
-            format!("refusing to bind MCP HTTP to non-loopback address '{input}'")
-        })?;
+        .ok_or_else(|| format!("refusing to bind MCP HTTP to non-loopback address '{input}'"))?;
     Ok(address)
 }
 
@@ -323,7 +332,12 @@ fn main() -> ExitCode {
         println!("{}", usage());
         return ExitCode::SUCCESS;
     }
-    let data_dir = match options.data_dir.clone().map(Ok).unwrap_or_else(default_data_dir) {
+    let data_dir = match options
+        .data_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(default_data_dir)
+    {
         Ok(path) => path,
         Err(error) => {
             eprintln!("thandy-mcp: {error}");
@@ -431,7 +445,13 @@ fn main() -> ExitCode {
                 let _ = tokio::signal::ctrl_c().await;
                 signal_shutdown.cancel();
             });
-            runtime.block_on(run_unix(service, session_id, path.clone(), config, shutdown))
+            runtime.block_on(run_unix(
+                service,
+                session_id,
+                path.clone(),
+                config,
+                shutdown,
+            ))
         }
         _ => unreachable!(),
     };

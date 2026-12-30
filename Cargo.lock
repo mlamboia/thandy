@@ -5305,6 +5305,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "zbus",
 ]
 
 [[package]]

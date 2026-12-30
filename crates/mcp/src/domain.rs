@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use thandy_api_workbench::{ApiCollection, ApiFolder, ApiRequest, ApiWorkspace, CollectionEntry, ExportContent};
+use thandy_api_workbench::{
+    ApiCollection, ApiFolder, ApiRequest, ApiWorkspace, CollectionEntry, ExportContent,
+};
 use thandy_storage::Storage;
 use uuid::Uuid;
 
@@ -170,7 +172,11 @@ impl WorkspaceState {
             Some(id) => id,
             None => self.active_id,
         };
-        if !self.workspaces.iter().any(|workspace| workspace.id == resolved) {
+        if !self
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == resolved)
+        {
             return Err(format!("workspace {resolved} was not found"));
         }
         self.workspaces
@@ -215,7 +221,9 @@ impl WorkspaceState {
 fn find_request_in_entries(entries: &[CollectionEntry], request_id: Uuid) -> Option<Vec<Uuid>> {
     for entry in entries {
         match entry {
-            CollectionEntry::Request(request) if request.id == request_id => return Some(Vec::new()),
+            CollectionEntry::Request(request) if request.id == request_id => {
+                return Some(Vec::new());
+            }
             CollectionEntry::Request(_) => {}
             CollectionEntry::Folder(folder) => {
                 if let Some(mut path) = find_request_in_entries(&folder.entries, request_id) {
@@ -243,10 +251,7 @@ fn find_folder_in_entries(entries: &[CollectionEntry], folder_id: Uuid) -> Optio
     None
 }
 
-pub fn find_folder_parent(
-    entries: &[CollectionEntry],
-    folder_id: Uuid,
-) -> Option<Vec<Uuid>> {
+pub fn find_folder_parent(entries: &[CollectionEntry], folder_id: Uuid) -> Option<Vec<Uuid>> {
     find_folder_in_entries(entries, folder_id)
 }
 
@@ -419,9 +424,9 @@ pub fn import_content_into_state(
             let sibling_names = collection
                 .entries
                 .iter()
-                .filter_map(|entry| match entry {
-                    CollectionEntry::Folder(folder) => Some(folder.name.clone()),
-                    CollectionEntry::Request(request) => Some(request.name.clone()),
+                .map(|entry| match entry {
+                    CollectionEntry::Folder(folder) => folder.name.clone(),
+                    CollectionEntry::Request(request) => request.name.clone(),
                 })
                 .collect::<Vec<_>>();
             folder.name = unique_name(&folder.name, sibling_names.iter());

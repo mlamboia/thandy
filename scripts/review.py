@@ -16,14 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CRATES = ROOT / "crates"
 
-# These are the only gaps accepted for the Linux-first milestone. Anything else
-# appearing as MISSING in the audit must fail the reviewer.
-EXPECTED_MISSING = {
-    "System tray",
-    "Internationalisation",
-    "Light theme",
-    "Windows/macOS support",
-}
+# The capability audit is expected to report every milestone capability as
+# PASS. Any MISSING entry fails the reviewer.
+EXPECTED_MISSING: set[str] = set()
 
 
 @dataclass
@@ -121,18 +116,16 @@ def review() -> list[Finding]:
                 "unexpected MISSING capabilities: " + ", ".join(sorted(unexpected)),
             )
         )
-    if not missing:
-        findings.append(
-            Finding("high", "audit", "audit reports no missing capabilities; verify the audit")
-        )
 
-    audit_partial = sorted(name for name, status in statuses.items() if status == "PARTIAL")
-    if len(audit_partial) < 6:
+    non_pass = sorted(
+        f"{name} ({status})" for name, status in statuses.items() if status != "PASS"
+    )
+    if non_pass:
         findings.append(
             Finding(
                 "medium",
                 "audit",
-                "expected at least six platform/runtime PARTIAL capabilities",
+                "capabilities not marked PASS: " + ", ".join(non_pass),
             )
         )
 

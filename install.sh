@@ -18,6 +18,10 @@ SOURCE_DIR="${THANDY_SOURCE:-}"
 PREFIX="${PREFIX:-}"
 BUILD_DIR="${THANDY_BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/thandy/install-build}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_DIR/target}"
+BUILD_STATE="$BUILD_DIR/state"
+BUILD_STAMP="$BUILD_STATE/build.env"
+ARTIFACT_DIR="$BUILD_DIR/artifacts"
+STABLE_SOURCE="$BUILD_DIR/source"
 INSTALL_DEPS=0
 ALLOW_RUSTUP=1
 KEEP_BUILD=0
@@ -81,6 +85,214 @@ APPS_DIR="$SHARE_DIR/applications"
 ICON_DIR="$SHARE_DIR/icons/hicolor/256x256/apps"
 DOC_DIR="$SHARE_DIR/doc/thandy"
 
+hash_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    else
+        cksum | awk '{print $1 "-" $2}'
+    fi
+}
+
+hash_file() {
+    hash_stdin <"$1"
+}
+
+stamp_get() {
+    local file="$1" key="$2"
+    [[ -f "$file" ]] || return 0
+    sed -n "s/^${key}=//p" "$file" | head -n1
+}
+
+install_state_file() {
+    printf '%s/installed-%s.state\n' "$BUILD_STATE" \
+        "$(printf '%s' "$PREFIX" | hash_stdin)"
+}
+
+source_tree_digest() {
+    local root="$1" file
+    (
+        cd "$root" || exit 1
+        while IFS= read -r -d '' file; do
+            printf '%s\0' "$file"
+            hash_file "$file"
+            printf '\0'
+        done < <(
+            find . -type f \
+                ! -path './.git/*' \
+                ! -path './target/*' \
+                ! -path './dist/*' \
+                ! -path './scripts/__pycache__/*' \
+                ! -name '*.pyc' \
+                -print0 | LC_ALL=C sort -z
+        )
+    ) | hash_stdin
+}
+
+sync_source_tree() {
+    local from="$1" to="$2" rel
+    mkdir -p "$to"
+    while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        if [[ ! -f "$to/$rel" ]] || ! cmp -s "$from/$rel" "$to/$rel"; then
+            mkdir -p "$to/$(dirname "$rel")"
+            cp -p "$from/$rel" "$to/$rel"
+        fi
+    done < <(cd "$from" && find . -type f ! -path './.git/*' ! -path './target/*' -print0)
+    while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        if [[ ! -f "$from/$rel" ]]; then
+            rm -f "$to/$rel"
+        fi
+    done < <(cd "$to" && find . -type f -print0)
+    find "$to" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+}
+
+installed_is_current() {
+    local expected_commit="${1:-}" expected_digest="${2:-}"
+    local state entry name key path expected actual
+    state="$(install_state_file)"
+    [[ -f "$state" ]] || return 1
+    if [[ -z "$expected_commit$expected_digest" ]]; then
+        return 1
+    fi
+    if [[ -n "$expected_commit" ]]; then
+        [[ "$(stamp_get "$state" commit)" == "$expected_commit" ]] || return 1
+    fi
+    if [[ -n "$expected_digest" ]]; then
+        [[ "$(stamp_get "$state" source_digest)" == "$expected_digest" ]] || return 1
+    fi
+    for entry in "thandy-desktop:desktop_sha256" "thandy-ctl:ctl_sha256" "thandy-mcp:mcp_sha256"; do
+        name="${entry%%:*}"
+        key="${entry##*:}"
+        path="$BIN_DIR/$name"
+        [[ -x "$path" ]] || return 1
+        expected="$(stamp_get "$state" "$key")"
+        [[ -n "$expected" ]] || return 1
+        actual="$(hash_file "$path")"
+        [[ "$actual" == "$expected" ]] || return 1
+    done
+    if [[ "$SKIP_DESKTOP" -eq 0 ]]; then
+        [[ -f "$APPS_DIR/thandy.desktop" ]] || return 1
+    fi
+    return 0
+}
+
+built_artifacts_are_valid() {
+    local entry name key path expected actual
+    [[ "$(stamp_get "$BUILD_STAMP" format)" == "1" ]] || return 1
+    for entry in "thandy-desktop:desktop_sha256" "thandy-ctl:ctl_sha256" "thandy-mcp:mcp_sha256"; do
+        name="${entry%%:*}"
+        key="${entry##*:}"
+        path="$ARTIFACT_DIR/$name"
+        [[ -f "$path" && -x "$path" ]] || return 1
+        expected="$(stamp_get "$BUILD_STAMP" "$key")"
+        [[ -n "$expected" ]] || return 1
+        actual="$(hash_file "$path")"
+        [[ "$actual" == "$expected" ]] || return 1
+    done
+    return 0
+}
+
+build_cache_matches_commit() {
+    local commit="$1"
+    [[ -n "$commit" ]] || return 1
+    [[ "$(stamp_get "$BUILD_STAMP" repo)" == "$REPO" ]] || return 1
+    [[ "$(stamp_get "$BUILD_STAMP" commit)" == "$commit" ]] || return 1
+    built_artifacts_are_valid
+}
+
+build_cache_matches_digest() {
+    local digest="$1"
+    [[ -n "$digest" ]] || return 1
+    [[ "$(stamp_get "$BUILD_STAMP" source_digest)" == "$digest" ]] || return 1
+    built_artifacts_are_valid
+}
+
+save_build_artifacts() {
+    local desktop_bin="$1" ctl_bin="$2" mcp_bin="$3"
+    local source_digest="$4" commit="$5" version="$6"
+    local stage tmp_stamp desktop_sha ctl_sha mcp_sha
+    mkdir -p "$BUILD_DIR" "$BUILD_STATE"
+    stage="$(mktemp -d "$BUILD_DIR/.artifacts.XXXXXX")"
+    ARTIFACT_STAGE="$stage"
+    install -m755 "$desktop_bin" "$stage/thandy-desktop"
+    install -m755 "$ctl_bin" "$stage/thandy-ctl"
+    install -m755 "$mcp_bin" "$stage/thandy-mcp"
+    if [[ -f "$SOURCE_DIR/assets/icons/thandy-icon-256.png" ]]; then
+        install -m644 "$SOURCE_DIR/assets/icons/thandy-icon-256.png" "$stage/thandy-icon-256.png"
+    fi
+    if [[ -f "$SOURCE_DIR/LICENSE" ]]; then
+        install -m644 "$SOURCE_DIR/LICENSE" "$stage/LICENSE"
+    fi
+    if [[ -f "$SOURCE_DIR/README.md" ]]; then
+        install -m644 "$SOURCE_DIR/README.md" "$stage/README.md"
+    fi
+    desktop_sha="$(hash_file "$stage/thandy-desktop")"
+    ctl_sha="$(hash_file "$stage/thandy-ctl")"
+    mcp_sha="$(hash_file "$stage/thandy-mcp")"
+    tmp_stamp="$BUILD_STAMP.tmp.$$"
+    {
+        printf 'format=1\n'
+        printf 'repo=%s\n' "$REPO"
+        printf 'commit=%s\n' "$commit"
+        printf 'source_digest=%s\n' "$source_digest"
+        printf 'version=%s\n' "$version"
+        printf 'desktop_sha256=%s\n' "$desktop_sha"
+        printf 'ctl_sha256=%s\n' "$ctl_sha"
+        printf 'mcp_sha256=%s\n' "$mcp_sha"
+    } >"$tmp_stamp"
+    rm -rf "$ARTIFACT_DIR"
+    mv "$stage" "$ARTIFACT_DIR"
+    ARTIFACT_STAGE=""
+    mv -f "$tmp_stamp" "$BUILD_STAMP"
+}
+
+write_install_state() {
+    local version="$1" commit="$2" source_digest="$3"
+    local state tmp desktop_sha ctl_sha mcp_sha
+    state="$(install_state_file)"
+    mkdir -p "$BUILD_STATE"
+    desktop_sha="$(hash_file "$BIN_DIR/thandy-desktop")"
+    ctl_sha="$(hash_file "$BIN_DIR/thandy-ctl")"
+    mcp_sha="$(hash_file "$BIN_DIR/thandy-mcp")"
+    tmp="$state.tmp.$$"
+    {
+        printf 'format=1\n'
+        printf 'version=%s\n' "$version"
+        printf 'commit=%s\n' "$commit"
+        printf 'source_digest=%s\n' "$source_digest"
+        printf 'desktop_sha256=%s\n' "$desktop_sha"
+        printf 'ctl_sha256=%s\n' "$ctl_sha"
+        printf 'mcp_sha256=%s\n' "$mcp_sha"
+    } >"$tmp"
+    mv -f "$tmp" "$state"
+}
+
+resolve_remote_commit() {
+    command -v git >/dev/null 2>&1 || return 0
+    local output sha ref head_sha="" tag_sha="" peeled_sha=""
+    output="$(GIT_TERMINAL_PROMPT=0 git ls-remote \
+        "https://github.com/$REPO.git" \
+        "refs/heads/$REF" "refs/tags/$REF" "refs/tags/$REF^{}" 2>/dev/null)" || return 0
+    while IFS=$'\t' read -r sha ref; do
+        [[ -n "$sha" ]] || continue
+        case "$ref" in
+            "refs/heads/$REF") head_sha="$sha" ;;
+            "refs/tags/$REF^{}") peeled_sha="$sha" ;;
+            "refs/tags/$REF") tag_sha="$sha" ;;
+        esac
+    done <<<"$output"
+    if [[ -n "$head_sha" ]]; then
+        printf '%s\n' "$head_sha"
+    elif [[ -n "$peeled_sha" ]]; then
+        printf '%s\n' "$peeled_sha"
+    elif [[ -n "$tag_sha" ]]; then
+        printf '%s\n' "$tag_sha"
+    fi
+}
+
 desktop_quote() {
     local value="$1"
     value="${value//\\/\\\\}"
@@ -91,12 +303,13 @@ desktop_quote() {
 
 uninstall() {
     say "Removing Thandy from $PREFIX"
-    rm -f "$BIN_DIR/thandy-desktop" "$BIN_DIR/thandy-ctl"
+    rm -f "$BIN_DIR/thandy-desktop" "$BIN_DIR/thandy-ctl" "$BIN_DIR/thandy-mcp"
     rm -f "$APPS_DIR/thandy.desktop" "$APPS_DIR/thandy-toggle.desktop" \
         "$APPS_DIR/thandy-history.desktop" "$APPS_DIR/thandy-favorite.desktop"
     find "$APPS_DIR" -maxdepth 1 -name 'thandy-action-*.desktop' -delete 2>/dev/null || true
     rm -f "$ICON_DIR/thandy.png"
     rm -rf "$DOC_DIR"
+    rm -f "$(install_state_file)"
     rmdir "$ICON_DIR" "$APPS_DIR" 2>/dev/null || true
     say "Binaries and desktop integration removed. Workspace data was left untouched."
     exit 0
@@ -253,21 +466,15 @@ EOF
     fi
 }
 
-if ! command -v cargo >/dev/null 2>&1; then
-    if [[ -f "$HOME/.cargo/env" ]]; then
-        # shellcheck disable=SC1091
-        source "$HOME/.cargo/env"
-    fi
-fi
-command -v cargo >/dev/null 2>&1 || install_rust
-
-check_build_dependencies
-
 TEMP_SOURCE=""
 STAGED_BIN=""
+ARTIFACT_STAGE=""
 cleanup() {
     if [[ -n "$STAGED_BIN" ]]; then
         rm -rf -- "$STAGED_BIN"
+    fi
+    if [[ -n "$ARTIFACT_STAGE" ]]; then
+        rm -rf -- "$ARTIFACT_STAGE"
     fi
     if [[ -n "$TEMP_SOURCE" && "$KEEP_BUILD" -eq 0 ]]; then
         rm -rf "$TEMP_SOURCE"
@@ -285,59 +492,130 @@ if [[ -z "$SOURCE_DIR" ]]; then
     fi
 fi
 
+SOURCE_DIGEST=""
+SOURCE_COMMIT=""
+DOWNLOADED_SOURCE=""
+SYNC_FROM=""
+CACHED_BUILD=0
+
 if [[ -n "$SOURCE_DIR" ]]; then
     SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd)"
     [[ -f "$SOURCE_DIR/Cargo.toml" ]] || die "no Cargo.toml in $SOURCE_DIR"
-    say "Building from local source: $SOURCE_DIR"
+    SOURCE_DIGEST="$(source_tree_digest "$SOURCE_DIR")"
+    if installed_is_current "" "$SOURCE_DIGEST"; then
+        installed_version="$(stamp_get "$(install_state_file)" version)"
+        say "Thandy ${installed_version:+$installed_version }is already installed and up to date at $PREFIX"
+        exit 0
+    fi
+    if build_cache_matches_digest "$SOURCE_DIGEST"; then
+        CACHED_BUILD=1
+        say "Reusing cached release build for unchanged source"
+    else
+        say "Building from local source: $SOURCE_DIR"
+    fi
 else
-    TEMP_SOURCE="$(mktemp -d "${TMPDIR:-/tmp}/thandy-install.XXXXXX")"
-    archive="$TEMP_SOURCE/source.tar.gz"
-    say "Downloading $REPO at $REF"
-    downloaded=0
-    for url in \
-        "https://codeload.github.com/$REPO/tar.gz/refs/heads/$REF" \
-        "https://codeload.github.com/$REPO/tar.gz/refs/tags/$REF" \
-        "https://codeload.github.com/$REPO/tar.gz/$REF"; do
-        if download "$url" "$archive" 2>/dev/null && tar -tzf "$archive" >/dev/null 2>&1; then
-            downloaded=1
-            break
-        fi
-    done
-    [[ "$downloaded" -eq 1 ]] || die "could not download $REPO at ref $REF"
-    tar -xzf "$archive" -C "$TEMP_SOURCE"
-    SOURCE_DIR="$(find "$TEMP_SOURCE" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-    [[ -n "$SOURCE_DIR" ]] || die "downloaded archive did not contain a source directory"
-    say "Source ready at $SOURCE_DIR"
-fi
-
-REQUIRED_RUST="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' "$SOURCE_DIR/Cargo.toml" | head -n1)"
-CARGO_TOOLCHAIN=()
-if [[ -n "$REQUIRED_RUST" ]]; then
-    CURRENT_RUST="$(rustc --version | awk '{print $2}')"
-    if [[ "$(printf '%s\n%s\n' "$REQUIRED_RUST" "$CURRENT_RUST" | sort -V | head -n1)" != "$REQUIRED_RUST" ]]; then
-        if command -v rustup >/dev/null 2>&1; then
-            say "Installing Rust $REQUIRED_RUST (current: $CURRENT_RUST)"
-            rustup toolchain install "$REQUIRED_RUST" --profile minimal
-            CARGO_TOOLCHAIN=("+$REQUIRED_RUST")
+    SOURCE_COMMIT="$(resolve_remote_commit || true)"
+    if [[ -n "$SOURCE_COMMIT" ]] && installed_is_current "$SOURCE_COMMIT" ""; then
+        installed_version="$(stamp_get "$(install_state_file)" version)"
+        say "Thandy ${installed_version:+$installed_version }is already installed and up to date at $PREFIX"
+        exit 0
+    fi
+    if [[ -n "$SOURCE_COMMIT" ]] && build_cache_matches_commit "$SOURCE_COMMIT"; then
+        CACHED_BUILD=1
+        say "Reusing cached release build for $REF ($SOURCE_COMMIT)"
+    else
+        TEMP_SOURCE="$(mktemp -d "${TMPDIR:-/tmp}/thandy-install.XXXXXX")"
+        archive="$TEMP_SOURCE/source.tar.gz"
+        say "Downloading $REPO at $REF"
+        downloaded=0
+        for url in \
+            "https://codeload.github.com/$REPO/tar.gz/refs/heads/$REF" \
+            "https://codeload.github.com/$REPO/tar.gz/refs/tags/$REF" \
+            "https://codeload.github.com/$REPO/tar.gz/$REF"; do
+            if download "$url" "$archive" 2>/dev/null && tar -tzf "$archive" >/dev/null 2>&1; then
+                downloaded=1
+                break
+            fi
+        done
+        [[ "$downloaded" -eq 1 ]] || die "could not download $REPO at ref $REF"
+        extract_dir="$TEMP_SOURCE/extracted"
+        mkdir -p "$extract_dir"
+        tar -xzf "$archive" -C "$extract_dir"
+        DOWNLOADED_SOURCE="$(find "$extract_dir" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+        [[ -n "$DOWNLOADED_SOURCE" ]] || die "downloaded archive did not contain a source directory"
+        SOURCE_DIGEST="$(source_tree_digest "$DOWNLOADED_SOURCE")"
+        if build_cache_matches_digest "$SOURCE_DIGEST"; then
+            CACHED_BUILD=1
+            say "Reusing cached release build for unchanged source"
         else
-            die "Rust $REQUIRED_RUST or newer is required (found $CURRENT_RUST)"
+            SYNC_FROM="$DOWNLOADED_SOURCE"
+            say "Source ready at $STABLE_SOURCE"
         fi
     fi
 fi
 
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$SOURCE_DIR/Cargo.toml" | head -n1)"
-say "Building Thandy $VERSION in release mode"
-mkdir -p "$TARGET_DIR"
-(
-    cd "$SOURCE_DIR"
-    CARGO_TARGET_DIR="$TARGET_DIR" CARGO_TERM_COLOR=always \
-        cargo "${CARGO_TOOLCHAIN[@]}" build --release --locked -p thandy-desktop -p thandy-ctl
-)
+if [[ "$CACHED_BUILD" -eq 1 ]]; then
+    [[ -n "$SOURCE_DIGEST" ]] || SOURCE_DIGEST="$(stamp_get "$BUILD_STAMP" source_digest)"
+    if [[ -z "$SOURCE_DIR" && -z "$SOURCE_COMMIT" ]]; then
+        SOURCE_COMMIT="$(stamp_get "$BUILD_STAMP" commit)"
+    fi
+else
+    if ! command -v cargo >/dev/null 2>&1; then
+        if [[ -f "$HOME/.cargo/env" ]]; then
+            # shellcheck disable=SC1091
+            source "$HOME/.cargo/env"
+        fi
+    fi
+    command -v cargo >/dev/null 2>&1 || install_rust
+    check_build_dependencies
 
-DESKTOP_BIN="$TARGET_DIR/release/thandy-desktop"
-CTL_BIN="$TARGET_DIR/release/thandy-ctl"
-[[ -x "$DESKTOP_BIN" ]] || die "release build did not produce $DESKTOP_BIN"
-[[ -x "$CTL_BIN" ]] || die "release build did not produce $CTL_BIN"
+    if [[ -n "$SYNC_FROM" ]]; then
+        sync_source_tree "$SYNC_FROM" "$STABLE_SOURCE"
+        SOURCE_DIR="$STABLE_SOURCE"
+    fi
+
+    REQUIRED_RUST="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' "$SOURCE_DIR/Cargo.toml" | head -n1)"
+    CARGO_TOOLCHAIN=()
+    if [[ -n "$REQUIRED_RUST" ]]; then
+        CURRENT_RUST="$(rustc --version | awk '{print $2}')"
+        if [[ "$(printf '%s\n%s\n' "$REQUIRED_RUST" "$CURRENT_RUST" | sort -V | head -n1)" != "$REQUIRED_RUST" ]]; then
+            if command -v rustup >/dev/null 2>&1; then
+                say "Installing Rust $REQUIRED_RUST (current: $CURRENT_RUST)"
+                rustup toolchain install "$REQUIRED_RUST" --profile minimal
+                CARGO_TOOLCHAIN=("+$REQUIRED_RUST")
+            else
+                die "Rust $REQUIRED_RUST or newer is required (found $CURRENT_RUST)"
+            fi
+        fi
+    fi
+
+    VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$SOURCE_DIR/Cargo.toml" | head -n1)"
+    say "Building Thandy $VERSION in release mode"
+    mkdir -p "$TARGET_DIR"
+    (
+        cd "$SOURCE_DIR"
+        CARGO_TARGET_DIR="$TARGET_DIR" CARGO_TERM_COLOR=always \
+            cargo "${CARGO_TOOLCHAIN[@]}" build --release --locked -p thandy-desktop -p thandy-ctl -p thandy-mcp
+    )
+
+    DESKTOP_BIN="$TARGET_DIR/release/thandy-desktop"
+    CTL_BIN="$TARGET_DIR/release/thandy-ctl"
+    MCP_BIN="$TARGET_DIR/release/thandy-mcp"
+    [[ -x "$DESKTOP_BIN" ]] || die "release build did not produce $DESKTOP_BIN"
+    [[ -x "$CTL_BIN" ]] || die "release build did not produce $CTL_BIN"
+    [[ -x "$MCP_BIN" ]] || die "release build did not produce $MCP_BIN"
+
+    save_build_artifacts "$DESKTOP_BIN" "$CTL_BIN" "$MCP_BIN" \
+        "$SOURCE_DIGEST" "$SOURCE_COMMIT" "$VERSION"
+fi
+
+VERSION="$(stamp_get "$BUILD_STAMP" version)"
+DESKTOP_BIN="$ARTIFACT_DIR/thandy-desktop"
+CTL_BIN="$ARTIFACT_DIR/thandy-ctl"
+MCP_BIN="$ARTIFACT_DIR/thandy-mcp"
+[[ -x "$DESKTOP_BIN" ]] || die "cached build did not produce $DESKTOP_BIN"
+[[ -x "$CTL_BIN" ]] || die "cached build did not produce $CTL_BIN"
+[[ -x "$MCP_BIN" ]] || die "cached build did not produce $MCP_BIN"
 
 say "Installing to $PREFIX"
 install -d "$BIN_DIR"
@@ -348,19 +626,20 @@ flock -x 9
 STAGED_BIN="$(mktemp -d "$BIN_DIR/.thandy-install.XXXXXX")"
 install -m755 "$DESKTOP_BIN" "$STAGED_BIN/thandy-desktop"
 install -m755 "$CTL_BIN" "$STAGED_BIN/thandy-ctl"
+install -m755 "$MCP_BIN" "$STAGED_BIN/thandy-mcp"
 
 if [[ "$SKIP_DESKTOP" -eq 0 ]]; then
     install -d "$APPS_DIR" "$ICON_DIR" "$DOC_DIR"
-    if [[ -f "$SOURCE_DIR/assets/icons/thandy-icon-256.png" ]]; then
-        install -m644 "$SOURCE_DIR/assets/icons/thandy-icon-256.png" "$ICON_DIR/thandy.png"
+    if [[ -f "$ARTIFACT_DIR/thandy-icon-256.png" ]]; then
+        install -m644 "$ARTIFACT_DIR/thandy-icon-256.png" "$ICON_DIR/thandy.png"
     else
         warn "icon asset not found; the desktop entry will use the application icon name"
     fi
-    if [[ -f "$SOURCE_DIR/LICENSE" ]]; then
-        install -m644 "$SOURCE_DIR/LICENSE" "$DOC_DIR/LICENSE"
+    if [[ -f "$ARTIFACT_DIR/LICENSE" ]]; then
+        install -m644 "$ARTIFACT_DIR/LICENSE" "$DOC_DIR/LICENSE"
     fi
-    if [[ -f "$SOURCE_DIR/README.md" ]]; then
-        install -m644 "$SOURCE_DIR/README.md" "$DOC_DIR/README.md"
+    if [[ -f "$ARTIFACT_DIR/README.md" ]]; then
+        install -m644 "$ARTIFACT_DIR/README.md" "$DOC_DIR/README.md"
     fi
 
     exec_quoted="$(desktop_quote "$BIN_DIR/thandy-ctl")"
@@ -392,12 +671,15 @@ fi
 
 mv -fT -- "$STAGED_BIN/thandy-ctl" "$BIN_DIR/thandy-ctl"
 mv -fT -- "$STAGED_BIN/thandy-desktop" "$BIN_DIR/thandy-desktop"
+mv -fT -- "$STAGED_BIN/thandy-mcp" "$BIN_DIR/thandy-mcp"
 restart_replaced_desktop "$(cd "$BIN_DIR" && pwd -P)/thandy-desktop"
+write_install_state "$VERSION" "$SOURCE_COMMIT" "$SOURCE_DIGEST"
 
 printf '\n'
 say "Thandy $VERSION installed successfully"
 printf '  GUI:      %s\n' "$BIN_DIR/thandy-desktop"
 printf '  Hotkeys:  %s\n' "$BIN_DIR/thandy-ctl"
+printf '  MCP:      %s\n' "$BIN_DIR/thandy-mcp"
 printf '  Prefix:   %s\n' "$PREFIX"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;

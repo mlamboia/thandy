@@ -38,9 +38,7 @@ impl Scopes {
             return Ok(Self::all());
         }
         let mut scopes = Vec::new();
-        for raw in input.split(|character: char| {
-            character == ',' || character == ' ' || character == ';'
-        }) {
+        for raw in input.split([',', ' ', ';']) {
             let scope = raw.trim();
             if scope.is_empty() {
                 continue;
@@ -99,11 +97,7 @@ pub fn hash_token(token: &str) -> String {
 }
 
 pub fn generate_token() -> String {
-    format!(
-        "thm_{}{}",
-        Uuid::new_v4().simple(),
-        Uuid::new_v4().simple()
-    )
+    format!("thm_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 pub fn generate_session_id() -> String {
@@ -379,7 +373,12 @@ mod tests {
         assert_eq!(value["variables"][0]["value"], "[REDACTED]");
         assert_eq!(value["variables"][1]["value"], "example.com");
         assert_eq!(value["headers"][0]["value"], "[REDACTED]");
-        assert!(value["headers"][1]["value"].as_str().unwrap().contains("[REDACTED]"));
+        assert!(
+            value["headers"][1]["value"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
         assert_eq!(value["auth"]["token"], "[REDACTED]");
     }
 
@@ -389,7 +388,11 @@ mod tests {
         let mut vault = SecretVault::open(&directory).expect("open vault");
         vault.set("api_key", "very-secret").expect("set");
         let ciphertext = fs::read(directory.join("secrets.thandy")).expect("read");
-        assert!(!ciphertext.windows(b"very-secret".len()).any(|window| window == b"very-secret"));
+        assert!(
+            !ciphertext
+                .windows(b"very-secret".len())
+                .any(|window| window == b"very-secret")
+        );
         let reopened = SecretVault::open(&directory).expect("reopen");
         assert_eq!(reopened.get("api_key"), Some("very-secret"));
         let _ = fs::remove_dir_all(directory);

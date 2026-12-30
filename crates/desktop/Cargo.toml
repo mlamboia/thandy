@@ -9,7 +9,6 @@ license.workspace = true
 axum = "0.8.9"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control", "image-data"] }
 base64 = "0.22"
-ashpd = { version = "0.11.1", default-features = false }
 auto-launch = "0.6.0"
 directories = "6.0"
 global-hotkey = "0.8.0"
@@ -30,3 +29,7 @@ tokio-util = { version = "0.7.20", features = ["io-util"] }
 uuid.workspace = true
 url = "2.5"
 
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.11.1", default-features = false }
+zbus = "5.19"

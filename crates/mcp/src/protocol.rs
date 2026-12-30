@@ -196,13 +196,14 @@ mod tests {
 
     #[test]
     fn validates_envelopes_and_rejects_batches_and_bad_ids() {
-        let request = parse_message(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
-            .expect("valid request");
+        let request =
+            parse_message(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).expect("valid request");
         assert_eq!(request.method(), "ping");
         assert_eq!(request.id(), Some(&json!(1)));
 
-        let notification = parse_message(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-            .expect("valid notification");
+        let notification =
+            parse_message(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .expect("valid notification");
         assert!(notification.id().is_none());
 
         assert_eq!(
@@ -245,11 +246,11 @@ mod tests {
 
     #[test]
     fn content_length_header_parses_case_insensitively() {
-        assert_eq!(
-            parse_content_length("content-length: 42"),
-            Some(Ok(42))
-        );
+        assert_eq!(parse_content_length("content-length: 42"), Some(Ok(42)));
         assert!(parse_content_length("Content-Type: application/json").is_none());
-        assert!(matches!(parse_content_length("Content-Length: abc"), Some(Err(_))));
+        assert!(matches!(
+            parse_content_length("Content-Length: abc"),
+            Some(Err(_))
+        ));
     }
 }

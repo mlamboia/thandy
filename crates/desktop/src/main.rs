@@ -2,13 +2,21 @@ mod clipboard_monitor;
 mod curl_import;
 mod desktop_integration;
 mod hotkeys;
+mod i18n;
 mod ipc;
+mod keyring;
 mod outputs;
 mod palette;
+mod platform;
+mod preview;
 mod recorder;
 mod screenshot_editor;
+mod screenshot_portal;
 mod secret_vault;
 mod startup;
+mod theme;
+#[cfg_attr(not(target_os = "linux"), path = "tray_unsupported.rs")]
+mod tray;
 mod tunnel;
 mod webhook;
 
@@ -19,7 +27,7 @@ use std::{
     fs,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -57,6 +65,8 @@ const WORKSPACES_SETTING: &str = "api.workspaces";
 const ACTIVE_WORKSPACE_SETTING: &str = "api.active_workspace";
 const AUTOSTART_PROMPTED_SETTING: &str = "desktop.autostart_prompted";
 const CLIPBOARD_HISTORY_SETTING: &str = "clipboard.history";
+const THEME_SETTING: &str = "ui.theme";
+const LOCALE_SETTING: &str = "ui.locale";
 const CLIPBOARD_LIMIT_SETTING: &str = "clipboard.limit";
 const CLIPBOARD_PAUSED_SETTING: &str = "clipboard.paused";
 const CLIPBOARD_SKIP_SENSITIVE_SETTING: &str = "clipboard.skip_sensitive";
@@ -181,7 +191,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
                 if let Err(error) = desktop_integration::install_action_launcher(action.id)
                     .and_then(|_| {
-                        hotkeys::configure_gnome_action_shortcut(action.id, &action.name, hotkey)
+                        hotkeys::configure_action_shortcut(action.id, &action.name, hotkey)
                     })
                 {
                     eprintln!("Could not restore shortcut '{}': {error}", action.name);
@@ -190,6 +200,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
     {
         eprintln!("Could not start desktop integration worker: {error}");
+    }
+
+    // The StatusNotifierItem tray is optional: headless sessions and desktops
+    // without an AppIndicator host keep working, and the worker retries if a
+    // watcher appears later.
+    if let Err(error) = start_tray() {
+        eprintln!("System tray unavailable: {error}");
     }
 
     if let Some(command) = &initial_command {
@@ -215,10 +232,63 @@ fn main() -> Result<(), Box<dyn Error>> {
         App::view,
     )
     .title(App::window_title)
-    .theme(|_app: &App, _window| app_theme())
+    .theme(|app: &App, _window| app_theme(app.theme_mode))
     .subscription(App::subscription)
     .run()?;
     Ok(())
+}
+
+struct TrayBridge {
+    receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tray::TrayAction>>>,
+}
+
+static TRAY_BRIDGE: OnceLock<TrayBridge> = OnceLock::new();
+static TRAY_HANDLE: OnceLock<Mutex<Option<tray::TrayHandle>>> = OnceLock::new();
+
+fn start_tray() -> Result<(), String> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    TRAY_BRIDGE
+        .set(TrayBridge {
+            receiver: Mutex::new(Some(receiver)),
+        })
+        .map_err(|_| "The tray bridge has already been started.".to_owned())?;
+    let handle = tray::spawn(move |action| {
+        let _ = sender.send(action);
+    })?;
+    let _ = TRAY_HANDLE.set(Mutex::new(Some(handle)));
+    Ok(())
+}
+
+fn tray_stream() -> impl iced::futures::Stream<Item = tray::TrayAction> {
+    iced::stream::channel(8, async |mut output| {
+        let Some(bridge) = TRAY_BRIDGE.get() else {
+            return;
+        };
+        let mut receiver = {
+            let Ok(mut receiver) = bridge.receiver.lock() else {
+                return;
+            };
+            let Some(receiver) = receiver.take() else {
+                return;
+            };
+            receiver
+        };
+        while let Some(action) = receiver.recv().await {
+            if output.send(action).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn tray_action_command(action: tray::TrayAction) -> Option<ipc::Command> {
+    match action {
+        tray::TrayAction::ShowMain => Some(ipc::Command::ShowMainWindow),
+        tray::TrayAction::ToggleMain => Some(ipc::Command::ToggleMainWindow),
+        tray::TrayAction::ToggleClipboard => Some(ipc::Command::ToggleClipboardHistory),
+        tray::TrayAction::FavoriteClipboard => Some(ipc::Command::FavoriteClipboardHistory),
+        tray::TrayAction::Quit => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,6 +695,10 @@ struct ClipboardItem {
     image_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html: Option<String>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -647,16 +721,12 @@ impl ClipboardItem {
             image_width: None,
             image_height: None,
             image_sha256: None,
+            files: Vec::new(),
+            html: None,
         }
     }
 
-    fn image_item(
-        png: &[u8],
-        width: u32,
-        height: u32,
-        copied_at: u64,
-        favorite: bool,
-    ) -> Self {
+    fn image_item(png: &[u8], width: u32, height: u32, copied_at: u64, favorite: bool) -> Self {
         Self {
             text: String::new(),
             copied_at,
@@ -665,6 +735,36 @@ impl ClipboardItem {
             image_width: Some(width),
             image_height: Some(height),
             image_sha256: Some(sha256_hex(png)),
+            files: Vec::new(),
+            html: None,
+        }
+    }
+
+    fn files_item(files: Vec<String>, copied_at: u64, favorite: bool) -> Self {
+        Self {
+            text: String::new(),
+            copied_at,
+            favorite,
+            image_png_base64: None,
+            image_width: None,
+            image_height: None,
+            image_sha256: None,
+            files,
+            html: None,
+        }
+    }
+
+    fn rich_item(html: String, text: String, copied_at: u64, favorite: bool) -> Self {
+        Self {
+            text,
+            copied_at,
+            favorite,
+            image_png_base64: None,
+            image_width: None,
+            image_height: None,
+            image_sha256: None,
+            files: Vec::new(),
+            html: Some(html),
         }
     }
 
@@ -672,8 +772,20 @@ impl ClipboardItem {
         self.image_png_base64.is_some()
     }
 
+    fn is_files(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    fn is_rich(&self) -> bool {
+        self.html.is_some()
+    }
+
     fn identity(&self) -> String {
-        if let Some(hash) = &self.image_sha256 {
+        if !self.files.is_empty() {
+            format!("files:{}", sha256_hex(self.files.join("\0").as_bytes()))
+        } else if let Some(html) = &self.html {
+            format!("rich:{}", sha256_hex(html.as_bytes()))
+        } else if let Some(hash) = &self.image_sha256 {
             format!("image:{hash}")
         } else if let Some(encoded) = &self.image_png_base64 {
             let decoded = base64::engine::general_purpose::STANDARD
@@ -703,6 +815,38 @@ impl ClipboardItem {
         if self.is_image() {
             return self.image_label();
         }
+        if self.is_files() {
+            let names = self
+                .files
+                .iter()
+                .take(3)
+                .map(|path| {
+                    std::path::Path::new(path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if self.files.len() > 3 { ", …" } else { "" };
+            return format!(
+                "{} {} · {names}{suffix}",
+                self.files.len(),
+                if self.files.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            );
+        }
+        if self.is_rich() {
+            let preview = self.text.chars().take(32).collect::<String>();
+            return if preview.is_empty() {
+                "Rich text · HTML".to_owned()
+            } else {
+                format!("Rich text · HTML · {preview}")
+            };
+        }
         if self.text.chars().count() > 40 {
             format!("{}…", self.text.chars().take(40).collect::<String>())
         } else {
@@ -717,6 +861,15 @@ impl ClipboardItem {
         if self.is_image() {
             let label = format!("image screenshot png {}", self.image_label()).to_lowercase();
             return label.contains(search);
+        }
+        if self.is_files() {
+            let label = format!("file files {}", self.files.join(" ")).to_lowercase();
+            return label.contains(search);
+        }
+        if let Some(html) = &self.html {
+            return self.text.to_lowercase().contains(search)
+                || html.to_lowercase().contains(search)
+                || "rich text html".contains(search);
         }
         self.text.to_lowercase().contains(search)
     }
@@ -829,6 +982,7 @@ struct App {
     tab: EditorTab,
     request_options_open: bool,
     response_tab: ResponseTab,
+    response_hex_mode: bool,
     tree_filter: String,
     dialog: Option<Dialog>,
     dialog_name: String,
@@ -886,6 +1040,8 @@ struct App {
     clipboard_window_focused: bool,
     initial_command: Option<ipc::Command>,
     launch_in_background: bool,
+    theme_mode: theme::ThemeMode,
+    locale: i18n::Locale,
     pending_activation_token: Option<String>,
     boot_processed: bool,
     section: AppSection,
@@ -1055,10 +1211,7 @@ impl App {
             .borrow()
             .list_executions(EXECUTION_HISTORY_LIMIT)
             .unwrap_or_default();
-        let mcp_sessions = storage
-            .borrow()
-            .list_mcp_sessions(true)
-            .unwrap_or_default();
+        let mcp_sessions = storage.borrow().list_mcp_sessions(true).unwrap_or_default();
         let mcp_audit = storage.borrow().list_mcp_audit(100).unwrap_or_default();
         let data_dir = ProjectDirs::from("com", "Thandy", "Thandy")
             .map(|directories| directories.data_dir().to_path_buf())
@@ -1067,6 +1220,27 @@ impl App {
             Ok(vault) => (Some(vault), String::new()),
             Err(error) => (None, format!("Secret vault unavailable: {error}")),
         };
+        let theme_mode = storage
+            .borrow()
+            .get_setting::<theme::ThemeMode>(THEME_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                theme::ThemeMode::parse(&std::env::var("THANDY_THEME").unwrap_or_default())
+            });
+        theme::set_active(theme_mode);
+        let locale = storage
+            .borrow()
+            .get_setting::<i18n::Locale>(LOCALE_SETTING)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                std::env::var("THANDY_LOCALE")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .map_or_else(i18n::Locale::from_env, |value| i18n::Locale::parse(&value))
+            });
+        debug_assert!(i18n::catalogue_len() > 0);
         let selection = Selection::Workspace;
         let mut app = Self {
             storage,
@@ -1077,6 +1251,7 @@ impl App {
             tab: EditorTab::Params,
             request_options_open: false,
             response_tab: ResponseTab::Body,
+            response_hex_mode: false,
             tree_filter: String::new(),
             dialog: None,
             dialog_name: String::new(),
@@ -1134,6 +1309,8 @@ impl App {
             clipboard_window_focused: false,
             initial_command,
             launch_in_background,
+            theme_mode,
+            locale,
             pending_activation_token,
             boot_processed: false,
             section: AppSection::Api,
@@ -1854,6 +2031,23 @@ impl App {
             Message::ToggleMaximizeWindow(id) => {
                 return iced::window::toggle_maximize(id);
             }
+            Message::TrayAction(action) => {
+                if action == tray::TrayAction::Quit {
+                    if let Some(handle) = TRAY_HANDLE
+                        .get()
+                        .and_then(|handle| handle.lock().ok().and_then(|mut slot| slot.take()))
+                    {
+                        handle.close();
+                    }
+                    return iced::exit();
+                }
+                if let Some(command) = tray_action_command(action) {
+                    return self.update(Message::LocalCommand(ipc::Invocation {
+                        command,
+                        activation_token: None,
+                    }));
+                }
+            }
             Message::Hotkey(event) => match event {
                 hotkeys::Event::ToggleClipboardHistory => {
                     return self.toggle_clipboard_window();
@@ -1918,6 +2112,25 @@ impl App {
                 clipboard_monitor::Event::Image { png, width, height } => {
                     if !self.clipboard_paused {
                         self.record_clipboard_image(png, width, height, None);
+                    }
+                }
+                clipboard_monitor::Event::Files(files) => {
+                    if !self.clipboard_paused {
+                        self.record_clipboard_files(files);
+                    }
+                }
+                clipboard_monitor::Event::Rich { html, text } => {
+                    if self.clipboard_paused {
+                        // Monitoring keeps running so resuming is instant.
+                    } else if self.clipboard_skip_sensitive
+                        && !text.is_empty()
+                        && clipboard_monitor::looks_sensitive(&text)
+                    {
+                        self.status =
+                            "A token-like rich clipboard value was skipped by the privacy filter."
+                                .to_owned();
+                    } else {
+                        self.record_clipboard_rich(html, text);
                     }
                 }
                 clipboard_monitor::Event::Unavailable(error) => {
@@ -1987,8 +2200,8 @@ impl App {
                 self.answer_startup_permission(enable);
             }
             Message::RefreshShortcuts => {
-                self.status = match hotkeys::configure_gnome_shortcuts() {
-                    Ok(()) => "Global shortcuts registered in GNOME settings.".to_owned(),
+                self.status = match hotkeys::refresh_shortcuts() {
+                    Ok(()) => "Global shortcuts registered for this desktop session.".to_owned(),
                     Err(error) => format!("Could not register shortcuts: {error}"),
                 };
             }
@@ -2019,12 +2232,16 @@ impl App {
             }
             Message::ClearClipboardHistory => {
                 self.clipboard_items.retain(|item| item.favorite);
-                if self.last_used_clipboard_text.as_ref().is_some_and(|selected| {
-                    !self
-                        .clipboard_items
-                        .iter()
-                        .any(|item| item.identity() == *selected)
-                }) {
+                if self
+                    .last_used_clipboard_text
+                    .as_ref()
+                    .is_some_and(|selected| {
+                        !self
+                            .clipboard_items
+                            .iter()
+                            .any(|item| item.identity() == *selected)
+                    })
+                {
                     self.last_used_clipboard_text = None;
                 }
                 self.set_clipboard_search(String::new());
@@ -2033,6 +2250,19 @@ impl App {
             }
             Message::TreeFilterChanged(value) => self.tree_filter = value,
             Message::ResponseTab(tab) => self.response_tab = tab,
+            Message::ToggleResponseHex => self.response_hex_mode = !self.response_hex_mode,
+            Message::ThemeModeChanged(mode) => {
+                self.theme_mode = mode;
+                theme::set_active(mode);
+                let _ = self.storage.borrow_mut().set_setting(THEME_SETTING, &mode);
+            }
+            Message::LocaleChanged(locale) => {
+                self.locale = locale;
+                let _ = self
+                    .storage
+                    .borrow_mut()
+                    .set_setting(LOCALE_SETTING, &locale);
+            }
             Message::ToggleRequestOptions => self.request_options_open = !self.request_options_open,
             Message::OpenDialog(dialog) => {
                 self.context_menu_target = None;
@@ -3000,7 +3230,10 @@ impl App {
                 }
             }
             Message::ScreenshotCopy => {
-                let Some(image) = self.screenshot_editor.as_ref().map(|editor| editor.render())
+                let Some(image) = self
+                    .screenshot_editor
+                    .as_ref()
+                    .map(|editor| editor.render())
                 else {
                     self.status = "There is no screenshot to copy.".to_owned();
                     return Task::none();
@@ -3241,6 +3474,20 @@ impl App {
         Task::none()
     }
 
+    fn tr(&self, english: &'static str) -> &'static str {
+        i18n::t(self.locale, english)
+    }
+
+    fn response_preview_is_hex(&self) -> bool {
+        if self.response_content_type.starts_with("image/") && !self.response_bytes.is_empty() {
+            self.response_hex_mode
+        } else if preview::is_binary(&self.response_bytes) {
+            !self.response_hex_mode
+        } else {
+            self.response_hex_mode
+        }
+    }
+
     fn refresh_mcp_data(&mut self) {
         let (sessions, audit) = {
             let storage = self.storage.borrow();
@@ -3259,6 +3506,7 @@ impl App {
             iced::window::close_requests().map(Message::WindowCloseRequested),
             hotkeys::subscription().map(Message::Hotkey),
             ipc::subscription().map(Message::LocalCommand),
+            iced::Subscription::run(tray_stream).map(Message::TrayAction),
             clipboard_monitor::subscription().map(Message::ClipboardEvent),
             iced::event::listen_with(history_keyboard_event),
             iced::event::listen_with(screenshot_release_event),
@@ -3398,6 +3646,25 @@ impl App {
             }
             clipboard_monitor::Snapshot::Image { png, width, height } => {
                 self.record_clipboard_image(png, width, height, None);
+            }
+            clipboard_monitor::Snapshot::Files(files) => {
+                let identity = ClipboardItem::files_item(files.clone(), 0, false).identity();
+                if self.last_used_clipboard_text.as_deref() != Some(identity.as_str()) {
+                    self.record_clipboard_files(files);
+                }
+            }
+            clipboard_monitor::Snapshot::Rich { html, text } => {
+                if self.clipboard_skip_sensitive
+                    && !text.is_empty()
+                    && clipboard_monitor::looks_sensitive(&text)
+                {
+                    return;
+                }
+                let identity =
+                    ClipboardItem::rich_item(html.clone(), text.clone(), 0, false).identity();
+                if self.last_used_clipboard_text.as_deref() != Some(identity.as_str()) {
+                    self.record_clipboard_rich(html, text);
+                }
             }
             clipboard_monitor::Snapshot::Empty
             | clipboard_monitor::Snapshot::Busy
@@ -3992,10 +4259,8 @@ impl App {
         match save_result {
             Ok(()) => {
                 let id = action.id;
-                let shortcut_setup =
-                    desktop_integration::install_action_launcher(id).and_then(|_| {
-                        hotkeys::configure_gnome_action_shortcut(id, &action.name, &hotkey)
-                    });
+                let shortcut_setup = desktop_integration::install_action_launcher(id)
+                    .and_then(|_| hotkeys::configure_action_shortcut(id, &action.name, &hotkey));
                 if let Some(existing) = self.actions.iter_mut().find(|item| item.id == id) {
                     *existing = action;
                 } else {
@@ -4296,22 +4561,11 @@ impl App {
                         Task::none()
                     }
                 },
-                "screenshot" => Task::perform(
-                    async {
-                        let response = ashpd::desktop::screenshot::Screenshot::request()
-                            .interactive(true)
-                            .modal(true)
-                            .send()
-                            .await
-                            .map_err(|error| error.to_string())?
-                            .response()
-                            .map_err(|error| error.to_string())?;
-                        response.uri().to_file_path().map_err(|_| {
-                            "The screenshot portal returned a non-file URI.".to_owned()
-                        })
-                    },
-                    move |result| Message::ScreenshotCaptured(id, result),
-                ),
+                "screenshot" => {
+                    Task::perform(screenshot_portal::capture_interactive(), move |result| {
+                        Message::ScreenshotCaptured(id, result)
+                    })
+                }
                 "audio_recording" | "audio" => self.open_shortcut_input_window(id),
                 _ => {
                     self.status = format!(
@@ -4521,16 +4775,19 @@ impl App {
         let key = self.record_clipboard_image(png, width, height, replacement);
         self.screenshot_clipboard_key = key;
         if !self.system_clipboard_enabled {
-            return format!("Screenshot stored in clipboard history ({}×{}).", width, height);
+            return format!(
+                "Screenshot stored in clipboard history ({}×{}).",
+                width, height
+            );
         }
         match set_system_clipboard_image(image) {
             Ok(()) => format!(
                 "Screenshot copied to clipboard and history ({}×{}).",
                 width, height
             ),
-            Err(error) => format!(
-                "Screenshot saved to clipboard history, but clipboard copy failed: {error}"
-            ),
+            Err(error) => {
+                format!("Screenshot saved to clipboard history, but clipboard copy failed: {error}")
+            }
         }
     }
 
@@ -4922,25 +5179,51 @@ impl App {
     }
 
     fn record_clipboard_text(&mut self, value: String) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.record_clipboard_entry(ClipboardItem::text_item(value, now, false));
+    }
+
+    fn record_clipboard_files(&mut self, files: Vec<String>) {
+        let files = files
+            .into_iter()
+            .filter(|path| !path.trim().is_empty())
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.record_clipboard_entry(ClipboardItem::files_item(files, now, false));
+    }
+
+    fn record_clipboard_rich(&mut self, html: String, text: String) {
+        if html.trim().is_empty() {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.record_clipboard_entry(ClipboardItem::rich_item(html, text, now, false));
+    }
+
+    fn record_clipboard_entry(&mut self, mut item: ClipboardItem) {
+        let identity = item.identity();
         let favorite = self
             .clipboard_items
             .iter()
-            .find(|item| !item.is_image() && item.text == value)
-            .is_some_and(|item| item.favorite);
-        self.last_used_clipboard_text = Some(value.clone());
+            .find(|existing| !existing.is_image() && existing.identity() == identity)
+            .is_some_and(|existing| existing.favorite);
+        item.favorite = favorite;
+        self.last_used_clipboard_text = Some(identity.clone());
         self.clipboard_items
-            .retain(|item| item.is_image() || item.text != value);
-        self.clipboard_items.insert(
-            0,
-            ClipboardItem::text_item(
-                value,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                favorite,
-            ),
-        );
+            .retain(|existing| existing.is_image() || existing.identity() != identity);
+        self.clipboard_items.insert(0, item);
         self.clipboard_items.sort_by(|left, right| {
             right
                 .favorite
@@ -4997,16 +5280,16 @@ impl App {
             ),
         );
         self.last_used_clipboard_text = Some(identity.clone());
-        if previous_selected.as_deref() == replacement_key.as_deref()
+        if previous_selected.is_none()
+            || previous_selected.as_deref() == replacement_key.as_deref()
             || previous_selected.as_deref() == Some(identity.as_str())
         {
-            self.selected_clipboard_text = Some(identity.clone());
-        } else if previous_selected.is_none() {
             self.selected_clipboard_text = Some(identity.clone());
         }
         if previous_last.is_some_and(|key| key != identity) {
             // Keep the newly copied image as the current item.
-            self.selected_clipboard_text.get_or_insert_with(|| identity.clone());
+            self.selected_clipboard_text
+                .get_or_insert_with(|| identity.clone());
         }
         self.clipboard_items.sort_by(|left, right| {
             right
@@ -5279,6 +5562,23 @@ impl App {
                         .map(|decoded| decoded.to_rgba8())
                 })
                 .and_then(|image| set_system_clipboard_image(&image))
+        } else if item.is_files() {
+            let paths = item
+                .files
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>();
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set().file_list(&paths))
+                .map_err(|error| error.to_string())
+        } else if let Some(html) = &item.html {
+            let html = html.clone();
+            let text = item.text.clone();
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| {
+                    clipboard.set_html(html, (!text.is_empty()).then_some(text))
+                })
+                .map_err(|error| error.to_string())
         } else {
             arboard::Clipboard::new()
                 .and_then(|mut clipboard| clipboard.set_text(item.text.clone()))
@@ -5288,6 +5588,10 @@ impl App {
             Ok(()) => {
                 self.status = if item.is_image() {
                     "Image restored to clipboard.".to_owned()
+                } else if item.is_files() {
+                    "Files restored to clipboard.".to_owned()
+                } else if item.is_rich() {
+                    "Rich text restored to clipboard.".to_owned()
                 } else {
                     "Clipboard item restored.".to_owned()
                 };
@@ -6649,6 +6953,7 @@ impl App {
         self.response_status.clear();
         self.response_json = None;
         self.response_raw_json = None;
+        self.response_hex_mode = false;
         self.status = "Sending request…".to_owned();
         Task::perform(
             async move {
@@ -6912,6 +7217,7 @@ impl App {
         self.response.clear();
         self.response_headers.clear();
         self.response_status.clear();
+        self.response_hex_mode = false;
         self.status = format!("Running chained action {}…", action.name);
         self.inject_runtime_inputs(&mut input);
         Task::perform(
@@ -7015,8 +7321,8 @@ impl App {
         let creating = matches!(dialog, Dialog::Create(_));
         let ready = !creating || !self.dialog_name.trim().is_empty();
         let mut content = column![
-            text(title).size(22).color(TEXT_COLOR),
-            text(description).size(13).color(MUTED_COLOR),
+            text(title).size(22).color(theme::text_color()),
+            text(description).size(13).color(theme::muted()),
         ]
         .spacing(12);
         if creating {
@@ -7033,7 +7339,7 @@ impl App {
         }
         let actions = row![
             iced::widget::Space::new().width(Length::Fill),
-            button("Cancel").on_press(Message::CloseDialog),
+            button(self.tr("Cancel")).on_press(Message::CloseDialog),
             button(action)
                 .style(if creating {
                     primary_button_style
@@ -7049,9 +7355,12 @@ impl App {
     fn main_view(&self, window_id: iced::window::Id) -> Element<'_, Message> {
         let compact = self.window_width < 1100.0;
         let brand = mouse_area(
-            row![brand_icon(32.0), text("Thandy").size(15).color(TEXT_COLOR),]
-                .spacing(8)
-                .align_y(Alignment::Center),
+            row![
+                brand_icon(32.0),
+                text(self.tr("Thandy")).size(15).color(theme::text_color()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         )
         .on_press(Message::DragWindow(window_id))
         .interaction(iced::mouse::Interaction::Grab);
@@ -7059,42 +7368,42 @@ impl App {
         let titlebar = row![
             brand,
             iced::widget::Space::new().width(Length::Fixed(if compact { 8.0 } else { 20.0 })),
-            button(text("API Studio").size(12))
+            button(text(self.tr("API Studio")).size(12))
                 .style(if self.section == AppSection::Api {
                     selected_button_style
                 } else {
                     neutral_button_style
                 })
                 .on_press(Message::SectionChanged(AppSection::Api)),
-            button(text("Shortcuts").size(12))
+            button(text(self.tr("Shortcuts")).size(12))
                 .style(if self.section == AppSection::Shortcuts {
                     selected_button_style
                 } else {
                     neutral_button_style
                 })
                 .on_press(Message::SectionChanged(AppSection::Shortcuts)),
-            button(text("Webhooks").size(12))
+            button(text(self.tr("Webhooks")).size(12))
                 .style(if self.section == AppSection::Webhooks {
                     selected_button_style
                 } else {
                     neutral_button_style
                 })
                 .on_press(Message::SectionChanged(AppSection::Webhooks)),
-            button(text("History").size(12))
+            button(text(self.tr("History")).size(12))
                 .style(if self.section == AppSection::History {
                     selected_button_style
                 } else {
                     neutral_button_style
                 })
                 .on_press(Message::SectionChanged(AppSection::History)),
-            button(text("MCP").size(12))
+            button(text(self.tr("MCP")).size(12))
                 .style(if self.section == AppSection::Mcp {
                     selected_button_style
                 } else {
                     neutral_button_style
                 })
                 .on_press(Message::SectionChanged(AppSection::Mcp)),
-            button(text("Settings").size(12))
+            button(text(self.tr("Settings")).size(12))
                 .style(if self.section == AppSection::Settings {
                     selected_button_style
                 } else {
@@ -7102,11 +7411,11 @@ impl App {
                 })
                 .on_press(Message::SectionChanged(AppSection::Settings)),
             iced::widget::Space::new().width(Length::Fill),
-            text("Ctrl+Alt+H").size(10).color(MUTED_COLOR),
-            button(text("Clipboard history").size(12))
+            text("Ctrl+Alt+H").size(10).color(theme::muted()),
+            button(text(self.tr("Clipboard history")).size(12))
                 .style(neutral_button_style)
                 .on_press(Message::Hotkey(hotkeys::Event::ToggleClipboardHistory,)),
-            text("│").size(12).color(BORDER_COLOR),
+            text("│").size(12).color(theme::border()),
             button("—").on_press(Message::MinimizeWindow(window_id)),
             button("□").on_press(Message::ToggleMaximizeWindow(window_id)),
             button("×")
@@ -7152,8 +7461,8 @@ impl App {
         };
 
         let footer = row![
-            text("●").size(8).color(ACCENT_COLOR),
-            text(&self.status).size(11).color(MUTED_COLOR),
+            text("●").size(8).color(theme::accent()),
+            text(&self.status).size(11).color(theme::muted()),
         ]
         .spacing(7)
         .align_y(Alignment::Center);
@@ -7170,7 +7479,7 @@ impl App {
 
         let page: Element<'_, Message> = container(page)
             .style(|_| container::Style {
-                background: Some(Background::Color(CANVAS)),
+                background: Some(Background::Color(theme::canvas())),
                 ..container::Style::default()
             })
             .width(Length::Fill)
@@ -7183,17 +7492,17 @@ impl App {
         let mut list = column![].spacing(2);
         if commands.is_empty() {
             list = list.push(
-                text("No command matches this search.")
+                text(self.tr("No command matches this search."))
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             );
         }
         for (index, command) in commands.iter().enumerate() {
             let selected = index == self.palette_selection;
             let item = row![
                 column![
-                    text(command.title).size(13).color(TEXT_COLOR),
-                    text(command.hint).size(11).color(MUTED_COLOR),
+                    text(command.title).size(13).color(theme::text_color()),
+                    text(command.hint).size(11).color(theme::muted()),
                 ]
                 .spacing(2),
                 iced::widget::Space::new().width(Length::Fill),
@@ -7218,9 +7527,11 @@ impl App {
         }
         let dialog = column![
             row![
-                text("COMMAND PALETTE").size(10).color(MUTED_COLOR),
+                text(self.tr("COMMAND PALETTE"))
+                    .size(10)
+                    .color(theme::muted()),
                 iced::widget::Space::new().width(Length::Fill),
-                text("Ctrl+K · Esc").size(10).color(MUTED_COLOR),
+                text("Ctrl+K · Esc").size(10).color(theme::muted()),
             ]
             .align_y(Alignment::Center),
             input(
@@ -7229,7 +7540,9 @@ impl App {
                 &self.palette_query,
             ),
             scrollable(list).height(Length::Fixed(300.0)),
-            text("↑ ↓ navigate · Enter run").size(10).color(MUTED_COLOR),
+            text("↑ ↓ navigate · Enter run")
+                .size(10)
+                .color(theme::muted()),
         ]
         .spacing(9);
         modal_overlay(page, dialog, 620, Message::PaletteClose)
@@ -7239,9 +7552,9 @@ impl App {
         let mut rows = column![].spacing(5);
         for record in self.execution_records.iter().take(EXECUTION_HISTORY_LIMIT) {
             let state_color = match record.state.as_str() {
-                "COMPLETED" => SUCCESS_COLOR,
+                "COMPLETED" => theme::success(),
                 "CANCELLED" => Color::from_rgb8(246, 188, 96),
-                _ => DANGER_COLOR,
+                _ => theme::danger(),
             };
             let status = record
                 .status
@@ -7249,7 +7562,9 @@ impl App {
                 .unwrap_or_else(|| "no response".to_owned());
             let mut details = column![
                 row![
-                    text(record.action_name.clone()).size(13).color(TEXT_COLOR),
+                    text(record.action_name.clone())
+                        .size(13)
+                        .color(theme::text_color()),
                     text(record.state.clone()).size(10).color(state_color),
                     iced::widget::Space::new().width(Length::Fill),
                     text(if record.duration_ms >= 1000 {
@@ -7258,31 +7573,31 @@ impl App {
                         format!("{} ms", record.duration_ms)
                     })
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 text(record.request_summary.clone())
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             ]
             .spacing(2);
             if let Some(error) = &record.error {
-                details = details.push(text(error.clone()).size(11).color(DANGER_COLOR));
+                details = details.push(text(error.clone()).size(11).color(theme::danger()));
             }
             rows = rows.push(
                 container(
                     row![
                         details.width(Length::Fill),
                         column![
-                            text(status).size(10).color(MUTED_COLOR),
+                            text(status).size(10).color(theme::muted()),
                             text(format!(
                                 "{} · {} B",
                                 format_relative_time(record.started_at),
                                 record.response_bytes
                             ))
                             .size(10)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                         ]
                         .spacing(2)
                         .align_x(Alignment::End),
@@ -7298,12 +7613,14 @@ impl App {
             rows = rows.push(
                 container(
                     column![
-                        text("No executions recorded yet")
+                        text(self.tr("No executions recorded yet"))
                             .size(15)
-                            .color(TEXT_COLOR),
-                        text("Requests sent from API Studio, shortcuts and chains appear here.")
-                            .size(12)
-                            .color(MUTED_COLOR),
+                            .color(theme::text_color()),
+                        text(self.tr(
+                            "Requests sent from API Studio, shortcuts and chains appear here."
+                        ))
+                        .size(12)
+                        .color(theme::muted()),
                     ]
                     .spacing(5),
                 )
@@ -7316,14 +7633,16 @@ impl App {
                 column![
                     row![
                         column![
-                            text("Execution History").size(24).color(TEXT_COLOR),
-                            text("Local run log with status, duration, size and errors.")
+                            text(self.tr("Execution History"))
+                                .size(24)
+                                .color(theme::text_color()),
+                            text(self.tr("Local run log with status, duration, size and errors."))
                                 .size(12)
-                                .color(MUTED_COLOR),
+                                .color(theme::muted()),
                         ]
                         .spacing(2),
                         iced::widget::Space::new().width(Length::Fill),
-                        button("Clear history").on_press_maybe(
+                        button(self.tr("Clear history")).on_press_maybe(
                             (!self.execution_records.is_empty())
                                 .then_some(Message::OpenDialog(Dialog::ClearExecutions))
                         ),
@@ -7353,7 +7672,11 @@ impl App {
         let mut session_rows = column![].spacing(5);
         for session in &self.mcp_sessions {
             let active = session.revoked_at.is_none();
-            let status_color = if active { SUCCESS_COLOR } else { MUTED_COLOR };
+            let status_color = if active {
+                theme::success()
+            } else {
+                theme::muted()
+            };
             let scopes = if session.scopes.is_empty() {
                 "no scopes".to_owned()
             } else {
@@ -7368,35 +7691,34 @@ impl App {
                 text(if active { "Active" } else { "Revoked" })
                     .size(10)
                     .color(status_color),
-                text(format!(
-                    "{} · {}",
-                    session.transport, session.client_name
-                ))
-                .size(10)
-                .color(MUTED_COLOR),
+                text(format!("{} · {}", session.transport, session.client_name))
+                    .size(10)
+                    .color(theme::muted()),
             ]
             .spacing(2)
             .align_x(Alignment::End);
             if active {
                 right = right.push(
-                    button(text("Revoke").size(11))
+                    button(text(self.tr("Revoke")).size(11))
                         .style(danger_button_style)
                         .on_press(Message::McpRevokeSession(session.id.clone())),
                 );
             }
             let details = column![
                 row![
-                    text(session.label.clone()).size(13).color(TEXT_COLOR),
-                    text(session.id.clone()).size(10).color(MUTED_COLOR),
+                    text(session.label.clone())
+                        .size(13)
+                        .color(theme::text_color()),
+                    text(session.id.clone()).size(10).color(theme::muted()),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 text(format!("Scopes: {scopes}"))
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 text(format!("created {created} · {last_call}"))
                     .size(10)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             ]
             .spacing(2);
             session_rows = session_rows.push(
@@ -7413,12 +7735,12 @@ impl App {
             session_rows = session_rows.push(
                 container(
                     column![
-                        text("No MCP sessions yet").size(15).color(TEXT_COLOR),
+                        text(self.tr("No MCP sessions yet")).size(15).color(theme::text_color()),
                         text(
                             "Create one with `thandy-mcp sessions create` or start a transport, for example `thandy-mcp --stdio`."
                         )
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     ]
                     .spacing(5),
                 )
@@ -7437,16 +7759,18 @@ impl App {
                 container(
                     row![
                         column![
-                            text(record.tool.clone()).size(12).color(TEXT_COLOR),
+                            text(record.tool.clone())
+                                .size(12)
+                                .color(theme::text_color()),
                             text(format!("{target} · session {}", record.session_id))
                                 .size(10)
-                                .color(MUTED_COLOR),
+                                .color(theme::muted()),
                         ]
                         .spacing(1)
                         .width(Length::Fill),
                         text(format_relative_time(record.timestamp / 1000))
                             .size(10)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -7458,9 +7782,9 @@ impl App {
         if self.mcp_audit.is_empty() {
             audit_rows = audit_rows.push(
                 container(
-                    text("No mutating or execution tool calls recorded yet.")
+                    text(self.tr("No mutating or execution tool calls recorded yet."))
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 )
                 .padding(10),
             );
@@ -7469,16 +7793,16 @@ impl App {
         let mut body = column![
             row![
                 column![
-                    text("MCP Server").size(24).color(TEXT_COLOR),
+                    text(self.tr("MCP Server")).size(24).color(theme::text_color()),
                     text(
                         "Local Model Context Protocol sessions, scoped bearer credentials and append-only tool audit."
                     )
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 ]
                 .spacing(2),
                 iced::widget::Space::new().width(Length::Fill),
-                button("Refresh").on_press(Message::McpRefresh),
+                button(self.tr("Refresh")).on_press(Message::McpRefresh),
             ]
             .align_y(Alignment::Center),
             rule::horizontal(1).style(subtle_rule_style),
@@ -7489,21 +7813,23 @@ impl App {
             body = body.push(
                 text(self.mcp_feedback.clone())
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             );
         }
         body = body.push(
             container(
                 column![
                     row![
-                        text("Sessions").size(14).color(TEXT_COLOR),
+                        text(self.tr("Sessions"))
+                            .size(14)
+                            .color(theme::text_color()),
                         iced::widget::Space::new().width(Length::Fill),
                         text(format!(
                             "{active_sessions} active · {} total",
                             self.mcp_sessions.len()
                         ))
                         .size(10)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     ]
                     .align_y(Alignment::Center),
                     session_rows,
@@ -7517,16 +7843,16 @@ impl App {
             container(
                 column![
                     row![
-                        text("Audit log").size(14).color(TEXT_COLOR),
+                        text(self.tr("Audit log")).size(14).color(theme::text_color()),
                         iced::widget::Space::new().width(Length::Fill),
                         text(format!("{} recent entries", self.mcp_audit.len()))
                             .size(10)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     ]
                     .align_y(Alignment::Center),
                     text("Only mutating and execution tool calls are recorded; reads are not audited.")
                         .size(11)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     audit_rows,
                 ]
                 .spacing(8),
@@ -7544,6 +7870,50 @@ impl App {
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
+        let mut language_buttons = row![].spacing(6);
+        for locale in i18n::Locale::ALL {
+            language_buttons = language_buttons.push(
+                button(locale.label())
+                    .style(if self.locale == locale {
+                        selected_button_style
+                    } else {
+                        neutral_button_style
+                    })
+                    .on_press(Message::LocaleChanged(locale)),
+            );
+        }
+        let appearance = column![
+            text(self.tr("Appearance")).size(17).color(theme::text_color()),
+            text(self.tr("Choose a light or dark theme and the interface language. Changes apply immediately and are saved on this device."))
+                .size(12)
+                .color(theme::muted()),
+            row![
+                labeled_control(
+                    self.tr("Theme"),
+                    row![
+                        button(self.tr("Dark theme"))
+                            .style(if self.theme_mode == theme::ThemeMode::Dark {
+                                selected_button_style
+                            } else {
+                                neutral_button_style
+                            })
+                            .on_press(Message::ThemeModeChanged(theme::ThemeMode::Dark)),
+                        button(self.tr("Light theme"))
+                            .style(if self.theme_mode == theme::ThemeMode::Light {
+                                selected_button_style
+                            } else {
+                                neutral_button_style
+                            })
+                            .on_press(Message::ThemeModeChanged(theme::ThemeMode::Light)),
+                    ]
+                    .spacing(6),
+                ),
+                labeled_control(self.tr("Language"), language_buttons),
+            ]
+            .spacing(18)
+            .align_y(Alignment::End),
+        ]
+        .spacing(8);
         let mut secret_rows = column![].spacing(4);
         if let Some(vault) = &self.secret_vault {
             let mut count = 0;
@@ -7554,38 +7924,41 @@ impl App {
                         text(format!("{{{{secret.{name}}}}}"))
                             .font(iced::Font::MONOSPACE)
                             .size(12)
-                            .color(TEXT_COLOR),
+                            .color(theme::text_color()),
                         iced::widget::Space::new().width(Length::Fill),
-                        text("••••••••").size(12).color(MUTED_COLOR),
-                        button("Delete").on_press(Message::DeleteSecret(name.to_owned())),
+                        text("••••••••").size(12).color(theme::muted()),
+                        button(self.tr("Delete")).on_press(Message::DeleteSecret(name.to_owned())),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 );
             }
             if count == 0 {
-                secret_rows =
-                    secret_rows.push(text("No secrets stored yet.").size(12).color(MUTED_COLOR));
+                secret_rows = secret_rows.push(
+                    text(self.tr("No secrets stored yet."))
+                        .size(12)
+                        .color(theme::muted()),
+                );
             }
         } else {
             secret_rows = secret_rows.push(
-                text("The encrypted vault could not be opened.")
+                text(self.tr("The encrypted vault could not be opened."))
                     .size(12)
-                    .color(DANGER_COLOR),
+                    .color(theme::danger()),
             );
         }
         let secrets = column![
-            text("Encrypted secret vault").size(17).color(TEXT_COLOR),
+            text(self.tr("Encrypted secret vault")).size(17).color(theme::text_color()),
             text("Secrets are encrypted with age on this device and referenced as {{secret.NAME}} in requests, headers, bodies and shortcuts.")
                 .size(12)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             secret_rows,
             row![
-                labeled_control("Secret name",
+                labeled_control(self.tr("Secret name"),
                     input(InputTarget::SecretName, "e.g. API_TOKEN", &self.secret_name)),
-                labeled_control("Secret value",
+                labeled_control(self.tr("Secret value"),
                     input(InputTarget::SecretValue, "Enter a value", &self.secret_value).secure(true)),
-                button("Save secret")
+                button(self.tr("Save secret"))
                     .style(primary_button_style)
                     .on_press(Message::SaveSecret),
             ]
@@ -7598,40 +7971,40 @@ impl App {
             })
             .size(11)
             .color(if self.secret_feedback.is_empty() {
-                MUTED_COLOR
+                theme::muted()
             } else {
-                ACCENT_COLOR
+                theme::accent()
             }),
         ]
         .spacing(8);
 
         let clipboard_settings = column![
-            text("Clipboard history").size(17).color(TEXT_COLOR),
-            text("Copied text and PNG images are stored locally. Pause monitoring for private sessions or enable the token filter for text.")
+            text(self.tr("Clipboard history")).size(17).color(theme::text_color()),
+            text(self.tr("Copied text, PNG images, files and rich HTML are stored locally. Pause monitoring for private sessions or enable the token filter for text."))
                 .size(12)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             row![
                 labeled_control("Recent item limit (10–1,000)",
                     input(InputTarget::ClipboardLimit, "100", &self.clipboard_limit_input)
                         .width(Length::Fixed(180.0))),
                 checkbox(self.clipboard_paused)
-                    .label("Pause monitoring")
+                    .label(self.tr("Pause monitoring"))
                     .on_toggle(Message::ClipboardPauseToggled),
                 checkbox(self.clipboard_skip_sensitive)
-                    .label("Skip token-like values")
+                    .label(self.tr("Skip token-like values"))
                     .on_toggle(Message::ClipboardSkipSensitiveToggled),
             ]
             .spacing(14)
             .align_y(Alignment::End),
             row![
-                button("Clear recent copies").on_press_maybe(
+                button(self.tr("Clear recent copies")).on_press_maybe(
                     self.clipboard_items.iter().any(|item| !item.favorite).then_some(
                         Message::OpenDialog(Dialog::ClearCopies(WindowKind::Main)),
                     ),
                 ),
                 text(format!("{} items stored", self.clipboard_items.len()))
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -7639,19 +8012,23 @@ impl App {
         .spacing(8);
 
         let backup = column![
-            text("Local database").size(17).color(TEXT_COLOR),
-            text("Write a consistent SQLite backup to the Thandy data folder.")
+            text(self.tr("Local database"))
+                .size(17)
+                .color(theme::text_color()),
+            text(self.tr("Write a consistent SQLite backup to the Thandy data folder."))
                 .size(12)
-                .color(MUTED_COLOR),
-            button("Back up database").on_press(Message::BackupDatabase),
+                .color(theme::muted()),
+            button(self.tr("Back up database")).on_press(Message::BackupDatabase),
         ]
         .spacing(7);
 
         let transfer = column![
-            text("Encrypted transfer").size(17).color(TEXT_COLOR),
-            text("Export the current selection or import a Thandy archive.")
+            text(self.tr("Encrypted transfer"))
+                .size(17)
+                .color(theme::text_color()),
+            text(self.tr("Export the current selection or import a Thandy archive."))
                 .size(12)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             row![
                 labeled_control(
                     "Export passphrase",
@@ -7697,7 +8074,7 @@ impl App {
         let postman_notes: Element<'_, Message> = if self.postman_warnings.is_empty() {
             text("Postman scripts, events, examples and unsupported fields are kept in the workspace for future round-trips.")
                 .size(11)
-                .color(MUTED_COLOR)
+                .color(theme::muted())
                 .into()
         } else {
             let mut notes = column![
@@ -7712,9 +8089,9 @@ impl App {
                         }
                     ))
                     .size(11)
-                    .color(ACCENT_COLOR),
+                    .color(theme::accent()),
                     iced::widget::Space::new().width(Length::Fill),
-                    button("Dismiss")
+                    button(self.tr("Dismiss"))
                         .style(neutral_button_style)
                         .on_press(Message::ClearPostmanWarnings),
                 ]
@@ -7722,7 +8099,7 @@ impl App {
             ]
             .spacing(4);
             for warning in self.postman_warnings.iter().take(8) {
-                notes = notes.push(text(format!("• {warning}")).size(11).color(MUTED_COLOR));
+                notes = notes.push(text(format!("• {warning}")).size(11).color(theme::muted()));
             }
             if self.postman_warnings.len() > 8 {
                 notes = notes.push(
@@ -7736,7 +8113,7 @@ impl App {
                         }
                     ))
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 );
             }
             container(notes).padding(8).style(elevated_style).into()
@@ -7748,13 +8125,13 @@ impl App {
                 .unwrap_or_else(|| "selected item".to_owned()),
         };
         let postman = column![
-            text("Postman").size(17).color(TEXT_COLOR),
+            text(self.tr("Postman")).size(17).color(theme::text_color()),
             text("Import a Postman Collection (v2.1), environment, globals, or data dump. Export the selected item as Postman collection JSON.")
                 .size(12)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             text(format!("Export selection: {selection_label}"))
                 .size(11)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             row![
                 button(if self.postman_busy {
                     "Working…"
@@ -7763,9 +8140,9 @@ impl App {
                 })
                 .style(primary_button_style)
                 .on_press_maybe((!self.postman_busy).then_some(Message::PostmanImport)),
-                button("Export Postman JSON")
+                button(self.tr("Export Postman JSON"))
                     .on_press_maybe((!self.postman_busy).then_some(Message::PostmanExport)),
-                button("Export active environment")
+                button(self.tr("Export active environment"))
                     .on_press_maybe(
                         (!self.postman_busy && self.workspace.active_environment.is_some())
                             .then_some(Message::PostmanExportEnvironment)
@@ -7778,53 +8155,63 @@ impl App {
         .spacing(8);
 
         let shortcuts = column![
-            text("Keyboard shortcuts").size(17).color(TEXT_COLOR),
+            text(self.tr("Keyboard shortcuts"))
+                .size(17)
+                .color(theme::text_color()),
             row![
-                text("Clipboard history").size(13).color(TEXT_COLOR),
+                text(self.tr("Clipboard history"))
+                    .size(13)
+                    .color(theme::text_color()),
                 iced::widget::Space::new().width(Length::Fill),
                 shortcut_key("Ctrl + Alt + H"),
             ]
             .align_y(Alignment::Center),
             row![
-                text("Show or hide Thandy").size(13).color(TEXT_COLOR),
+                text(self.tr("Show or hide Thandy"))
+                    .size(13)
+                    .color(theme::text_color()),
                 iced::widget::Space::new().width(Length::Fill),
                 shortcut_key("Ctrl + Alt + K"),
             ]
             .align_y(Alignment::Center),
             row![
-                text("Favorite last clipboard item")
+                text(self.tr("Favorite last clipboard item"))
                     .size(13)
-                    .color(TEXT_COLOR),
+                    .color(theme::text_color()),
                 iced::widget::Space::new().width(Length::Fill),
                 shortcut_key("Ctrl + Alt + F"),
             ]
             .align_y(Alignment::Center),
-            button("Reapply global shortcuts").on_press(Message::RefreshShortcuts),
+            button(self.tr("Reapply global shortcuts")).on_press(Message::RefreshShortcuts),
         ]
         .spacing(8);
 
         let startup = column![
-            text("Startup").size(17).color(TEXT_COLOR),
+            text(self.tr("Startup")).size(17).color(theme::text_color()),
             checkbox(self.startup_enabled)
-                .label("Start Thandy when I sign in")
+                .label(self.tr("Start Thandy when I sign in"))
                 .on_toggle(Message::StartupSettingChanged),
         ]
         .spacing(8);
 
         let shortcuts_export = column![
-            text("Saved shortcuts").size(17).color(TEXT_COLOR),
-            text("Export all saved shortcuts as an encrypted Thandy file.")
+            text(self.tr("Saved shortcuts"))
+                .size(17)
+                .color(theme::text_color()),
+            text(self.tr("Export all saved shortcuts as an encrypted Thandy file."))
                 .size(12)
-                .color(MUTED_COLOR),
-            button("Export all shortcuts").on_press(Message::ExportAllShortcuts),
+                .color(theme::muted()),
+            button(self.tr("Export all shortcuts")).on_press(Message::ExportAllShortcuts),
         ]
         .spacing(8);
 
         let webhook_history = column![
-            text("Webhook history").size(17).color(TEXT_COLOR),
-            text("Choose how many received requests Thandy keeps locally.")
+            text(self.tr("Webhook history"))
+                .size(17)
+                .color(theme::text_color()),
+            text(self.tr("Choose how many received requests Thandy keeps locally."))
                 .size(12)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             labeled_control(
                 "Request limit (1–1,000)",
                 input(
@@ -7840,10 +8227,14 @@ impl App {
         container(
             scrollable(
                 column![
-                    text("Settings").size(24).color(TEXT_COLOR),
-                    text("Local preferences and encrypted data transfer.")
+                    text(self.tr("Settings"))
+                        .size(24)
+                        .color(theme::text_color()),
+                    text(self.tr("Local preferences and encrypted data transfer."))
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
+                    rule::horizontal(1).style(subtle_rule_style),
+                    appearance,
                     rule::horizontal(1).style(subtle_rule_style),
                     clipboard_settings,
                     rule::horizontal(1).style(subtle_rule_style),
@@ -7889,9 +8280,9 @@ impl App {
         let mut list = column![].spacing(3);
         if shortcuts.is_empty() {
             list = list.push(
-                text("Your saved shortcuts will appear here.")
+                text(self.tr("Your saved shortcuts will appear here."))
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             );
         } else {
             for action in shortcuts {
@@ -7910,10 +8301,10 @@ impl App {
                 list = list.push(
                     button(
                         row![
-                            text("↗").size(13).color(ACCENT_COLOR),
+                            text("↗").size(13).color(theme::accent()),
                             column![
-                                text(&action.name).size(12).color(TEXT_COLOR),
-                                text(meta).size(10).color(MUTED_COLOR),
+                                text(&action.name).size(12).color(theme::text_color()),
+                                text(meta).size(10).color(theme::muted()),
                             ]
                             .spacing(2),
                         ]
@@ -7932,9 +8323,9 @@ impl App {
         }
         let sidebar = column![
             row![
-                text("MY SHORTCUTS").size(11).color(MUTED_COLOR),
+                text(self.tr("MY SHORTCUTS")).size(11).color(theme::muted()),
                 iced::widget::Space::new().width(Length::Fill),
-                button(text("＋ New shortcut").size(12))
+                button(text(self.tr("＋ New shortcut")).size(12))
                     .style(accent_button_style)
                     .on_press(Message::CreateRequestShortcut),
             ]
@@ -7989,18 +8380,18 @@ impl App {
 
             let summary = container(
                 column![
-                    text("AT A GLANCE").size(10).color(MUTED_COLOR),
-                    text(summary_line).size(12).color(TEXT_COLOR),
+                    text(self.tr("AT A GLANCE")).size(10).color(theme::muted()),
+                    text(summary_line).size(12).color(theme::text_color()),
                     text("The key works from any app while Thandy is running.")
                         .size(11)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 ]
                 .spacing(4),
             )
             .padding([10, 12])
             .width(Length::Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(ACCENT_DARK)),
+                background: Some(Background::Color(theme::accent_dark())),
                 border: Border::default().rounded(6),
                 ..container::Style::default()
             });
@@ -8022,14 +8413,14 @@ impl App {
                     self.shortcut_input_kind.explanation()
                 ))
                 .size(11)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             ]
             .spacing(6);
             if matches!(self.shortcut_input_kind, ShortcutInputKind::AudioRecording) {
                 capture_controls = capture_controls
                     .push(
                         checkbox(self.shortcut_hold_to_record)
-                            .label("Start recording when I press the shortcut")
+                            .label(self.tr("Start recording when I press the shortcut"))
                             .text_size(13)
                             .on_toggle(Message::ShortcutHoldToRecordToggled),
                     )
@@ -8040,7 +8431,7 @@ impl App {
                             "Opens the small audio window so you can record, review and send manually."
                         })
                         .size(11)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     );
             }
             let capture_step = shortcut_step(
@@ -8073,18 +8464,18 @@ impl App {
                     button(
                         row![
                             column![
-                                text(request_label).size(13).color(TEXT_COLOR),
+                                text(request_label).size(13).color(theme::text_color()),
                                 text(if selected_request.is_some() {
                                     "Click to choose another request"
                                 } else {
                                     "Choose from the requests saved in API Studio"
                                 })
                                 .size(10)
-                                .color(MUTED_COLOR),
+                                .color(theme::muted()),
                             ]
                             .spacing(3),
                             iced::widget::Space::new().width(Length::Fill),
-                            text("⌕").size(20).color(ACCENT_COLOR),
+                            text("⌕").size(20).color(theme::accent()),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -8104,7 +8495,9 @@ impl App {
             let clear_key: Element<'_, Message> = if self.shortcut_hotkey.is_empty() {
                 iced::widget::Space::new().into()
             } else {
-                button("Clear").on_press(Message::ClearShortcutKey).into()
+                button(self.tr("Clear"))
+                    .on_press(Message::ClearShortcutKey)
+                    .into()
             };
             let trigger_input = if self.shortcut_capture_active {
                 text_input("Press your shortcut…", "")
@@ -8123,7 +8516,7 @@ impl App {
                 "Choose the trigger key and name it",
                 "The key works from any app while Thandy is running. The name appears in the list on the left.",
                 column![
-                    text("Trigger key").size(12).color(MUTED_COLOR),
+                    text(self.tr("Trigger key")).size(12).color(theme::muted()),
                     row![
                         trigger_input.width(Length::Fill),
                         button(if self.shortcut_capture_active {
@@ -8156,11 +8549,11 @@ impl App {
                     .size(11)
                     .width(Length::Fill)
                     .color(if self.shortcut_hotkey_feedback.is_empty() {
-                        MUTED_COLOR
+                        theme::muted()
                     } else {
-                        DANGER_COLOR
+                        theme::danger()
                     }),
-                    text("Shortcut name").size(12).color(MUTED_COLOR),
+                    text(self.tr("Shortcut name")).size(12).color(theme::muted()),
                     input(
                         InputTarget::ShortcutName,
                         "e.g. Send screenshot to support",
@@ -8172,7 +8565,7 @@ impl App {
             );
 
             let advanced_content: Element<'_, Message> = column![
-                text("Fixed file (optional)").size(12).color(MUTED_COLOR),
+                text(self.tr("Fixed file (optional)")).size(12).color(theme::muted()),
                 row![
                     button(if self.shortcut_file_path.is_empty() {
                         "No file selected · use the input window instead"
@@ -8181,34 +8574,34 @@ impl App {
                     })
                     .width(Length::Fill)
                     .on_press(Message::PickShortcutFile),
-                    button("Choose file")
+                    button(self.tr("Choose file"))
                         .style(selected_button_style)
                         .on_press(Message::PickShortcutFile),
-                    button("Clear").on_press(Message::ClearShortcutFile),
+                    button(self.tr("Clear")).on_press(Message::ClearShortcutFile),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 text("When set, Thandy always sends this file as multipart `file` and skips the input window.")
                     .size(11)
-                    .color(MUTED_COLOR),
-                text("Transform the text before sending").size(12).color(MUTED_COLOR),
+                    .color(theme::muted()),
+                text(self.tr("Transform the text before sending")).size(12).color(theme::muted()),
                 row![
                     checkbox(self.shortcut_preprocess_trim)
-                        .label("Trim")
+                        .label(self.tr("Trim"))
                         .on_toggle(Message::ShortcutTrimToggled),
                     checkbox(self.shortcut_preprocess_uppercase)
-                        .label("Uppercase")
+                        .label(self.tr("Uppercase"))
                         .on_toggle(Message::ShortcutUppercaseToggled),
                     checkbox(self.shortcut_preprocess_strip_html)
-                        .label("Strip HTML")
+                        .label(self.tr("Strip HTML"))
                         .on_toggle(Message::ShortcutStripHtmlToggled),
                     checkbox(self.shortcut_preprocess_base64)
-                        .label("Base64 encode")
+                        .label(self.tr("Base64 encode"))
                         .on_toggle(Message::ShortcutBase64Toggled),
                 ]
                 .spacing(12)
                 .wrap(),
-                text("JSON field to show and copy (optional)").size(12).color(MUTED_COLOR),
+                text(self.tr("JSON field to show and copy (optional)")).size(12).color(theme::muted()),
                 input(
                     InputTarget::ShortcutJsonPointer,
                     "e.g. result.text or /result/text",
@@ -8216,14 +8609,14 @@ impl App {
                 ),
                 text("When set, both the response display and the clipboard receive only this field. Leave empty to use the whole response.")
                     .size(11)
-                    .color(MUTED_COLOR),
-                text("After the response").size(12).color(MUTED_COLOR),
+                    .color(theme::muted()),
+                text(self.tr("After the response")).size(12).color(theme::muted()),
                 row![
                     checkbox(self.shortcut_output_copy)
-                        .label("Copy response to clipboard")
+                        .label(self.tr("Copy response to clipboard"))
                         .on_toggle(Message::ShortcutOutputCopyToggled),
                     checkbox(self.shortcut_output_notify)
-                        .label("Notify")
+                        .label(self.tr("Notify"))
                         .on_toggle(Message::ShortcutOutputNotifyToggled),
                     input(
                         InputTarget::ShortcutOutputSave,
@@ -8236,10 +8629,10 @@ impl App {
                 .align_y(Alignment::Center),
                 text("Copy response to clipboard is on by default. It copies the selected JSON field, or the whole response when no field is set.")
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 text("Paths support {timestamp}, {date} and {action}. Relative paths are saved under the Thandy data folder.")
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             ]
             .spacing(8)
             .into();
@@ -8248,7 +8641,7 @@ impl App {
             } else {
                 text("Fixed file, JSON field, text cleanup, and response outputs.")
                     .size(11)
-                    .color(MUTED_COLOR)
+                    .color(theme::muted())
                     .into()
             };
             let advanced = container(
@@ -8274,10 +8667,10 @@ impl App {
                     "New shortcut"
                 })
                 .size(23)
-                .color(TEXT_COLOR),
+                .color(theme::text_color()),
                 text("Build it in three steps: choose what to capture, the request that receives it, and the key that triggers it.")
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 summary,
                 capture_step,
                 request_step,
@@ -8290,22 +8683,22 @@ impl App {
                 form = form.push(
                     text(selected_action.map_or("", |action| action.description.as_str()))
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 );
             }
             form = form.push(
                 text("Saved shortcuts appear on the left and keep working even when the main window is closed.")
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             );
             let issues = self.shortcut_form_issues();
             let validation: Element<'_, Message> = if issues.is_empty() {
                 container(
                     row![
-                        text("✓").size(13).color(SUCCESS_COLOR),
+                        text("✓").size(13).color(theme::success()),
                         text("Everything is set. Save to register this key with GNOME.")
                             .size(11)
-                            .color(SUCCESS_COLOR),
+                            .color(theme::success()),
                     ]
                     .spacing(7)
                     .align_y(Alignment::Center),
@@ -8313,38 +8706,43 @@ impl App {
                 .padding([7, 10])
                 .width(Length::Fill)
                 .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba8(17, 49, 44, 0.85))),
+                    background: Some(Background::Color(theme::active_tokens().status_success_bg)),
                     border: Border::default().rounded(6),
                     ..container::Style::default()
                 })
                 .into()
             } else {
                 let mut checklist =
-                    column![text("TO FINISH").size(10).color(MUTED_COLOR)].spacing(3);
+                    column![text("TO FINISH").size(10).color(theme::muted())].spacing(3);
                 for issue in &issues {
-                    checklist =
-                        checklist.push(text(format!("• {issue}")).size(11).color(TEXT_COLOR));
+                    checklist = checklist.push(
+                        text(format!("• {issue}"))
+                            .size(11)
+                            .color(theme::text_color()),
+                    );
                 }
                 checklist = checklist.push(
                     text("Saving now would stop on the first item above.")
                         .size(10)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 );
                 container(checklist)
                     .padding([7, 10])
                     .width(Length::Fill)
                     .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba8(56, 31, 38, 0.85))),
+                        background: Some(Background::Color(
+                            theme::active_tokens().status_danger_bg,
+                        )),
                         border: Border::default().rounded(6),
                         ..container::Style::default()
                     })
                     .into()
             };
             let mut form_actions = row![
-                button("Save shortcut")
+                button(self.tr("Save shortcut"))
                     .style(primary_button_style)
                     .on_press(Message::SaveRequestShortcut),
-                button("Cancel").on_press(Message::CancelShortcutEdit),
+                button(self.tr("Cancel")).on_press(Message::CancelShortcutEdit),
                 iced::widget::Space::new().width(Length::Fill),
             ]
             .spacing(9)
@@ -8358,24 +8756,28 @@ impl App {
                                 .height(Length::Fixed(18.0)),
                         )
                         .style(|_| container::Style {
-                            background: Some(Background::Color(BORDER_COLOR)),
+                            background: Some(Background::Color(theme::border())),
                             ..container::Style::default()
                         }),
                     )
-                    .push(button("Run request").on_press(Message::RunRequestShortcut(id)))
-                    .push(button("Export…").on_press(Message::ContextAction(
+                    .push(button(self.tr("Run request")).on_press(Message::RunRequestShortcut(id)))
+                    .push(button(self.tr("Export…")).on_press(Message::ContextAction(
                         Selection::Shortcut(id),
                         ContextAction::Export,
                     )))
-                    .push(button("Delete").style(danger_button_style).on_press(
-                        Message::OpenDialog(Dialog::DeleteItem(Selection::Shortcut(id))),
-                    ));
+                    .push(
+                        button(self.tr("Delete"))
+                            .style(danger_button_style)
+                            .on_press(Message::OpenDialog(Dialog::DeleteItem(
+                                Selection::Shortcut(id),
+                            ))),
+                    );
             }
             if let Some(action) = selected_action {
                 form = form.push(
                     text(format!("Saved shortcut · {}", action.id))
                         .size(10)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 );
             }
             column![
@@ -8414,31 +8816,31 @@ impl App {
                     .map(|hotkey| format!("Press {hotkey} to run this action."))
                     .unwrap_or_else(|| "No keyboard shortcut is assigned yet.".to_owned());
                 column![
-                    text(&action.name).size(24).color(TEXT_COLOR),
+                    text(&action.name).size(24).color(theme::text_color()),
                     text(format!("{} input", shortcut_input_label(&action.input.kind)))
                         .size(12)
-                        .color(ACCENT_COLOR),
-                    text(request_summary).size(13).color(MUTED_COLOR),
-                    text(hotkey_label).size(12).color(ACCENT_COLOR),
+                        .color(theme::accent()),
+                    text(request_summary).size(13).color(theme::muted()),
+                    text(hotkey_label).size(12).color(theme::accent()),
                     if request_id.is_none() {
                         text("This input type is saved as an action, but its runtime is not available yet.")
                             .size(12)
-                            .color(MUTED_COLOR)
+                            .color(theme::muted())
                     } else {
-                        text(action.description.as_str()).size(12).color(MUTED_COLOR)
+                        text(action.description.as_str()).size(12).color(theme::muted())
                     },
                     row![
-                        button("Run request")
+                        button(self.tr("Run request"))
                             .style(accent_button_style)
                             .on_press_maybe(request_id.map(|_| Message::RunRequestShortcut(action.id))),
-                        button("Edit")
+                        button(self.tr("Edit"))
                             .on_press_maybe(request_id.map(|_| Message::Select(Selection::Shortcut(action.id)))),
                         iced::widget::Space::new().width(Length::Fill),
-                        button("Export…").on_press(Message::ContextAction(
+                        button(self.tr("Export…")).on_press(Message::ContextAction(
                             Selection::Shortcut(action.id),
                             ContextAction::Export,
                         )),
-                        button("Delete").style(danger_button_style).on_press(
+                        button(self.tr("Delete")).style(danger_button_style).on_press(
                             Message::ContextAction(
                                 Selection::Shortcut(action.id),
                                 ContextAction::Delete,
@@ -8507,19 +8909,19 @@ impl App {
                 }
                 let input_cards: Element<'_, Message> = grid.into();
                 column![
-                    text("Shortcuts").size(25).color(TEXT_COLOR),
+                    text(self.tr("Shortcuts")).size(25).color(theme::text_color()),
                     text("A shortcut is a trigger key + a capture + a saved request. Press the key anywhere and Thandy gathers the input, runs the request, and applies the outputs you chose.")
                         .size(13)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     container(
                         row![
-                            text("1  Press the key").size(12).color(TEXT_COLOR),
-                            text("→").size(12).color(MUTED_COLOR),
-                            text("2  Capture the input").size(12).color(TEXT_COLOR),
-                            text("→").size(12).color(MUTED_COLOR),
-                            text("3  Run the request").size(12).color(TEXT_COLOR),
-                            text("→").size(12).color(MUTED_COLOR),
-                            text("4  Show, copy or notify").size(12).color(TEXT_COLOR),
+                            text("1  Press the key").size(12).color(theme::text_color()),
+                            text("→").size(12).color(theme::muted()),
+                            text("2  Capture the input").size(12).color(theme::text_color()),
+                            text("→").size(12).color(theme::muted()),
+                            text("3  Run the request").size(12).color(theme::text_color()),
+                            text("→").size(12).color(theme::muted()),
+                            text("4  Show, copy or notify").size(12).color(theme::text_color()),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center)
@@ -8530,11 +8932,11 @@ impl App {
                     .style(context_menu_style),
                     text("Start by choosing what you want to capture:")
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     input_cards,
                     text("Need a request first? Create one in API Studio and reuse it here.")
                         .size(11)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 ]
                 .spacing(12)
                 .into()
@@ -8577,26 +8979,26 @@ impl App {
                 let method = request.method.to_uppercase();
                 let method_color = match method.as_str() {
                     "GET" => Color::from_rgb8(112, 185, 255),
-                    "POST" => ACCENT_COLOR,
+                    "POST" => theme::accent(),
                     "PUT" | "PATCH" => Color::from_rgb8(246, 188, 96),
-                    "DELETE" => DANGER_COLOR,
-                    _ => MUTED_COLOR,
+                    "DELETE" => theme::danger(),
+                    _ => theme::muted(),
                 };
                 results = results.push(
                     button(
                         row![
                             column![
-                                text(&request.name).size(13).color(TEXT_COLOR),
+                                text(&request.name).size(13).color(theme::text_color()),
                                 text(format!("{}  {}", method, request.url))
                                     .size(11)
-                                    .color(MUTED_COLOR),
-                                text(location).size(10).color(MUTED_COLOR),
+                                    .color(theme::muted()),
+                                text(location).size(10).color(theme::muted()),
                             ]
                             .spacing(3),
                             iced::widget::Space::new().width(Length::Fill),
-                            text("Select").size(11).color(
+                            text(self.tr("Select")).size(11).color(
                                 if self.shortcut_request_id == Some(id) {
-                                    ACCENT_COLOR
+                                    theme::accent()
                                 } else {
                                     method_color
                                 }
@@ -8617,10 +9019,12 @@ impl App {
                 results = results.push(
                     container(
                         column![
-                            text("No requests found").size(13).color(TEXT_COLOR),
-                            text("Try a different name, method, URL, or folder.")
+                            text(self.tr("No requests found"))
+                                .size(13)
+                                .color(theme::text_color()),
+                            text(self.tr("Try a different name, method, URL, or folder."))
                                 .size(11)
-                                .color(MUTED_COLOR),
+                                .color(theme::muted()),
                         ]
                         .spacing(4),
                     )
@@ -8630,10 +9034,12 @@ impl App {
             let dialog = column![
                 row![
                     column![
-                        text("Choose a request").size(20).color(TEXT_COLOR),
+                        text(self.tr("Choose a request"))
+                            .size(20)
+                            .color(theme::text_color()),
                         text("Select the saved API request this shortcut should run.")
                             .size(12)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     ]
                     .spacing(4),
                     iced::widget::Space::new().width(Length::Fill),
@@ -8656,9 +9062,9 @@ impl App {
                         }
                     ))
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                     iced::widget::Space::new().width(Length::Fill),
-                    button("Cancel").on_press(Message::ToggleShortcutRequestPicker),
+                    button(self.tr("Cancel")).on_press(Message::ToggleShortcutRequestPicker),
                 ]
                 .align_y(Alignment::Center),
             ]
@@ -8695,12 +9101,12 @@ impl App {
                 .unwrap_or("File");
             attachments = attachments.push(
                 row![
-                    text(filename).size(12).color(TEXT_COLOR),
+                    text(filename).size(12).color(theme::text_color()),
                     text(path.to_string_lossy().to_string())
                         .size(10)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     iced::widget::Space::new().width(Length::Fill),
-                    button("Remove").on_press(Message::ShortcutInputFileRemoved(index)),
+                    button(self.tr("Remove")).on_press(Message::ShortcutInputFileRemoved(index)),
                 ]
                 .spacing(7)
                 .align_y(Alignment::Center),
@@ -8726,7 +9132,7 @@ impl App {
                             .interaction(iced::mouse::Interaction::Crosshair)
                             .into()
                     }
-                    None => container(text("Screenshot preview unavailable").color(MUTED_COLOR))
+                    None => container(text(self.tr("Screenshot preview unavailable")).color(theme::muted()))
                         .height(Length::Fixed(260.0))
                         .center_x(Length::Fill)
                         .center_y(Length::Fill)
@@ -8817,7 +9223,7 @@ impl App {
                         border: Border::default()
                             .rounded(10)
                             .width(1)
-                            .color(BORDER_COLOR),
+                            .color(theme::border()),
                         ..container::Style::default()
                     });
 
@@ -8851,24 +9257,24 @@ impl App {
                         iced::widget::Space::new().width(Length::Fill),
                         text("Wrap the capture in a macOS, Windows or Linux title bar.")
                             .size(11)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     ]
                     .spacing(16)
                     .align_y(Alignment::End),
                 );
 
                 let tool_group = column![
-                    text("Tool").size(10).color(MUTED_COLOR),
+                    text(self.tr("Tool")).size(10).color(theme::muted()),
                     row(tool_row).spacing(6).align_y(Alignment::Center),
                 ]
                 .spacing(4);
                 let size_group = column![
-                    text("Stroke").size(10).color(MUTED_COLOR),
+                    text(self.tr("Stroke")).size(10).color(theme::muted()),
                     row(size_row).spacing(6).align_y(Alignment::Center),
                 ]
                 .spacing(4);
                 let color_group = column![
-                    text("Color").size(10).color(MUTED_COLOR),
+                    text(self.tr("Color")).size(10).color(theme::muted()),
                     row(color_row).spacing(6).align_y(Alignment::Center),
                 ]
                 .spacing(4);
@@ -8887,7 +9293,7 @@ impl App {
                         .align_y(Alignment::Center),
                         text("Pick a tool, then drag on the preview above to draw.")
                             .size(11)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     ]
                     .spacing(10),
                 );
@@ -8896,32 +9302,32 @@ impl App {
                     "ADJUST",
                     column![
                         row![
-                            button("Undo")
+                            button(self.tr("Undo"))
                                 .on_press_maybe(can_undo.then_some(Message::ScreenshotUndo)),
-                            button("Redo")
+                            button(self.tr("Redo"))
                                 .on_press_maybe(can_redo.then_some(Message::ScreenshotRedo)),
                             vertical_separator(),
-                            button("Crop square").on_press(Message::ScreenshotCropSquare),
-                            button("Blur").on_press(Message::ScreenshotBlur),
-                            button("Clear drawings").on_press(Message::ScreenshotClear),
+                            button(self.tr("Crop square")).on_press(Message::ScreenshotCropSquare),
+                            button(self.tr("Blur")).on_press(Message::ScreenshotBlur),
+                            button(self.tr("Clear drawings")).on_press(Message::ScreenshotClear),
                             iced::widget::Space::new().width(Length::Fill),
-                            button("Copy to clipboard")
+                            button(self.tr("Copy to clipboard"))
                                 .style(primary_button_style)
                                 .on_press(Message::ScreenshotCopy),
-                            button("Save copy").on_press(Message::ScreenshotSave),
+                            button(self.tr("Save copy")).on_press(Message::ScreenshotSave),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                         text("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded and copied to the clipboard.")
                             .size(11)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                         text(if self.screenshot_clipboard_status.is_empty() {
                             "The capture is copied to your clipboard automatically."
                         } else {
                             &self.screenshot_clipboard_status
                         })
                         .size(11)
-                        .color(ACCENT_COLOR),
+                        .color(theme::accent()),
                     ]
                     .spacing(10),
                 );
@@ -8939,7 +9345,7 @@ impl App {
                 .into()
             }
             _ => column![
-                text("Text").size(12).color(MUTED_COLOR),
+                text("Text").size(12).color(theme::muted()),
                 text_editor(&self.shortcut_input_editor)
                     .placeholder("Write or paste text…")
                     .on_action(Message::ShortcutInputBodyAction)
@@ -8948,15 +9354,15 @@ impl App {
                     .style(editor_style)
                     .height(Length::Fill),
                 row![
-                    text("Attachments").size(12).color(MUTED_COLOR),
+                    text(self.tr("Attachments")).size(12).color(theme::muted()),
                     iced::widget::Space::new().width(Length::Fill),
-                    button("＋ Add files").on_press(Message::ShortcutInputPickFiles),
+                    button(self.tr("＋ Add files")).on_press(Message::ShortcutInputPickFiles),
                 ]
                 .align_y(Alignment::Center),
                 scrollable(attachments).height(Length::Fixed(100.0)),
                 text("Text is available to the request as {{input.text}}. Attachments are sent as multipart file fields.")
                     .size(11)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             ]
             .spacing(8)
             .into(),
@@ -8966,13 +9372,13 @@ impl App {
             column![
                 text(action.map_or("Shortcut input", |action| action.name.as_str()))
                     .size(20)
-                    .color(TEXT_COLOR),
+                    .color(theme::text_color()),
                 text(format!("This input will be sent with {request_name}."))
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 input_details,
                 row![
-                    button("Cancel").on_press(Message::ShortcutInputCancel),
+                    button(self.tr("Cancel")).on_press(Message::ShortcutInputCancel),
                     iced::widget::Space::new().width(Length::Fill),
                     button(text(format!("Send with {request_name}  →")))
                         .style(primary_button_style)
@@ -9019,9 +9425,9 @@ impl App {
                 row![
                     text(filename)
                         .size(13)
-                        .color(TEXT_COLOR)
+                        .color(theme::text_color())
                         .width(Length::Fill),
-                    button("Remove").on_press_maybe(
+                    button(self.tr("Remove")).on_press_maybe(
                         (!busy).then_some(Message::ShortcutInputFileRemoved(index))
                     ),
                 ]
@@ -9030,8 +9436,11 @@ impl App {
             );
         }
         if self.shortcut_input_files.is_empty() {
-            attachments =
-                attachments.push(text("No audio attached yet.").size(13).color(MUTED_COLOR));
+            attachments = attachments.push(
+                text(self.tr("No audio attached yet."))
+                    .size(13)
+                    .color(theme::muted()),
+            );
         }
 
         let response = match &self.audio_feedback {
@@ -9044,14 +9453,18 @@ impl App {
                         format!("Upload failed · HTTP {status}")
                     })
                     .size(15)
-                    .color(if sent { SUCCESS_COLOR } else { DANGER_COLOR }),
+                    .color(if sent {
+                        theme::success()
+                    } else {
+                        theme::danger()
+                    }),
                     text(if body.trim().is_empty() {
                         "The server returned no response body."
                     } else {
                         body
                     })
                     .size(13)
-                    .color(TEXT_COLOR),
+                    .color(theme::text_color()),
                 ]
                 .spacing(8),
             )),
@@ -9068,18 +9481,22 @@ impl App {
                     "Record a new clip or attach an audio file.".to_owned()
                 })
                 .size(14)
-                .color(if recording { DANGER_COLOR } else { TEXT_COLOR }),
+                .color(if recording {
+                    theme::danger()
+                } else {
+                    theme::text_color()
+                }),
                 row![
                     if recording {
-                        button("Stop recording")
+                        button(self.tr("Stop recording"))
                             .style(danger_button_style)
                             .on_press(Message::StopAudioRecording)
                     } else {
-                        button("Start recording")
+                        button(self.tr("Start recording"))
                             .style(accent_button_style)
                             .on_press_maybe((!busy).then_some(Message::StartAudioRecording))
                     },
-                    button("Choose audio file").on_press_maybe(
+                    button(self.tr("Choose audio file")).on_press_maybe(
                         (!busy && !recording).then_some(Message::ShortcutInputPickFiles)
                     ),
                 ]
@@ -9089,32 +9506,32 @@ impl App {
             .spacing(10),
         );
         let feedback = match &self.audio_feedback {
-            AudioFeedback::Error(error) => Some(text(error).size(12).color(DANGER_COLOR)),
+            AudioFeedback::Error(error) => Some(text(error).size(12).color(theme::danger())),
             AudioFeedback::Sending => Some(
-                text("Uploading audio and waiting for the API response…")
+                text(self.tr("Uploading audio and waiting for the API response…"))
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             ),
             AudioFeedback::Response { .. } if !sent => Some(
-                text("Your audio is still attached. Check the response and try again.")
+                text(self.tr("Your audio is still attached. Check the response and try again."))
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             ),
             AudioFeedback::Response { status, .. } => Some(
                 text(format!("Audio sent · HTTP {status}"))
                     .size(12)
-                    .color(SUCCESS_COLOR),
+                    .color(theme::success()),
             ),
             _ => None,
         };
         let send_button = if sending {
-            button("Sending…").style(primary_button_style)
+            button(self.tr("Sending…")).style(primary_button_style)
         } else if sent {
-            button("Done")
+            button(self.tr("Done"))
                 .style(primary_button_style)
                 .on_press(Message::ShortcutInputCancel)
         } else {
-            button("Send audio")
+            button(self.tr("Send audio"))
                 .style(primary_button_style)
                 .on_press_maybe(can_send.then_some(Message::ShortcutInputSubmit))
         };
@@ -9122,10 +9539,12 @@ impl App {
             column![
                 self.window_titlebar(window, "AUDIO RECORDING", false),
                 column![
-                    text("Record or upload audio").size(22).color(TEXT_COLOR),
+                    text(self.tr("Record or upload audio"))
+                        .size(22)
+                        .color(theme::text_color()),
                     text(format!("Send to {request_name}"))
                         .size(13)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 ]
                 .spacing(4),
                 scrollable(
@@ -9145,11 +9564,11 @@ impl App {
                 feedback,
                 row![
                     if sending {
-                        Some(button("Cancel upload").on_press(Message::CancelRun))
+                        Some(button(self.tr("Cancel upload")).on_press(Message::CancelRun))
                     } else if sent {
                         None
                     } else {
-                        Some(button("Cancel").on_press(Message::ShortcutInputCancel))
+                        Some(button(self.tr("Cancel")).on_press(Message::ShortcutInputCancel))
                     },
                     iced::widget::Space::new().width(Length::Fill),
                     send_button,
@@ -9177,12 +9596,16 @@ impl App {
                     row![
                         text(if active { "●" } else { "○" })
                             .size(10)
-                            .color(if active { SUCCESS_COLOR } else { MUTED_COLOR }),
+                            .color(if active {
+                                theme::success()
+                            } else {
+                                theme::muted()
+                            }),
                         column![
-                            text(&endpoint.name).size(12).color(TEXT_COLOR),
+                            text(&endpoint.name).size(12).color(theme::text_color()),
                             text(if active { "Active" } else { "Stopped" })
                                 .size(10)
-                                .color(MUTED_COLOR),
+                                .color(theme::muted()),
                         ]
                         .spacing(1),
                     ]
@@ -9200,17 +9623,17 @@ impl App {
         }
         let sidebar = column![
             row![
-                text("ENDPOINTS").size(11).color(MUTED_COLOR),
+                text(self.tr("ENDPOINTS")).size(11).color(theme::muted()),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋ Webhook")
+                button(self.tr("＋ Webhook"))
                     .style(accent_button_style)
                     .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Webhook))),
             ]
             .align_y(Alignment::Center),
             scrollable(endpoint_list).height(Length::Fill),
-            text("Each endpoint gets its own stable path.")
+            text(self.tr("Each endpoint gets its own stable path."))
                 .size(10)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
         ]
         .spacing(8)
         .height(Length::Fill);
@@ -9235,16 +9658,16 @@ impl App {
             let mut config = column![
                 row![
                     column![
-                        text(&webhook.name).size(22).color(TEXT_COLOR),
+                        text(&webhook.name).size(22).color(theme::text_color()),
                         text(status_label).size(11).color(if active {
-                            SUCCESS_COLOR
+                            theme::success()
                         } else {
-                            MUTED_COLOR
+                            theme::muted()
                         }),
                     ]
                     .spacing(2),
                     iced::widget::Space::new().width(Length::Fill),
-                    button("Delete")
+                    button(self.tr("Delete"))
                         .style(danger_button_style)
                         .on_press(Message::OpenDialog(Dialog::DeleteWebhook(webhook.id))),
                 ]
@@ -9275,7 +9698,9 @@ impl App {
                         &self.webhook_content_type
                     )
                 ),
-                text("Response body").size(12).color(MUTED_COLOR),
+                text(self.tr("Response body"))
+                    .size(12)
+                    .color(theme::muted()),
                 text_editor(&self.webhook_body_editor)
                     .id(EditableTarget::WebhookResponseBody.widget_id())
                     .placeholder("Response body returned to every request")
@@ -9302,7 +9727,7 @@ impl App {
                     }),
                     endpoint_url
                         .as_ref()
-                        .map(|_| button("Copy URL").on_press(Message::CopyWebhookUrl)),
+                        .map(|_| button(self.tr("Copy URL")).on_press(Message::CopyWebhookUrl)),
                     if tunnel::find_cloudflared().is_none() {
                         Some(
                             button(if self.tunnel_installing {
@@ -9322,22 +9747,24 @@ impl App {
             ]
             .spacing(10);
             if let Some(url) = endpoint_url {
-                config = config.push(text(url).size(11).color(ACCENT_COLOR));
+                config = config.push(text(url).size(11).color(theme::accent()));
             } else {
                 config = config.push(
                     text(format!("Endpoint path: /hooks/{}", webhook.id))
                         .size(11)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 );
             }
             config = config.push(
                 text("The public hostname is temporary; this webhook path stays the same. Anyone with the URL can send requests.")
                     .size(10)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             );
             let mut received = column![
                 row![
-                    text("Recent requests").size(14).color(TEXT_COLOR),
+                    text(self.tr("Recent requests"))
+                        .size(14)
+                        .color(theme::text_color()),
                     iced::widget::Space::new().width(Length::Fill),
                     text(format!(
                         "{} / {}",
@@ -9348,7 +9775,7 @@ impl App {
                         self.webhook_retention
                     ))
                     .size(10)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
                 ]
                 .align_y(Alignment::Center),
             ]
@@ -9361,9 +9788,9 @@ impl App {
                 .collect::<Vec<_>>();
             if logs.is_empty() {
                 received = received.push(
-                    text("Requests sent to this URL will appear here.")
+                    text(self.tr("Requests sent to this URL will appear here."))
                         .size(11)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 );
             } else {
                 for (_, request) in logs.into_iter().rev() {
@@ -9374,12 +9801,12 @@ impl App {
                                 text(&request.method)
                                     .font(iced::Font::MONOSPACE)
                                     .size(10)
-                                    .color(ACCENT_COLOR),
+                                    .color(theme::accent()),
                                 text(format!("{}  ·  {}", request.response_status, time))
                                     .size(10)
-                                    .color(MUTED_COLOR),
+                                    .color(theme::muted()),
                                 iced::widget::Space::new().width(Length::Fill),
-                                text(&request.path).size(10).color(TEXT_COLOR),
+                                text(&request.path).size(10).color(theme::text_color()),
                             ]
                             .spacing(7)
                             .align_y(Alignment::Center),
@@ -9397,7 +9824,9 @@ impl App {
                             container(
                                 scrollable(
                                     column![
-                                        text("Request headers").size(10).color(MUTED_COLOR),
+                                        text(self.tr("Request headers"))
+                                            .size(10)
+                                            .color(theme::muted()),
                                         text(
                                             request
                                                 .headers
@@ -9411,8 +9840,10 @@ impl App {
                                         )
                                         .font(iced::Font::MONOSPACE)
                                         .size(10)
-                                        .color(TEXT_COLOR),
-                                        text("Request body").size(10).color(MUTED_COLOR),
+                                        .color(theme::text_color()),
+                                        text(self.tr("Request body"))
+                                            .size(10)
+                                            .color(theme::muted()),
                                         text(if request.body.is_empty() {
                                             "(empty)"
                                         } else {
@@ -9420,7 +9851,7 @@ impl App {
                                         })
                                         .font(iced::Font::MONOSPACE)
                                         .size(10)
-                                        .color(TEXT_COLOR),
+                                        .color(theme::text_color()),
                                     ]
                                     .spacing(4),
                                 )
@@ -9448,11 +9879,11 @@ impl App {
             .into()
         } else {
             column![
-                text("Webhooks").size(25).color(TEXT_COLOR),
+                text(self.tr("Webhooks")).size(25).color(theme::text_color()),
                 text("Create a public endpoint, choose the response, then start it for up to 168 hours.")
                     .size(13)
-                    .color(MUTED_COLOR),
-                button("Create webhook")
+                    .color(theme::muted()),
+                button(self.tr("Create webhook"))
                     .style(primary_button_style)
                     .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Webhook))),
             ]
@@ -9490,7 +9921,7 @@ impl App {
         let drag_region = mouse_area(
             row![
                 brand_icon(24.0),
-                text(title).size(14).color(TEXT_COLOR),
+                text(title).size(14).color(theme::text_color()),
                 iced::widget::Space::new().width(Length::Fill),
             ]
             .spacing(9)
@@ -9526,17 +9957,17 @@ impl App {
         container(
             row![
                 column![
-                    text("Start Thandy with your computer?")
+                    text(self.tr("Start Thandy with your computer?"))
                         .size(15)
-                        .color(TEXT_COLOR),
+                        .color(theme::text_color()),
                     text("It will stay in the background so global shortcuts keep working.")
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 ]
                 .spacing(2),
                 iced::widget::Space::new().width(Length::Fill),
-                button("Not now").on_press(Message::StartupPermission(false)),
-                button("Allow startup")
+                button(self.tr("Not now")).on_press(Message::StartupPermission(false)),
+                button(self.tr("Allow startup"))
                     .style(primary_button_style)
                     .on_press(Message::StartupPermission(true)),
             ]
@@ -9557,25 +9988,53 @@ impl App {
             let identity = item.identity();
             let content: Element<'_, Message> = if item.is_image() {
                 let thumbnail: Element<'_, Message> = match item.image_bytes() {
-                    Some(bytes) => iced::widget::image(iced::widget::image::Handle::from_bytes(
-                        bytes,
-                    ))
-                    .width(Length::Fixed(52.0))
-                    .height(Length::Fixed(36.0))
-                    .content_fit(iced::ContentFit::Contain)
-                    .into(),
-                    None => text("PNG").size(12).color(MUTED_COLOR).into(),
+                    Some(bytes) => {
+                        iced::widget::image(iced::widget::image::Handle::from_bytes(bytes))
+                            .width(Length::Fixed(52.0))
+                            .height(Length::Fixed(36.0))
+                            .content_fit(iced::ContentFit::Contain)
+                            .into()
+                    }
+                    None => text("PNG").size(12).color(theme::muted()).into(),
                 };
                 row![
                     thumbnail,
                     column![
-                        text(item.image_label()).size(12).color(TEXT_COLOR),
-                        text("Image copied to clipboard").size(10).color(MUTED_COLOR),
+                        text(item.image_label()).size(12).color(theme::text_color()),
+                        text(self.tr("Image copied to clipboard"))
+                            .size(10)
+                            .color(theme::muted()),
                     ]
                     .spacing(1),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
+                .into()
+            } else if item.is_files() {
+                column![
+                    text(item.display_name())
+                        .size(13)
+                        .color(theme::text_color()),
+                    text(format!(
+                        "{} file{} copied to clipboard · paths are restored with the selection",
+                        item.files.len(),
+                        if item.files.len() == 1 { "" } else { "s" }
+                    ))
+                    .size(10)
+                    .color(theme::muted()),
+                ]
+                .spacing(1)
+                .into()
+            } else if item.is_rich() {
+                column![
+                    text(item.display_name())
+                        .size(13)
+                        .color(theme::text_color()),
+                    text("Rich text (HTML + plain fallback) copied to clipboard")
+                        .size(10)
+                        .color(theme::muted()),
+                ]
+                .spacing(1)
                 .into()
             } else {
                 let preview = item.text.chars().take(220).collect::<String>();
@@ -9584,7 +10043,7 @@ impl App {
                 } else {
                     preview
                 };
-                text(preview).size(13).color(TEXT_COLOR).into()
+                text(preview).size(13).color(theme::text_color()).into()
             };
             entries = entries.push(
                 container(
@@ -9623,15 +10082,15 @@ impl App {
                 container(
                     column![
                         text(if self.clipboard_items.is_empty() {
-                            "Your copied text and images will appear here."
+                            "Your copied text, images, files and rich text will appear here."
                         } else {
                             "No clipboard items match this search."
                         })
                         .size(14)
-                        .color(TEXT_COLOR),
-                        text("Select an item to restore it to the clipboard.")
+                        .color(theme::text_color()),
+                        text(self.tr("Select an item to restore it to the clipboard."))
                             .size(12)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     ]
                     .spacing(6),
                 )
@@ -9641,20 +10100,20 @@ impl App {
 
         container(
             column![
-                self.window_titlebar(window_id, "CLIPBOARD HISTORY", false),
+                self.window_titlebar(window_id, self.tr("CLIPBOARD HISTORY"), false),
                 row![
                     column![
-                        text("Recent copies").size(18).color(TEXT_COLOR),
+                        text(self.tr("Recent copies")).size(18).color(theme::text_color()),
                         text(format!(
                             "{visible_count} {} · Type to filter · ↑ ↓ to navigate · Enter to copy · Esc closes",
                             if visible_count == 1 { "item" } else { "items" }
                         ))
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     ]
                     .spacing(2),
                     iced::widget::Space::new().width(Length::Fill),
-                    button("Clear recent")
+                    button(self.tr("Clear recent"))
                         .style(neutral_button_style)
                         .on_press_maybe(self.clipboard_items.iter().any(|item| !item.favorite).then_some(
                             Message::OpenDialog(Dialog::ClearCopies(WindowKind::ClipboardHistory)),
@@ -9673,9 +10132,9 @@ impl App {
                 })
                 .size(11)
                 .color(if self.clipboard_feedback.is_empty() {
-                    MUTED_COLOR
+                    theme::muted()
                 } else {
-                    ACCENT_COLOR
+                    theme::accent()
                 }),
                 sensor(
                     scrollable(entries)
@@ -9694,7 +10153,7 @@ impl App {
             .height(Length::Fill),
         )
         .style(|_| container::Style {
-            background: Some(Background::Color(CANVAS)),
+            background: Some(Background::Color(theme::canvas())),
             ..container::Style::default()
         })
         .width(Length::Fill)
@@ -9703,24 +10162,27 @@ impl App {
     }
 
     fn response_panel(&self) -> Element<'_, Message> {
+        let tokens = theme::active_tokens();
         let (badge_text, badge_color, badge_background) = if self.response_status.is_empty() {
-            ("Waiting for request", MUTED_COLOR, PANEL_RAISED)
+            ("Waiting for request", theme::muted(), theme::panel_raised())
+        } else if self.response_status.starts_with("HTTP 2") {
+            (
+                self.response_status.as_str(),
+                tokens.success,
+                tokens.status_success_bg,
+            )
+        } else if self.response_status.starts_with("HTTP 3") {
+            (
+                self.response_status.as_str(),
+                tokens.warning,
+                tokens.status_warning_bg,
+            )
         } else {
-            let color = if self.response_status.starts_with("HTTP 2") {
-                SUCCESS_COLOR
-            } else if self.response_status.starts_with("HTTP 3") {
-                Color::from_rgb8(246, 188, 96)
-            } else {
-                DANGER_COLOR
-            };
-            let background = if color == SUCCESS_COLOR {
-                Color::from_rgb8(17, 49, 44)
-            } else if color == DANGER_COLOR {
-                Color::from_rgb8(56, 31, 38)
-            } else {
-                Color::from_rgb8(61, 48, 30)
-            };
-            (self.response_status.as_str(), color, background)
+            (
+                self.response_status.as_str(),
+                tokens.danger,
+                tokens.status_danger_bg,
+            )
         };
         let badge = container(text(badge_text).size(12).color(badge_color))
             .style(move |_| container::Style {
@@ -9732,10 +10194,12 @@ impl App {
         let body: Element<'_, Message> = if self.response_status.is_empty() {
             container(
                 column![
-                    text("Response appears here").size(16).color(TEXT_COLOR),
-                    text("Send a request to inspect its status, headers and body.")
+                    text(self.tr("Response appears here"))
+                        .size(16)
+                        .color(theme::text_color()),
+                    text(self.tr("Send a request to inspect its status, headers and body."))
                         .size(13)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 ]
                 .spacing(6)
                 .align_x(Alignment::Center),
@@ -9751,6 +10215,7 @@ impl App {
                     if self.response_tab == ResponseTab::Body
                         && self.response_content_type.starts_with("image/")
                         && !self.response_bytes.is_empty()
+                        && !self.response_preview_is_hex()
                     {
                         container(
                             iced::widget::image(iced::widget::image::Handle::from_bytes(
@@ -9765,20 +10230,32 @@ impl App {
                         .height(Length::Fill)
                         .style(elevated_style)
                         .into()
-                    } else {
-                        let response_text = match self.response_tab {
-                            ResponseTab::Body => self.response.as_str(),
-                            ResponseTab::Headers => self.response_headers.as_str(),
-                            ResponseTab::Tree => "",
-                        };
+                    } else if self.response_tab == ResponseTab::Body
+                        && self.response_preview_is_hex()
+                    {
+                        let hex = preview::format_hex(&self.response_bytes, 64 * 1024);
                         container(
-                            scrollable(
-                                text(response_text)
-                                    .font(iced::Font::MONOSPACE)
-                                    .size(13)
-                                    .color(TEXT_COLOR),
-                            )
-                            .height(Length::Fill),
+                            scrollable(response_preview_lines(&hex, false)).height(Length::Fill),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(elevated_style)
+                        .into()
+                    } else if self.response_tab == ResponseTab::Body {
+                        container(
+                            scrollable(response_preview_lines(&self.response, true))
+                                .height(Length::Fill),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(elevated_style)
+                        .into()
+                    } else {
+                        container(
+                            scrollable(response_preview_lines(&self.response_headers, false))
+                                .height(Length::Fill),
                         )
                         .padding([8, 10])
                         .width(Length::Fill)
@@ -9804,9 +10281,9 @@ impl App {
                             tree = tree.push(
                                 button(text(label).font(iced::Font::MONOSPACE).size(11).color(
                                     if row.depth == 0 {
-                                        ACCENT_COLOR
+                                        theme::accent()
                                     } else {
-                                        TEXT_COLOR
+                                        theme::text_color()
                                     },
                                 ))
                                 .style(neutral_button_style)
@@ -9821,7 +10298,7 @@ impl App {
                                     MAX_JSON_TREE_ROWS, total
                                 ))
                                 .size(10)
-                                .color(MUTED_COLOR),
+                                .color(theme::muted()),
                             );
                         }
                         container(scrollable(tree).height(Length::Fill))
@@ -9833,12 +10310,12 @@ impl App {
                     } else {
                         container(
                             column![
-                                text("This response is not JSON.")
+                                text(self.tr("This response is not JSON."))
                                     .size(14)
-                                    .color(TEXT_COLOR),
-                                text("Switch to Body to inspect the raw content.")
+                                    .color(theme::text_color()),
+                                text(self.tr("Switch to Body to inspect the raw content."))
                                     .size(12)
-                                    .color(MUTED_COLOR),
+                                    .color(theme::muted()),
                             ]
                             .spacing(5),
                         )
@@ -9854,7 +10331,11 @@ impl App {
 
         column![
             row![
-                column![text("RESPONSE").size(11).color(MUTED_COLOR), badge,].spacing(3),
+                column![
+                    text(self.tr("RESPONSE")).size(11).color(theme::muted()),
+                    badge,
+                ]
+                .spacing(3),
                 iced::widget::Space::new().width(Length::Fill),
                 labeled_control(
                     "JSON field filter",
@@ -9865,18 +10346,31 @@ impl App {
                     )
                     .width(Length::Fixed(190.0))
                 ),
+                button(if self.response_preview_is_hex() {
+                    "Text"
+                } else {
+                    "Hex"
+                })
+                .style(if self.response_preview_is_hex() {
+                    selected_button_style
+                } else {
+                    neutral_button_style
+                })
+                .on_press_maybe(
+                    (!self.response_bytes.is_empty()).then_some(Message::ToggleResponseHex),
+                ),
                 response_tab_button(
-                    "Body",
+                    self.tr("Body"),
                     self.response_tab == ResponseTab::Body,
                     ResponseTab::Body
                 ),
                 response_tab_button(
-                    "Tree",
+                    self.tr("Tree"),
                     self.response_tab == ResponseTab::Tree,
                     ResponseTab::Tree
                 ),
                 response_tab_button(
-                    "Headers",
+                    self.tr("Headers"),
                     self.response_tab == ResponseTab::Headers,
                     ResponseTab::Headers
                 ),
@@ -9884,7 +10378,7 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center),
             rule::horizontal(1).style(|_| rule::Style {
-                color: BORDER_COLOR,
+                color: theme::border(),
                 radius: 0.0.into(),
                 fill_mode: rule::FillMode::Full,
                 snap: false,
@@ -9930,9 +10424,9 @@ impl App {
 
         let mut items = column![
             row![
-                text("WORKSPACE").size(11).color(MUTED_COLOR),
+                text(self.tr("WORKSPACE")).size(11).color(theme::muted()),
                 iced::widget::Space::new().width(Length::Fill),
-                button(text("＋ New").size(12))
+                button(text(self.tr("＋ New")).size(12))
                     .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Workspace))),
             ]
             .align_y(Alignment::Center),
@@ -9944,9 +10438,9 @@ impl App {
             .style(method_pick_style)
             .menu_style(pick_menu_style),
             row![
-                text("ENVIRONMENT").size(11).color(MUTED_COLOR),
+                text(self.tr("ENVIRONMENT")).size(11).color(theme::muted()),
                 iced::widget::Space::new().width(Length::Fill),
-                button(text("＋ New").size(12))
+                button(text(self.tr("＋ New")).size(12))
                     .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Environment))),
             ]
             .align_y(Alignment::Center),
@@ -9959,18 +10453,18 @@ impl App {
             .menu_style(pick_menu_style),
             rule::horizontal(1).style(subtle_rule_style),
             row![
-                text("COLLECTIONS").size(11).color(MUTED_COLOR),
+                text(self.tr("COLLECTIONS")).size(11).color(theme::muted()),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋ Request")
+                button(self.tr("＋ Request"))
                     .style(accent_button_style)
                     .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Request))),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
             row![
-                button("＋ Collection")
+                button(self.tr("＋ Collection"))
                     .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Collection))),
-                button("＋ Folder")
+                button(self.tr("＋ Folder"))
                     .on_press(Message::OpenDialog(Dialog::Create(CreateKind::Folder))),
             ]
             .spacing(4),
@@ -10102,15 +10596,15 @@ impl App {
         let method = request.method.to_uppercase();
         let method_color = match method.as_str() {
             "GET" => Color::from_rgb8(112, 185, 255),
-            "POST" => ACCENT_COLOR,
+            "POST" => theme::accent(),
             "PUT" | "PATCH" => Color::from_rgb8(246, 188, 96),
-            "DELETE" => DANGER_COLOR,
-            _ => MUTED_COLOR,
+            "DELETE" => theme::danger(),
+            _ => theme::muted(),
         };
-        let method_background = if method_color == ACCENT_COLOR {
-            ACCENT_DARK
+        let method_background = if method_color == theme::accent() {
+            theme::accent_dark()
         } else {
-            PANEL_RAISED
+            theme::panel_raised()
         };
         let active = self.selection == Selection::Request(request.id);
         let method_badge = container(
@@ -10125,7 +10619,7 @@ impl App {
             ..container::Style::default()
         })
         .padding([3, 5]);
-        let drag_handle = mouse_area(text("⠿").size(13).color(MUTED_COLOR))
+        let drag_handle = mouse_area(text("⠿").size(13).color(theme::muted()))
             .on_press(Message::StartRequestDrag(request.id))
             .interaction(iced::mouse::Interaction::Grab);
         let item = button(
@@ -10133,10 +10627,10 @@ impl App {
                 iced::widget::Space::new().width(Length::Fixed((depth.saturating_mul(12)) as f32)),
                 text(if active { "›" } else { "" })
                     .size(15)
-                    .color(ACCENT_COLOR),
+                    .color(theme::accent()),
                 drag_handle,
                 method_badge,
-                text(&request.name).size(12).color(TEXT_COLOR),
+                text(&request.name).size(12).color(theme::text_color()),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
@@ -10180,11 +10674,11 @@ impl App {
                     .size(12)
                     .padding([5, 7])
                     .style(input_style),
-                button("Save name")
+                button(self.tr("Save name"))
                     .style(primary_button_style)
                     .on_press(Message::CommitRename)
                     .width(Length::Fill),
-                button("Cancel").on_press(Message::CloseContextMenu),
+                button(self.tr("Cancel")).on_press(Message::CloseContextMenu),
             ]
             .spacing(3)
             .into()
@@ -10192,12 +10686,12 @@ impl App {
             let mut actions = column![]
                 .spacing(2)
                 .push(
-                    button("Export…")
+                    button(self.tr("Export…"))
                         .on_press(Message::ContextAction(selection, ContextAction::Export))
                         .width(Length::Fill),
                 )
                 .push(
-                    button("Export as Postman JSON…")
+                    button(self.tr("Export as Postman JSON…"))
                         .on_press(Message::ContextAction(
                             selection,
                             ContextAction::ExportPostman,
@@ -10207,19 +10701,19 @@ impl App {
             if matches!(selection, Selection::Collection(_) | Selection::Folder(_)) {
                 actions = actions
                     .push(
-                        button("New request")
+                        button(self.tr("New request"))
                             .on_press(Message::ContextAction(selection, ContextAction::NewRequest))
                             .width(Length::Fill),
                     )
                     .push(
-                        button("New folder")
+                        button(self.tr("New folder"))
                             .on_press(Message::ContextAction(selection, ContextAction::NewFolder))
                             .width(Length::Fill),
                     );
             }
             if matches!(selection, Selection::Request(_)) {
                 actions = actions.push(
-                    button("Create shortcut")
+                    button(self.tr("Create shortcut"))
                         .style(primary_button_style)
                         .on_press(Message::ContextAction(
                             selection,
@@ -10231,18 +10725,18 @@ impl App {
             if !matches!(selection, Selection::Workspace) {
                 actions = actions
                     .push(
-                        button("Duplicate")
+                        button(self.tr("Duplicate"))
                             .on_press(Message::ContextAction(selection, ContextAction::Duplicate))
                             .width(Length::Fill),
                     )
                     .push(
-                        button("Rename")
+                        button(self.tr("Rename"))
                             .on_press(Message::ContextAction(selection, ContextAction::Rename))
                             .width(Length::Fill),
                     );
             }
             actions = actions.push(
-                button("Delete")
+                button(self.tr("Delete"))
                     .style(danger_button_style)
                     .on_press(Message::ContextAction(selection, ContextAction::Delete))
                     .width(Length::Fill),
@@ -10293,7 +10787,7 @@ impl App {
                 column![
                     row![
                         column![
-                            text("REQUEST").size(11).color(MUTED_COLOR),
+                            text(self.tr("REQUEST")).size(11).color(theme::muted()),
                             input(InputTarget::RequestName, "Request name", &self.request_name)
                                 .size(21)
                                 .padding([0, 0])
@@ -10302,7 +10796,7 @@ impl App {
                         ]
                         .spacing(3),
                         iced::widget::Space::new().width(Length::Fill),
-                        text("Saved").size(11).color(ACCENT_COLOR),
+                        text(self.tr("Saved")).size(11).color(theme::accent()),
                     ]
                     .align_y(Alignment::Center),
                     row![
@@ -10369,18 +10863,18 @@ impl App {
                                     .map(|request| request.follow_redirects)
                                     .unwrap_or(true),
                             )
-                            .label("Follow redirects")
+                            .label(self.tr("Follow redirects"))
                             .on_toggle(Message::FollowRedirectsToggled),
                         ]
                         .spacing(10)
                         .align_y(Alignment::End),
                         text("Max response limits how much of a large body Thandy reads and stores (10485760 bytes = 10 MB).")
                             .size(10)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     ]
                     .spacing(5)),
                     rule::horizontal(1).style(|_| rule::Style {
-                        color: BORDER_COLOR,
+                        color: theme::border(),
                         radius: 0.0.into(),
                         fill_mode: rule::FillMode::Full,
                         snap: false,
@@ -10413,8 +10907,8 @@ impl App {
                 .into()
             }
             Selection::Workspace => column![
-                text("WORKSPACE").size(11).color(MUTED_COLOR),
-                text("Workspace settings").size(22).color(TEXT_COLOR),
+                text(self.tr("WORKSPACE")).size(11).color(theme::muted()),
+                text(self.tr("Workspace settings")).size(22).color(theme::text_color()),
                 input(
                     InputTarget::WorkspaceName,
                     "Workspace name",
@@ -10422,7 +10916,7 @@ impl App {
                 )
                 .width(Length::Fixed(360.0)),
                 row![
-                    button("Global variables")
+                    button(self.tr("Global variables"))
                         .style(if self.edit_environment_scope {
                             neutral_button_style
                         } else {
@@ -10472,8 +10966,8 @@ impl App {
             .height(Length::Fill)
             .into(),
             Selection::Collection(_) => column![
-                text("COLLECTION").size(11).color(MUTED_COLOR),
-                text("Collection settings").size(22).color(TEXT_COLOR),
+                text(self.tr("COLLECTION")).size(11).color(theme::muted()),
+                text(self.tr("Collection settings")).size(22).color(theme::text_color()),
                 input(
                     InputTarget::RequestName,
                     "Collection name",
@@ -10489,8 +10983,8 @@ impl App {
             .height(Length::Fill)
             .into(),
             Selection::Folder(_) => column![
-                text("FOLDER").size(11).color(MUTED_COLOR),
-                text("Folder settings").size(22).color(TEXT_COLOR),
+                text(self.tr("FOLDER")).size(11).color(theme::muted()),
+                text(self.tr("Folder settings")).size(22).color(theme::text_color()),
                 input(InputTarget::RequestName, "Folder name", &self.request_name)
                     .width(Length::Fixed(360.0)),
                 self.variable_panel(
@@ -10504,18 +10998,18 @@ impl App {
             Selection::Shortcut(id) => {
                 let action = self.actions.iter().find(|action| action.id == id);
                 column![
-                    text("SAVED SHORTCUT").size(11).color(MUTED_COLOR),
+                    text(self.tr("SAVED SHORTCUT")).size(11).color(theme::muted()),
                     text(action.map(|item| item.name.as_str()).unwrap_or("Shortcut")).size(22),
                     text(action.map(|item| item.description.as_str()).unwrap_or(""))
                         .size(14)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     text(
                         action
                             .map(|item| format!("Trigger: {}", item.trigger.kind))
                             .unwrap_or_default()
                     )
                     .size(13),
-                    button("Export selected")
+                    button(self.tr("Export selected"))
                         .style(primary_button_style)
                         .on_press(Message::Export),
                 ]
@@ -10537,10 +11031,10 @@ impl App {
         let mut content = column![
             row![
                 column![
-                    text(title).size(16).color(TEXT_COLOR),
-                    text("Use {{variable}} to insert scoped values.")
+                    text(title).size(16).color(theme::text_color()),
+                    text(self.tr("Use {{variable}} to insert scoped values."))
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 ]
                 .spacing(3),
                 iced::widget::Space::new().width(Length::Fill),
@@ -10553,15 +11047,15 @@ impl App {
             row![
                 text("ON")
                     .size(10)
-                    .color(MUTED_COLOR)
+                    .color(theme::muted())
                     .width(Length::Fixed(40.0)),
                 text("KEY")
                     .size(10)
-                    .color(MUTED_COLOR)
+                    .color(theme::muted())
                     .width(Length::FillPortion(2)),
                 text("VALUE")
                     .size(10)
-                    .color(MUTED_COLOR)
+                    .color(theme::muted())
                     .width(Length::FillPortion(3)),
                 text("").width(Length::Fixed(38.0)),
             ]
@@ -10572,7 +11066,7 @@ impl App {
 
         if rows.is_empty() {
             content = content.push(
-                container(text(empty_message).size(13).color(MUTED_COLOR))
+                container(text(empty_message).size(13).color(theme::muted()))
                     .width(Length::Fill)
                     .padding(10),
             );
@@ -10609,17 +11103,19 @@ impl App {
         let mut content = column![
             row![
                 column![
-                    text("Multipart form-data").size(14).color(TEXT_COLOR),
+                    text(self.tr("Multipart form-data"))
+                        .size(14)
+                        .color(theme::text_color()),
                     text("Send named text fields and file parts together.")
                         .size(11)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 ]
                 .spacing(2),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋ Text field")
+                button(self.tr("＋ Text field"))
                     .style(neutral_button_style)
                     .on_press(Message::AddMultipartField),
-                button("＋ Import files")
+                button(self.tr("＋ Import files"))
                     .style(accent_button_style)
                     .on_press(Message::PickMultipartFiles(MultipartFileTarget::Append)),
             ]
@@ -10628,15 +11124,15 @@ impl App {
             row![
                 text("ON")
                     .size(10)
-                    .color(MUTED_COLOR)
+                    .color(theme::muted())
                     .width(Length::Fixed(40.0)),
                 text("PART NAME")
                     .size(10)
-                    .color(MUTED_COLOR)
+                    .color(theme::muted())
                     .width(Length::FillPortion(2)),
                 text("VALUE / FILE PATH")
                     .size(10)
-                    .color(MUTED_COLOR)
+                    .color(theme::muted())
                     .width(Length::FillPortion(3)),
                 text("").width(Length::Fixed(102.0)),
                 text("").width(Length::Fixed(38.0)),
@@ -10649,9 +11145,9 @@ impl App {
         if fields.is_empty() {
             content = content.push(
                 container(
-                    text("Add a text field or import one or more files.")
+                    text(self.tr("Add a text field or import one or more files."))
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                 )
                 .padding(10)
                 .width(Length::Fill),
@@ -10743,12 +11239,12 @@ impl App {
         let mut content = column![
             row![
                 column![
-                    text(title).size(16).color(TEXT_COLOR),
-                    text(description).size(12).color(MUTED_COLOR),
+                    text(title).size(16).color(theme::text_color()),
+                    text(description).size(12).color(theme::muted()),
                 ]
                 .spacing(3),
                 iced::widget::Space::new().width(Length::Fill),
-                button("＋ Add variable")
+                button(self.tr("＋ Add variable"))
                     .style(accent_button_style)
                     .on_press(Message::AddRow(EditableRows::Variables)),
             ]
@@ -10760,15 +11256,15 @@ impl App {
             content = content.push(
                 container(
                     column![
-                        text("No variables in this scope yet").size(14).color(TEXT_COLOR),
+                        text(self.tr("No variables in this scope yet")).size(14).color(theme::text_color()),
                         text("Click “＋ Add variable”, name it (for example api_key) and type a value.")
                             .size(12)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                         text(format!(
                             "Use {{{{api_key}}}} wherever you would paste the value. These live in the {scope}; closer scopes win: request › folder › collection › workspace or environment."
                         ))
                         .size(12)
-                        .color(MUTED_COLOR),
+                        .color(theme::muted()),
                     ]
                     .spacing(5),
                 )
@@ -10782,7 +11278,7 @@ impl App {
                     "Use {{{{name}}}} anywhere in a request. Thandy substitutes the value at send time; these live in the {scope}, and closer scopes win."
                 ))
                 .size(11)
-                .color(MUTED_COLOR),
+                .color(theme::muted()),
             );
             for (index, variable) in variables.iter().enumerate() {
                 let value_control: Element<'_, Message> = if variable.kind == VariableKind::Select {
@@ -10826,7 +11322,7 @@ impl App {
                     .width(Length::FillPortion(2)),
                     value_control,
                     column![
-                        text("Type").size(10).color(MUTED_COLOR),
+                        text("Type").size(10).color(theme::muted()),
                         iced::widget::pick_list(
                             VariableKind::ALL,
                             Some(variable.kind),
@@ -10851,26 +11347,30 @@ impl App {
                 let (preview, preview_color) = if variable.name.trim().is_empty() {
                     (
                         "Give this variable a name so you can reference it.".to_owned(),
-                        DANGER_COLOR,
+                        theme::danger(),
                     )
                 } else if !variable.enabled {
                     (
                         format!("{token} is turned off and will not be replaced."),
-                        MUTED_COLOR,
+                        theme::muted(),
                     )
                 } else if resolved.trim().is_empty() {
                     (
                         format!("{token} has no value yet — requests would send it empty."),
-                        DANGER_COLOR,
+                        theme::danger(),
                     )
                 } else {
-                    (format!("Send {token} → “{resolved}”"), MUTED_COLOR)
+                    (format!("Send {token} → “{resolved}”"), theme::muted())
                 };
                 let mut card =
                     column![header, text(preview).size(11).color(preview_color)].spacing(6);
                 if variable.kind == VariableKind::Select {
-                    let mut options =
-                        column![text("Allowed values").size(11).color(MUTED_COLOR)].spacing(4);
+                    let mut options = column![
+                        text(self.tr("Allowed values"))
+                            .size(11)
+                            .color(theme::muted())
+                    ]
+                    .spacing(4);
                     for (option_index, option) in variable.options.iter().enumerate() {
                         options = options.push(
                             row![
@@ -10880,7 +11380,7 @@ impl App {
                                     option,
                                 )
                                 .width(Length::Fill),
-                                button(text("Remove").size(11))
+                                button(text(self.tr("Remove")).size(11))
                                     .style(neutral_button_style)
                                     .on_press(Message::VariableOptionRemoved(index, option_index)),
                             ]
@@ -10890,12 +11390,12 @@ impl App {
                     }
                     options = options.push(
                         row![
-                            button(text("＋ Add option").size(11))
+                            button(text(self.tr("＋ Add option")).size(11))
                                 .style(neutral_button_style)
                                 .on_press(Message::VariableOptionAdded(index)),
                             text("The request always uses the chosen option.")
                                 .size(11)
-                                .color(MUTED_COLOR),
+                                .color(theme::muted()),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -10904,7 +11404,7 @@ impl App {
                         options = options.push(
                             text(format!("Needs attention: {issue}"))
                                 .size(11)
-                                .color(DANGER_COLOR),
+                                .color(theme::danger()),
                         );
                     }
                     card = card.push(options);
@@ -10992,14 +11492,14 @@ impl App {
             .spacing(10)
             .into(),
             AuthConfig::None => text("No authorization will be added. Choose a type if the endpoint requires credentials.")
-                .size(12).color(MUTED_COLOR).into(),
+                .size(12).color(theme::muted()).into(),
         };
         panel = panel.push(fields);
         if !matches!(auth, AuthConfig::None) {
             panel = panel.push(
                 text("Use {{variable}} for a reusable value or {{secret.NAME}} for a vault entry.")
                     .size(12)
-                    .color(MUTED_COLOR),
+                    .color(theme::muted()),
             );
         }
         panel
@@ -11032,18 +11532,18 @@ impl App {
                 panel = panel
                     .push(
                         row![
-                            text("JSON body").size(11).color(MUTED_COLOR),
+                            text(self.tr("JSON body")).size(11).color(theme::muted()),
                             iced::widget::Space::new().width(Length::Fill),
-                            button(text("Validate").size(11))
+                            button(text(self.tr("Validate")).size(11))
                                 .style(neutral_button_style)
                                 .on_press(Message::ValidateRequestBody),
-                            button(text("Copy").size(11))
+                            button(text(self.tr("Copy")).size(11))
                                 .style(neutral_button_style)
                                 .on_press(Message::CopyRequestBody),
-                            button(text("Prettify").size(11))
+                            button(text(self.tr("Prettify")).size(11))
                                 .style(neutral_button_style)
                                 .on_press(Message::FormatRequestBody(true)),
-                            button(text("Minify").size(11))
+                            button(text(self.tr("Minify")).size(11))
                                 .style(neutral_button_style)
                                 .on_press(Message::FormatRequestBody(false)),
                         ]
@@ -11107,17 +11607,17 @@ impl App {
             }
             Some(ApiBody::Binary { path, .. }) => {
                 panel = panel
-                    .push(text("Raw file body").size(13))
+                    .push(text(self.tr("Raw file body")).size(13))
                     .push(
                         text("Sends one file as the entire request body, without form fields.")
                             .size(11)
-                            .color(MUTED_COLOR),
+                            .color(theme::muted()),
                     )
                     .push(
                         row![
                             input(InputTarget::BinaryPath, "/path/to/file", path)
                                 .width(Length::Fill),
-                            button("Choose file")
+                            button(self.tr("Choose file"))
                                 .style(neutral_button_style)
                                 .on_press(Message::PickBinaryFile),
                         ]
@@ -11130,31 +11630,14 @@ impl App {
                         &self.binary_content_type,
                     ))
             }
-            _ => panel = panel.push(text("This request sends no body.").size(13)),
+            _ => panel = panel.push(text(self.tr("This request sends no body.")).size(13)),
         }
         panel.into()
     }
 }
 
-const CANVAS: Color = Color::from_rgba8(12, 16, 22, 0.86);
-const SURFACE: Color = Color::from_rgba8(19, 25, 33, 0.90);
-const PANEL: Color = Color::from_rgba8(23, 31, 41, 0.90);
-const PANEL_RAISED: Color = Color::from_rgba8(30, 40, 52, 0.94);
-const INPUT: Color = Color::from_rgba8(14, 20, 27, 0.91);
-const BORDER_COLOR: Color = Color::from_rgba8(75, 90, 112, 0.34);
-const TEXT_COLOR: Color = Color::from_rgb8(232, 239, 246);
-const MUTED_COLOR: Color = Color::from_rgb8(143, 158, 174);
-const ACCENT_COLOR: Color = Color::from_rgb8(162, 140, 255);
-const ACCENT_DARK: Color = Color::from_rgba8(44, 34, 72, 0.92);
-/// Quiet violet for compact action chips such as `+ Request`. Opaque on purpose
-/// so the chip keeps the same weight over panels of different tones.
-const ACCENT_SURFACE: Color = Color::from_rgb8(46, 38, 72);
-const ACCENT_SURFACE_HOVER: Color = Color::from_rgb8(56, 46, 88);
-const ACCENT_BORDER: Color = Color::from_rgba8(162, 140, 255, 0.30);
-const ACCENT_BORDER_HOVER: Color = Color::from_rgba8(162, 140, 255, 0.55);
-const ACCENT_TEXT: Color = Color::from_rgb8(219, 210, 255);
-const SUCCESS_COLOR: Color = Color::from_rgb8(83, 221, 184);
-const DANGER_COLOR: Color = Color::from_rgb8(255, 112, 120);
+// Colors come from the active design-token palette in `theme` so the whole
+// application can switch between the dark and light themes at runtime.
 
 fn boot_stream() -> impl iced::futures::Stream<Item = ()> {
     iced::stream::channel(1, async |mut output| {
@@ -11173,18 +11656,59 @@ fn apply_activation_token(settings: &mut iced::window::Settings, token: Option<S
     }
 }
 
-fn app_theme() -> Theme {
-    Theme::custom(
-        "Thandy",
-        iced::theme::Palette {
-            background: CANVAS,
-            text: TEXT_COLOR,
-            primary: Color::from_rgb8(139, 92, 246),
-            success: SUCCESS_COLOR,
-            warning: Color::from_rgb8(246, 188, 96),
-            danger: DANGER_COLOR,
-        },
-    )
+fn app_theme(mode: theme::ThemeMode) -> Theme {
+    Theme::custom("Thandy", theme::palette(mode))
+}
+
+fn preview_color(kind: preview::HighlightKind) -> Color {
+    use preview::HighlightKind;
+    let tokens = theme::active_tokens();
+    match kind {
+        HighlightKind::Plain => tokens.text,
+        HighlightKind::Key => tokens.accent,
+        HighlightKind::String => tokens.success,
+        HighlightKind::Number => tokens.warning,
+        HighlightKind::Bool => tokens.accent,
+        HighlightKind::Null => tokens.muted,
+        HighlightKind::Punctuation => tokens.muted,
+    }
+}
+
+/// Renders a monospaced response preview. JSON bodies are tokenised into
+/// coloured spans; plain text, headers and hex dumps stay one span per line.
+fn response_preview_lines(body: &str, highlight_json: bool) -> Element<'static, Message> {
+    const MAX_PREVIEW_LINES: usize = 2_000;
+    let lines = if highlight_json {
+        preview::syntax_lines(body)
+    } else {
+        body.split_terminator('\n')
+            .map(|line| vec![(line.to_owned(), preview::HighlightKind::Plain)])
+            .collect()
+    };
+    let total = lines.len();
+    let mut content = column![].spacing(1).width(Length::Fill);
+    for spans in lines.into_iter().take(MAX_PREVIEW_LINES) {
+        let mut line = row![].spacing(0);
+        for (segment, kind) in spans {
+            line = line.push(
+                text(segment)
+                    .font(iced::Font::MONOSPACE)
+                    .size(12)
+                    .color(preview_color(kind)),
+            );
+        }
+        content = content.push(line);
+    }
+    if total > MAX_PREVIEW_LINES {
+        content = content.push(
+            text(format!(
+                "Showing first {MAX_PREVIEW_LINES} of {total} lines. Use the JSON filter or copy the response for the rest."
+            ))
+            .size(11)
+            .color(theme::muted()),
+        );
+    }
+    content.into()
 }
 
 fn button<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Button<'a, Message> {
@@ -11198,7 +11722,7 @@ fn labeled_control<'a>(
     label: &'static str,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    column![text(label).size(10).color(MUTED_COLOR), control.into()]
+    column![text(label).size(10).color(theme::muted()), control.into()]
         .spacing(4)
         .into()
 }
@@ -11209,12 +11733,15 @@ fn editor_section<'a>(
     title: &'static str,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    container(column![text(title).size(10).color(MUTED_COLOR), content.into()].spacing(9))
+    container(column![text(title).size(10).color(theme::muted()), content.into()].spacing(9))
         .padding([11, 14])
         .width(Length::Fill)
         .style(|_| container::Style {
-            background: Some(Background::Color(SURFACE)),
-            border: Border::default().rounded(10).width(1).color(BORDER_COLOR),
+            background: Some(Background::Color(theme::surface())),
+            border: Border::default()
+                .rounded(10)
+                .width(1)
+                .color(theme::border()),
             ..container::Style::default()
         })
         .into()
@@ -11227,7 +11754,7 @@ fn vertical_separator() -> Element<'static, Message> {
             .height(Length::Fixed(30.0)),
     )
     .style(|_| container::Style {
-        background: Some(Background::Color(BORDER_COLOR)),
+        background: Some(Background::Color(theme::border())),
         ..container::Style::default()
     })
     .into()
@@ -11235,7 +11762,7 @@ fn vertical_separator() -> Element<'static, Message> {
 
 fn panel_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(SURFACE)),
+        background: Some(Background::Color(theme::surface())),
         border: Border::default().rounded(6),
         ..container::Style::default()
     }
@@ -11243,7 +11770,7 @@ fn panel_style(_theme: &Theme) -> container::Style {
 
 fn sidebar_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(SURFACE)),
+        background: Some(Background::Color(theme::surface())),
         border: Border::default().rounded(6),
         ..container::Style::default()
     }
@@ -11251,7 +11778,7 @@ fn sidebar_style(_theme: &Theme) -> container::Style {
 
 fn elevated_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(PANEL)),
+        background: Some(Background::Color(theme::panel())),
         border: Border::default().rounded(6),
         ..container::Style::default()
     }
@@ -11259,7 +11786,7 @@ fn elevated_style(_theme: &Theme) -> container::Style {
 
 fn context_menu_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(PANEL_RAISED)),
+        background: Some(Background::Color(theme::panel_raised())),
         border: Border::default().rounded(6),
         ..container::Style::default()
     }
@@ -11267,7 +11794,7 @@ fn context_menu_style(_theme: &Theme) -> container::Style {
 
 fn subtle_rule_style(_theme: &Theme) -> rule::Style {
     rule::Style {
-        color: Color::from_rgba8(75, 90, 112, 0.35),
+        color: theme::subtle_rule(),
         radius: 0.0.into(),
         fill_mode: rule::FillMode::Full,
         snap: false,
@@ -11275,7 +11802,7 @@ fn subtle_rule_style(_theme: &Theme) -> rule::Style {
 }
 
 fn shortcut_key(label: &'static str) -> Element<'static, Message> {
-    container(text(label).size(11).color(ACCENT_COLOR))
+    container(text(label).size(11).color(theme::accent()))
         .padding([3, 7])
         .style(context_menu_style)
         .into()
@@ -11307,16 +11834,16 @@ fn neutral_button_style(
 ) -> iced::widget::button::Style {
     use iced::widget::button::Status;
     let background = match status {
-        Status::Hovered => Some(Background::Color(PANEL_RAISED)),
-        Status::Pressed => Some(Background::Color(ACCENT_DARK)),
+        Status::Hovered => Some(Background::Color(theme::panel_raised())),
+        Status::Pressed => Some(Background::Color(theme::accent_dark())),
         _ => None,
     };
     iced::widget::button::Style {
         background,
         text_color: if status == Status::Disabled {
-            MUTED_COLOR
+            theme::muted()
         } else {
-            TEXT_COLOR
+            theme::text_color()
         },
         border: Border::default().rounded(6),
         ..iced::widget::button::Style::default()
@@ -11328,13 +11855,13 @@ fn selected_button_style(
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
     let background = if status == iced::widget::button::Status::Hovered {
-        Color::from_rgba8(58, 46, 92, 0.95)
+        theme::active_tokens().selected_hover
     } else {
-        ACCENT_DARK
+        theme::accent_dark()
     };
     iced::widget::button::Style {
         background: Some(Background::Color(background)),
-        text_color: ACCENT_COLOR,
+        text_color: theme::accent(),
         border: Border::default().rounded(6),
         ..iced::widget::button::Style::default()
     }
@@ -11348,16 +11875,20 @@ fn accent_button_style(
 
     let (background, border, text_color) = match status {
         Status::Hovered => (
-            ACCENT_SURFACE_HOVER,
-            ACCENT_BORDER_HOVER,
-            Color::from_rgb8(238, 233, 255),
+            theme::accent_surface_hover(),
+            theme::accent_border_hover(),
+            theme::active_tokens().accent_button_hover_text,
         ),
         Status::Pressed => (
-            Color::from_rgb8(62, 51, 96),
-            ACCENT_BORDER_HOVER,
-            Color::from_rgb8(238, 233, 255),
+            theme::active_tokens().accent_button_pressed,
+            theme::accent_border_hover(),
+            theme::active_tokens().accent_button_hover_text,
         ),
-        _ => (ACCENT_SURFACE, ACCENT_BORDER, ACCENT_TEXT),
+        _ => (
+            theme::accent_surface(),
+            theme::accent_border(),
+            theme::accent_text(),
+        ),
     };
     iced::widget::button::Style {
         background: Some(Background::Color(background)),
@@ -11377,29 +11908,21 @@ fn primary_button_style(
 
     if status == Status::Disabled {
         return iced::widget::button::Style {
-            background: Some(Background::Color(PANEL_RAISED)),
-            text_color: MUTED_COLOR,
-            border: Border::default().rounded(7).width(1).color(BORDER_COLOR),
+            background: Some(Background::Color(theme::panel_raised())),
+            text_color: theme::muted(),
+            border: Border::default().rounded(7).width(1).color(theme::border()),
             ..iced::widget::button::Style::default()
         };
     }
+    let tokens = theme::active_tokens();
     let (background, border) = match status {
-        Status::Hovered => (
-            Color::from_rgb8(78, 65, 122),
-            Color::from_rgba8(178, 158, 255, 0.62),
-        ),
-        Status::Pressed => (
-            Color::from_rgb8(64, 53, 104),
-            Color::from_rgba8(178, 158, 255, 0.62),
-        ),
-        _ => (
-            Color::from_rgb8(60, 50, 100),
-            Color::from_rgba8(162, 140, 255, 0.42),
-        ),
+        Status::Hovered => (tokens.primary_button_hover, tokens.accent_border_hover),
+        Status::Pressed => (tokens.primary_button_pressed, tokens.accent_border_hover),
+        _ => (tokens.primary_button, tokens.accent_border),
     };
     iced::widget::button::Style {
         background: Some(Background::Color(background)),
-        text_color: Color::from_rgb8(240, 236, 255),
+        text_color: tokens.primary_text,
         border: Border::default().rounded(7).width(1).color(border),
         ..iced::widget::button::Style::default()
     }
@@ -11409,14 +11932,15 @@ fn danger_button_style(
     _theme: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
+    let tokens = theme::active_tokens();
     let background = if status == iced::widget::button::Status::Hovered {
-        Color::from_rgb8(95, 39, 47)
+        tokens.danger_button_hover_bg
     } else {
-        Color::from_rgb8(56, 31, 38)
+        tokens.danger_button_bg
     };
     iced::widget::button::Style {
         background: Some(Background::Color(background)),
-        text_color: DANGER_COLOR,
+        text_color: theme::danger(),
         border: Border::default().rounded(6),
         ..iced::widget::button::Style::default()
     }
@@ -11427,17 +11951,21 @@ fn input_style(
     status: iced::widget::text_input::Status,
 ) -> iced::widget::text_input::Style {
     let focused = matches!(status, iced::widget::text_input::Status::Focused { .. });
-    let border_color = if focused { ACCENT_COLOR } else { BORDER_COLOR };
+    let border_color = if focused {
+        theme::accent()
+    } else {
+        theme::border()
+    };
     iced::widget::text_input::Style {
-        background: Background::Color(INPUT),
+        background: Background::Color(theme::input()),
         border: Border::default()
             .rounded(6)
             .width(if focused { 1 } else { 0 })
             .color(border_color),
-        icon: MUTED_COLOR,
-        placeholder: MUTED_COLOR,
-        value: TEXT_COLOR,
-        selection: Color::from_rgb8(91, 33, 182),
+        icon: theme::muted(),
+        placeholder: theme::muted(),
+        value: theme::text_color(),
+        selection: theme::selection(),
     }
 }
 
@@ -11446,16 +11974,20 @@ fn editor_style(
     status: iced::widget::text_editor::Status,
 ) -> iced::widget::text_editor::Style {
     let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
-    let border_color = if focused { ACCENT_COLOR } else { BORDER_COLOR };
+    let border_color = if focused {
+        theme::accent()
+    } else {
+        theme::border()
+    };
     iced::widget::text_editor::Style {
-        background: Background::Color(INPUT),
+        background: Background::Color(theme::input()),
         border: Border::default()
             .rounded(7)
             .width(if focused { 1 } else { 0 })
             .color(border_color),
-        placeholder: MUTED_COLOR,
-        value: TEXT_COLOR,
-        selection: Color::from_rgb8(91, 33, 182),
+        placeholder: theme::muted(),
+        value: theme::text_color(),
+        selection: theme::selection(),
     }
 }
 
@@ -11474,14 +12006,14 @@ fn request_title_input_style(
             .rounded(4)
             .width(if focused { 1 } else { 0 })
             .color(if focused {
-                ACCENT_COLOR
+                theme::accent()
             } else {
                 Color::TRANSPARENT
             }),
-        icon: MUTED_COLOR,
-        placeholder: MUTED_COLOR,
-        value: TEXT_COLOR,
-        selection: Color::from_rgb8(91, 33, 182),
+        icon: theme::muted(),
+        placeholder: theme::muted(),
+        value: theme::text_color(),
+        selection: theme::selection(),
     }
 }
 
@@ -11491,13 +12023,13 @@ fn request_title_input_style(
 /// and two labels overlap. A solid panel keeps the options readable.
 fn pick_menu_style(_theme: &Theme) -> iced::widget::overlay::menu::Style {
     iced::widget::overlay::menu::Style {
-        background: Background::Color(PANEL_RAISED),
-        border: Border::default().rounded(6).width(1).color(BORDER_COLOR),
-        text_color: TEXT_COLOR,
-        selected_text_color: TEXT_COLOR,
-        selected_background: Background::Color(ACCENT_DARK),
+        background: Background::Color(theme::panel_raised()),
+        border: Border::default().rounded(6).width(1).color(theme::border()),
+        text_color: theme::text_color(),
+        selected_text_color: theme::text_color(),
+        selected_background: Background::Color(theme::accent_dark()),
         shadow: iced::Shadow {
-            color: Color::from_rgba8(3, 5, 10, 0.45),
+            color: theme::active_tokens().shadow,
             offset: iced::Vector::new(0.0, 6.0),
             blur_radius: 14.0,
         },
@@ -11514,31 +12046,39 @@ fn method_pick_style(
             | iced::widget::pick_list::Status::Opened { is_hovered: true }
     );
     iced::widget::pick_list::Style {
-        text_color: TEXT_COLOR,
-        placeholder_color: MUTED_COLOR,
-        handle_color: ACCENT_COLOR,
-        background: Background::Color(if hovered { PANEL_RAISED } else { INPUT }),
+        text_color: theme::text_color(),
+        placeholder_color: theme::muted(),
+        handle_color: theme::accent(),
+        background: Background::Color(if hovered {
+            theme::panel_raised()
+        } else {
+            theme::input()
+        }),
         border: Border::default()
             .rounded(6)
             .width(if hovered { 1 } else { 0 })
-            .color(if hovered { ACCENT_COLOR } else { BORDER_COLOR }),
+            .color(if hovered {
+                theme::accent()
+            } else {
+                theme::border()
+            }),
     }
 }
 
 fn modal_card_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgb8(27, 31, 42))),
+        background: Some(Background::Color(theme::modal_card())),
         border: Border::default()
             .rounded(14)
             .width(1)
-            .color(Color::from_rgba8(168, 85, 247, 0.34)),
+            .color(theme::accent_border()),
         ..container::Style::default()
     }
 }
 
 fn modal_scrim_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgba8(3, 5, 10, 0.72))),
+        background: Some(Background::Color(theme::scrim())),
         ..container::Style::default()
     }
 }
@@ -11630,18 +12170,18 @@ fn shortcut_step<'a>(
     container(
         column![
             row![
-                container(text(number).size(10).color(ACCENT_COLOR))
+                container(text(number).size(10).color(theme::accent()))
                     .padding([3, 7])
                     .style(|_| container::Style {
-                        background: Some(Background::Color(ACCENT_DARK)),
+                        background: Some(Background::Color(theme::accent_dark())),
                         border: Border::default().rounded(4),
                         ..container::Style::default()
                     }),
-                text(title).size(15).color(TEXT_COLOR),
+                text(title).size(15).color(theme::text_color()),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text(hint).size(11).color(MUTED_COLOR),
+            text(hint).size(11).color(theme::muted()),
             body,
         ]
         .spacing(7),
@@ -11659,18 +12199,18 @@ fn shortcut_input_card(
     action: Option<Message>,
 ) -> Element<'static, Message> {
     let status_color = if action.is_some() {
-        SUCCESS_COLOR
+        theme::success()
     } else {
-        MUTED_COLOR
+        theme::muted()
     };
     let content = column![
         row![
-            text(title).size(13).color(TEXT_COLOR),
+            text(title).size(13).color(theme::text_color()),
             iced::widget::Space::new().width(Length::Fill),
             text(status).size(10).color(status_color),
         ]
         .align_y(Alignment::Center),
-        text(description).size(11).color(MUTED_COLOR),
+        text(description).size(11).color(theme::muted()),
     ]
     .spacing(6)
     .width(Length::Fill);
@@ -12790,12 +13330,16 @@ fn append_entry(
 }
 
 fn command_exists(command: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|directory| directory.join(command).is_file())
-    })
+    platform::command_exists(command)
 }
 
 fn read_selected_file() -> Result<PathBuf, String> {
+    if let Ok(mut clipboard) = arboard::Clipboard::new()
+        && let Ok(paths) = clipboard.get().file_list()
+        && let Some(path) = paths.into_iter().next()
+    {
+        return Ok(path);
+    }
     let mime_commands: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         &[("wl-paste", &["--type", "text/uri-list", "--no-newline"])]
     } else {
@@ -12839,25 +13383,14 @@ fn read_system_clipboard() -> Result<String, String> {
 }
 
 fn read_primary_selection() -> Result<String, String> {
-    let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        &[
-            ("wl-paste", &["--primary", "--no-newline"]),
-            ("xclip", &["-o", "-selection", "primary"]),
-            ("xsel", &["--primary", "--output"]),
-        ]
-    } else {
-        &[
-            ("xclip", &["-o", "-selection", "primary"]),
-            ("xsel", &["--primary", "--output"]),
-            ("wl-paste", &["--primary", "--no-newline"]),
-        ]
-    };
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let candidates = platform::primary_selection_commands(wayland);
     let mut last_error = "no primary-selection helper is installed".to_owned();
-    for (command, args) in candidates {
-        if !command_exists(command) {
+    for (command, args) in &candidates {
+        if !platform::command_exists(command) {
             continue;
         }
-        match std::process::Command::new(command).args(*args).output() {
+        match std::process::Command::new(command).args(args).output() {
             Ok(output) if output.status.success() => {
                 return String::from_utf8(output.stdout)
                     .map_err(|_| "the primary selection is not UTF-8 text".to_owned());
@@ -13144,6 +13677,7 @@ enum Message {
     ToggleMaximizeWindow(iced::window::Id),
     Hotkey(hotkeys::Event),
     LocalCommand(ipc::Invocation),
+    TrayAction(tray::TrayAction),
     ClipboardEvent(clipboard_monitor::Event),
     StartupPermission(bool),
     StartupSettingChanged(bool),
@@ -13164,6 +13698,9 @@ enum Message {
     ConfirmDelete(Selection),
     Tab(EditorTab),
     ResponseTab(ResponseTab),
+    ToggleResponseHex,
+    ThemeModeChanged(theme::ThemeMode),
+    LocaleChanged(i18n::Locale),
     ToggleRequestOptions,
     WorkspaceNameChanged(String),
     SelectedNameChanged(String),
@@ -13487,7 +14024,12 @@ mod tests {
             .unwrap();
         app.storage
             .borrow_mut()
-            .record_mcp_audit("mcp-panel-session", "workspace.create", "workspace:1", 1_700_000_011_000)
+            .record_mcp_audit(
+                "mcp-panel-session",
+                "workspace.create",
+                "workspace:1",
+                1_700_000_011_000,
+            )
             .unwrap();
 
         let _ = app.update(Message::SectionChanged(AppSection::Mcp));
@@ -14123,7 +14665,89 @@ mod tests {
             None,
         );
         app.system_clipboard_enabled = false;
+        app.theme_mode = theme::ThemeMode::Dark;
+        theme::set_active(theme::ThemeMode::Dark);
+        app.locale = i18n::Locale::En;
         app
+    }
+
+    #[test]
+    fn theme_switching_updates_tokens_and_persists_the_choice() {
+        let mut app = test_app();
+        let dark_canvas = theme::canvas();
+        let _ = app.update(Message::ThemeModeChanged(theme::ThemeMode::Light));
+        assert_eq!(app.theme_mode, theme::ThemeMode::Light);
+        assert_eq!(theme::active(), theme::ThemeMode::Light);
+        assert_ne!(theme::canvas(), dark_canvas);
+        assert_eq!(
+            app.storage
+                .borrow()
+                .get_setting::<theme::ThemeMode>(THEME_SETTING)
+                .expect("read theme setting"),
+            Some(theme::ThemeMode::Light)
+        );
+        let _ = app.update(Message::ThemeModeChanged(theme::ThemeMode::Dark));
+        assert_eq!(theme::active(), theme::ThemeMode::Dark);
+        assert_eq!(theme::canvas(), dark_canvas);
+        assert_eq!(
+            app.storage
+                .borrow()
+                .get_setting::<theme::ThemeMode>(THEME_SETTING)
+                .expect("read theme setting"),
+            Some(theme::ThemeMode::Dark)
+        );
+    }
+
+    #[test]
+    fn locale_switching_translates_labels_and_persists_the_choice() {
+        let mut app = test_app();
+        assert_eq!(app.tr("Settings"), "Settings");
+        let _ = app.update(Message::LocaleChanged(i18n::Locale::PtBr));
+        assert_eq!(app.locale, i18n::Locale::PtBr);
+        assert_eq!(app.tr("Settings"), "Configurações");
+        assert_eq!(
+            app.tr("Clipboard history"),
+            "Histórico da área de transferência"
+        );
+        assert_eq!(
+            app.storage
+                .borrow()
+                .get_setting::<i18n::Locale>(LOCALE_SETTING)
+                .expect("read locale setting"),
+            Some(i18n::Locale::PtBr)
+        );
+        let _ = app.update(Message::LocaleChanged(i18n::Locale::En));
+        assert_eq!(app.tr("Settings"), "Settings");
+    }
+
+    #[test]
+    fn response_hex_toggle_switches_binary_previews_and_resets_per_request() {
+        let mut app = test_app();
+        app.response = "{\"ok\":true}".to_owned();
+        app.response_bytes = b"{\"ok\":true}".to_vec();
+        app.response_content_type = "application/json".to_owned();
+        assert!(!app.response_preview_is_hex());
+        let _ = app.update(Message::ToggleResponseHex);
+        assert!(app.response_hex_mode);
+        assert!(app.response_preview_is_hex());
+        let _ = app.update(Message::ToggleResponseHex);
+        assert!(!app.response_hex_mode);
+
+        // Binary bodies default to the hex dump and the toggle reveals raw text.
+        app.response_content_type = "application/octet-stream".to_owned();
+        app.response_bytes = vec![0, 1, 2, 0xff, 0x10];
+        app.response_hex_mode = false;
+        assert!(app.response_preview_is_hex());
+        let _ = app.update(Message::ToggleResponseHex);
+        assert!(!app.response_preview_is_hex());
+
+        // Images start on the picture preview and open the hex viewer on demand.
+        app.response_content_type = "image/png".to_owned();
+        app.response_bytes = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+        app.response_hex_mode = false;
+        assert!(!app.response_preview_is_hex());
+        let _ = app.update(Message::ToggleResponseHex);
+        assert!(app.response_preview_is_hex());
     }
 
     #[test]
@@ -14224,7 +14848,10 @@ mod tests {
         assert_eq!(item.image_width, Some(4));
         assert_eq!(item.image_height, Some(3));
         assert_eq!(item.image_bytes().as_deref(), Some(first_png.as_slice()));
-        assert_eq!(app.last_used_clipboard_text.as_deref(), Some(first_key.as_str()));
+        assert_eq!(
+            app.last_used_clipboard_text.as_deref(),
+            Some(first_key.as_str())
+        );
 
         // The same image is deduplicated instead of filling the limit.
         let duplicate_key = app
@@ -14267,6 +14894,8 @@ mod tests {
             serde_json::from_str(r#"{"text":"legacy","copied_at":1,"favorite":false}"#)
                 .expect("legacy item");
         assert!(!legacy.is_image());
+        assert!(legacy.files.is_empty());
+        assert!(legacy.html.is_none());
         assert_eq!(legacy.identity(), "legacy");
 
         // Images never become the runtime input.clipboard text value.
@@ -14282,6 +14911,91 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_history_stores_files_and_rich_html_with_dedupe_and_restore() {
+        let mut app = test_app();
+        let files = vec!["/tmp/report.pdf".to_owned(), "/tmp/diagram.png".to_owned()];
+        app.record_clipboard_files(files.clone());
+        assert_eq!(app.clipboard_items.len(), 1);
+        let files_key = app.clipboard_items[0].identity();
+        assert!(files_key.starts_with("files:"));
+        assert!(app.clipboard_items[0].is_files());
+        assert!(!app.clipboard_items[0].is_image());
+        assert_eq!(app.clipboard_items[0].files, files);
+        assert!(app.clipboard_items[0].display_name().contains("2 files"));
+        assert!(app.clipboard_items[0].display_name().contains("report.pdf"));
+        app.toggle_clipboard_favorite(0);
+        app.clipboard_search = "diagram".to_owned();
+        assert_eq!(app.matching_clipboard_indices(), vec![0]);
+
+        // Same file list deduplicates and keeps the favourite flag.
+        app.record_clipboard_files(files.clone());
+        assert_eq!(app.clipboard_items.len(), 1);
+        assert!(app.clipboard_items[0].favorite);
+
+        // Rich text keeps its HTML and plain fallback in a separate entry.
+        app.clipboard_search.clear();
+        app.record_clipboard_rich(
+            "<p>Hello <b>world</b></p>".to_owned(),
+            "Hello world".to_owned(),
+        );
+        assert_eq!(app.clipboard_items.len(), 2);
+        let rich = app
+            .clipboard_items
+            .iter()
+            .find(|item| item.is_rich())
+            .expect("rich item");
+        assert_eq!(rich.html.as_deref(), Some("<p>Hello <b>world</b></p>"));
+        assert_eq!(rich.text, "Hello world");
+        assert!(rich.identity().starts_with("rich:"));
+        let rich_key = rich.identity();
+        app.clipboard_search = "world".to_owned();
+        assert_eq!(
+            app.matching_clipboard_indices()
+                .into_iter()
+                .map(|index| app.clipboard_items[index].identity())
+                .collect::<Vec<_>>(),
+            vec![rich_key.clone()]
+        );
+
+        // Plain text with identical prose does not collide with the rich entry.
+        app.clipboard_search.clear();
+        app.record_clipboard_text("Hello world".to_owned());
+        assert_eq!(app.clipboard_items.len(), 3);
+        let stored = serde_json::to_string(&app.clipboard_items).expect("serialize");
+        let reloaded: Vec<ClipboardItem> = serde_json::from_str(&stored).expect("deserialize");
+        assert!(reloaded.iter().any(|item| item.files == files));
+        assert!(
+            reloaded
+                .iter()
+                .any(|item| item.html.as_deref() == Some("<p>Hello <b>world</b></p>"))
+        );
+
+        // Restoring works through the disabled system clipboard in tests and
+        // reports the content-specific status.
+        let file_index = app
+            .clipboard_items
+            .iter()
+            .position(|item| item.is_files())
+            .expect("file item");
+        let _ = app.update(Message::ClipboardItemSelected(file_index));
+        assert_eq!(app.status, "Files restored to clipboard.");
+        let rich_index = app
+            .clipboard_items
+            .iter()
+            .position(|item| item.is_rich())
+            .expect("rich item");
+        let _ = app.update(Message::ClipboardItemSelected(rich_index));
+        assert_eq!(app.status, "Rich text restored to clipboard.");
+        let _ = app.update(Message::ClipboardItemSelected(
+            app.clipboard_items
+                .iter()
+                .position(|item| item.text == "Hello world" && !item.is_rich())
+                .expect("plain text item"),
+        ));
+        assert_eq!(app.status, "Clipboard item restored.");
+    }
+
+    #[test]
     fn screenshot_edits_mirror_one_image_to_clipboard_history() {
         let mut app = test_app();
         let image = image::RgbaImage::from_pixel(8, 6, image::Rgba([30, 40, 50, 255]));
@@ -14294,19 +15008,25 @@ mod tests {
         assert_eq!(app.clipboard_items.len(), 1);
         assert!(app.clipboard_items[0].is_image());
         assert!(app.screenshot_clipboard_key.is_some());
-        assert!(app.screenshot_clipboard_status.contains("clipboard history"));
+        assert!(
+            app.screenshot_clipboard_status
+                .contains("clipboard history")
+        );
         let first_key = app.screenshot_clipboard_key.clone();
 
-        app.screenshot_editor
-            .as_mut()
-            .expect("editor")
-            .add_shape(screenshot_editor::Shape::Stroke {
+        app.screenshot_editor.as_mut().expect("editor").add_shape(
+            screenshot_editor::Shape::Stroke {
                 points: vec![(0.0, 0.0), (4.0, 3.0)],
                 color: screenshot_editor::ANNOTATION_COLOR,
                 width: 2,
-            });
+            },
+        );
         app.sync_screenshot_preview().expect("sync after edit");
-        assert_eq!(app.clipboard_items.len(), 1, "edits update one history item");
+        assert_eq!(
+            app.clipboard_items.len(),
+            1,
+            "edits update one history item"
+        );
         assert_ne!(app.screenshot_clipboard_key, first_key);
         assert!(preview.exists());
 

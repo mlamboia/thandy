@@ -4,10 +4,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    protocol::notification,
-    security::Scopes,
-};
+use crate::{protocol::notification, security::Scopes};
 
 #[derive(Clone)]
 pub struct ProgressSink {
@@ -26,9 +23,10 @@ impl ProgressSink {
         if let Some(message) = message {
             params.insert("message".to_owned(), json!(message));
         }
-        let _ = self
-            .sender
-            .send(notification("notifications/progress", Value::Object(params)));
+        let _ = self.sender.send(notification(
+            "notifications/progress",
+            Value::Object(params),
+        ));
     }
 }
 

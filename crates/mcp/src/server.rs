@@ -113,7 +113,11 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    pub fn new(service: Arc<McpService>, session_id: impl Into<String>, config: ServerConfig) -> Self {
+    pub fn new(
+        service: Arc<McpService>,
+        session_id: impl Into<String>,
+        config: ServerConfig,
+    ) -> Self {
         Self {
             service,
             session_id: session_id.into(),
@@ -160,14 +164,15 @@ impl McpServer {
 
     fn handle_notification(&self, method: &str, params: &Value) {
         if method == "notifications/cancelled" {
-            let Some(request_id) = params.get("requestId").or_else(|| params.get("request_id")) else {
+            let Some(request_id) = params.get("requestId").or_else(|| params.get("request_id"))
+            else {
                 return;
             };
             let key = id_key(request_id);
-            if let Ok(mut map) = self.cancellations.lock() {
-                if let Some(token) = map.remove(&key) {
-                    token.cancel();
-                }
+            if let Ok(mut map) = self.cancellations.lock()
+                && let Some(token) = map.remove(&key)
+            {
+                token.cancel();
             }
         }
         // `notifications/initialized` and unknown notifications are accepted
@@ -191,15 +196,15 @@ impl McpServer {
                 })),
             );
         }
-        if let Some(ttl) = self.config.token_ttl_ms {
-            if now_millis().saturating_sub(session.created_at) > ttl {
-                return Err(
-                    RpcError::new(UNAUTHORIZED, "MCP session token has expired").with_data(json!({
-                        "kind": "token_expired",
-                        "session_id": session.id,
-                    })),
-                );
-            }
+        if let Some(ttl) = self.config.token_ttl_ms
+            && now_millis().saturating_sub(session.created_at) > ttl
+        {
+            return Err(
+                RpcError::new(UNAUTHORIZED, "MCP session token has expired").with_data(json!({
+                    "kind": "token_expired",
+                    "session_id": session.id,
+                })),
+            );
         }
         Ok(session)
     }
@@ -245,10 +250,12 @@ impl McpServer {
                 Err(error) => failure(id.clone(), error),
             },
             "ping" => success(id.clone(), json!({})),
-            "tools/list" => self.with_initialized(|| self.handle_tools_list(params, &scopes)).map_or_else(
-                |error| failure(id.clone(), error),
-                |result| success(id.clone(), result),
-            ),
+            "tools/list" => self
+                .with_initialized(|| self.handle_tools_list(params, &scopes))
+                .map_or_else(
+                    |error| failure(id.clone(), error),
+                    |result| success(id.clone(), result),
+                ),
             "tools/call" => match self.handle_tools_call(id, params, &scopes, notify).await {
                 Ok(result) => success(id.clone(), result),
                 Err(error) => failure(id.clone(), error),
@@ -265,20 +272,24 @@ impl McpServer {
                     |error| failure(id.clone(), error),
                     |result| success(id.clone(), result),
                 ),
-            "resources/read" => match self.with_initialized(|| self.handle_resources_read(params, &scopes)) {
-                Ok(result) => success(id.clone(), result),
-                Err(error) => failure(id.clone(), error),
-            },
+            "resources/read" => {
+                match self.with_initialized(|| self.handle_resources_read(params, &scopes)) {
+                    Ok(result) => success(id.clone(), result),
+                    Err(error) => failure(id.clone(), error),
+                }
+            }
             "prompts/list" => self
                 .with_initialized(|| self.handle_prompts_list(params, &scopes))
                 .map_or_else(
                     |error| failure(id.clone(), error),
                     |result| success(id.clone(), result),
                 ),
-            "prompts/get" => match self.with_initialized(|| self.handle_prompts_get(params, &scopes)) {
-                Ok(result) => success(id.clone(), result),
-                Err(error) => failure(id.clone(), error),
-            },
+            "prompts/get" => {
+                match self.with_initialized(|| self.handle_prompts_get(params, &scopes)) {
+                    Ok(result) => success(id.clone(), result),
+                    Err(error) => failure(id.clone(), error),
+                }
+            }
             "logging/setLevel" => {
                 if let Err(error) = self.with_initialized(|| handle_logging_level(params)) {
                     failure(id.clone(), error)
@@ -288,8 +299,11 @@ impl McpServer {
             }
             other => failure(
                 id.clone(),
-                RpcError::new(METHOD_NOT_FOUND, format!("method '{other}' is not supported"))
-                    .with_data(json!({"kind": "method_not_found", "method": other})),
+                RpcError::new(
+                    METHOD_NOT_FOUND,
+                    format!("method '{other}' is not supported"),
+                )
+                .with_data(json!({"kind": "method_not_found", "method": other})),
             ),
         }
     }
@@ -299,10 +313,11 @@ impl McpServer {
         handler: impl FnOnce() -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         if !self.initialized.load(Ordering::SeqCst) {
-            return Err(
-                RpcError::new(INVALID_REQUEST, "server is not initialized; call initialize first")
-                    .with_data(json!({"kind": "not_initialized"})),
-            );
+            return Err(RpcError::new(
+                INVALID_REQUEST,
+                "server is not initialized; call initialize first",
+            )
+            .with_data(json!({"kind": "not_initialized"})));
         }
         handler()
     }
@@ -314,18 +329,21 @@ impl McpServer {
                 "initialize params must be an object",
             ));
         }
-        if let Some(version) = params.get("protocolVersion") {
-            if !version.is_string() {
-                return Err(RpcError::new(
-                    INVALID_PARAMS,
-                    "protocolVersion must be a string",
-                ));
-            }
+        if let Some(version) = params.get("protocolVersion")
+            && !version.is_string()
+        {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "protocolVersion must be a string",
+            ));
         }
         if let Some(client_info) = params.get("clientInfo")
             && !client_info.is_object()
         {
-            return Err(RpcError::new(INVALID_PARAMS, "clientInfo must be an object"));
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "clientInfo must be an object",
+            ));
         }
         let requested = params
             .get("protocolVersion")
@@ -375,7 +393,8 @@ impl McpServer {
             .collect();
         let mut response = json!({ "tools": page });
         if offset + page_len(&response["tools"]) < total {
-            response["nextCursor"] = json!(tools::encode_cursor(offset + page_len(&response["tools"])));
+            response["nextCursor"] =
+                json!(tools::encode_cursor(offset + page_len(&response["tools"])));
         }
         Ok(response)
     }
@@ -387,9 +406,9 @@ impl McpServer {
         scopes: &Scopes,
         notify: Option<mpsc::UnboundedSender<Value>>,
     ) -> Result<Value, RpcError> {
-        let object = params.as_object().ok_or_else(|| {
-            RpcError::new(INVALID_PARAMS, "tools/call params must be an object")
-        })?;
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::new(INVALID_PARAMS, "tools/call params must be an object"))?;
         let name = object
             .get("name")
             .and_then(Value::as_str)
@@ -399,16 +418,16 @@ impl McpServer {
         let required = tools::required_scopes(&tool);
         for scope in &required {
             if !scopes.has(scope) {
-                return Err(
-                    RpcError::new(UNAUTHORIZED, format!("missing MCP capability '{scope}'")).with_data(
-                        json!({
-                            "kind": "missing_capability",
-                            "tool": name,
-                            "requiredScopes": required,
-                            "sessionScopes": scopes.0,
-                        }),
-                    ),
-                );
+                return Err(RpcError::new(
+                    UNAUTHORIZED,
+                    format!("missing MCP capability '{scope}'"),
+                )
+                .with_data(json!({
+                    "kind": "missing_capability",
+                    "tool": name,
+                    "requiredScopes": required,
+                    "sessionScopes": scopes.0,
+                })));
             }
         }
         let arguments = match object.get("arguments") {
@@ -422,7 +441,8 @@ impl McpServer {
             }
         };
         tools::validate_arguments(name, &arguments).map_err(|message| {
-            RpcError::new(INVALID_PARAMS, message).with_data(json!({"kind": "invalid_arguments", "tool": name}))
+            RpcError::new(INVALID_PARAMS, message)
+                .with_data(json!({"kind": "invalid_arguments", "tool": name}))
         })?;
 
         let progress_token = params
@@ -436,9 +456,8 @@ impl McpServer {
             map.insert(call_key.clone(), cancellation.clone());
         }
 
-        let progress_sink = progress_token.and_then(|token| {
-            notify.clone().map(|sender| ProgressSink { token, sender })
-        });
+        let progress_sink = progress_token
+            .and_then(|token| notify.clone().map(|sender| ProgressSink { token, sender }));
         let ctx = CallContext {
             session_id: self.session_id.clone(),
             scopes: scopes.clone(),
@@ -446,10 +465,7 @@ impl McpServer {
             progress: progress_sink,
             notifier: None,
         };
-        let result = self
-            .service
-            .call_tool(&ctx, name, &arguments)
-            .await;
+        let result = self.service.call_tool(&ctx, name, &arguments).await;
         if let Ok(mut map) = self.cancellations.lock() {
             map.remove(&call_key);
         }
@@ -467,12 +483,18 @@ impl McpServer {
         let page: Vec<Value> = all.into_iter().skip(offset).take(LIST_PAGE_SIZE).collect();
         let mut response = json!({ "resources": page });
         if offset + page_len(&response["resources"]) < total {
-            response["nextCursor"] = json!(tools::encode_cursor(offset + page_len(&response["resources"])));
+            response["nextCursor"] = json!(tools::encode_cursor(
+                offset + page_len(&response["resources"])
+            ));
         }
         Ok(response)
     }
 
-    fn handle_resource_templates_list(&self, params: &Value, scopes: &Scopes) -> Result<Value, RpcError> {
+    fn handle_resource_templates_list(
+        &self,
+        params: &Value,
+        scopes: &Scopes,
+    ) -> Result<Value, RpcError> {
         require_scope(scopes, "read")?;
         let offset = cursor_offset(params)?;
         let all = resources::list_resource_templates();
@@ -489,10 +511,9 @@ impl McpServer {
 
     fn handle_resources_read(&self, params: &Value, scopes: &Scopes) -> Result<Value, RpcError> {
         require_scope(scopes, "read")?;
-        let uri = params
-            .get("uri")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::new(INVALID_PARAMS, "resources/read requires a string 'uri'"))?;
+        let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::new(INVALID_PARAMS, "resources/read requires a string 'uri'")
+        })?;
         if uri.len() > 2048 || !uri.starts_with("thandy://") {
             return Err(RpcError::new(
                 INVALID_PARAMS,
@@ -517,7 +538,9 @@ impl McpServer {
         let page: Vec<Value> = all.into_iter().skip(offset).take(LIST_PAGE_SIZE).collect();
         let mut response = json!({ "prompts": page });
         if offset + page_len(&response["prompts"]) < total {
-            response["nextCursor"] = json!(tools::encode_cursor(offset + page_len(&response["prompts"])));
+            response["nextCursor"] = json!(tools::encode_cursor(
+                offset + page_len(&response["prompts"])
+            ));
         }
         Ok(response)
     }
@@ -538,7 +561,8 @@ impl McpServer {
                 ));
             }
         };
-        let result = prompts::get_prompt(&self.service, name, &arguments).map_err(map_service_error)?;
+        let result =
+            prompts::get_prompt(&self.service, name, &arguments).map_err(map_service_error)?;
         Ok(json!({
             "description": result.description,
             "messages": result.messages
@@ -547,10 +571,9 @@ impl McpServer {
 }
 
 fn handle_logging_level(params: &Value) -> Result<(), RpcError> {
-    let level = params
-        .get("level")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "logging/setLevel requires a string 'level'"))?;
+    let level = params.get("level").and_then(Value::as_str).ok_or_else(|| {
+        RpcError::new(INVALID_PARAMS, "logging/setLevel requires a string 'level'")
+    })?;
     if !matches!(
         level,
         "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency"
@@ -583,8 +606,9 @@ fn cursor_offset(params: &Value) -> Result<usize, RpcError> {
     match params.get("cursor") {
         None | Some(Value::Null) => Ok(0),
         Some(Value::String(cursor)) if cursor.is_empty() => Ok(0),
-        Some(Value::String(cursor)) => tools::decode_cursor(cursor)
-            .map_err(|message| RpcError::new(INVALID_PARAMS, message)),
+        Some(Value::String(cursor)) => {
+            tools::decode_cursor(cursor).map_err(|message| RpcError::new(INVALID_PARAMS, message))
+        }
         Some(_) => Err(RpcError::new(INVALID_PARAMS, "cursor must be a string")),
     }
 }
@@ -603,8 +627,8 @@ fn id_key(id: &Value) -> String {
 }
 
 pub fn tool_outcome_value(outcome: ToolOutcome) -> Value {
-    let text = serde_json::to_string_pretty(&outcome.value)
-        .unwrap_or_else(|_| outcome.value.to_string());
+    let text =
+        serde_json::to_string_pretty(&outcome.value).unwrap_or_else(|_| outcome.value.to_string());
     let structured = if outcome.value.is_object() {
         outcome.value.clone()
     } else {
@@ -622,12 +646,15 @@ pub fn tool_outcome_value(outcome: ToolOutcome) -> Value {
 
 pub fn map_service_error(error: ServiceError) -> RpcError {
     match error {
-        ServiceError::InvalidParams(message) => RpcError::new(INVALID_PARAMS, message)
-            .with_data(json!({"kind": "invalid_params"})),
-        ServiceError::Forbidden(message) => RpcError::new(UNAUTHORIZED, message)
-            .with_data(json!({"kind": "forbidden"})),
-        ServiceError::NotFound(message) => RpcError::new(RESOURCE_NOT_FOUND, message)
-            .with_data(json!({"kind": "not_found"})),
+        ServiceError::InvalidParams(message) => {
+            RpcError::new(INVALID_PARAMS, message).with_data(json!({"kind": "invalid_params"}))
+        }
+        ServiceError::Forbidden(message) => {
+            RpcError::new(UNAUTHORIZED, message).with_data(json!({"kind": "forbidden"}))
+        }
+        ServiceError::NotFound(message) => {
+            RpcError::new(RESOURCE_NOT_FOUND, message).with_data(json!({"kind": "not_found"}))
+        }
         ServiceError::Invalid(message) => RpcError::new(INVALID_OPERATION, message)
             .with_data(json!({"kind": "invalid_operation"})),
         ServiceError::Storage(message) | ServiceError::Internal(message) => {

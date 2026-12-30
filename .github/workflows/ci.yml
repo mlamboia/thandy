@@ -46,6 +46,19 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/target-thandy
 
+  cross-platform:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile workspace for ${{ matrix.os }}
+        run: cargo check --workspace --all-targets
+
   package:
     runs-on: ubuntu-latest
     needs: linux

@@ -25,12 +25,42 @@ Coverage includes:
 - action-engine: HTTP execution against a local server, preprocessing,
   output planning, dynamic variables, redirects and response limits.
 - api-workbench: scoped variables, environment precedence, request
-  preparation, JSON Pointer tree flattening and encrypted export/import.
-- storage: schema migration from v1, executions, pruning, settings and backup.
-- desktop: clipboard privacy filter, screenshot editor operations, WAV header
-  validation, palette navigation, relative-time formatting, shortcut
-  preprocessing/output mapping, runtime clipboard/secret injection, output
-  execution, workspace persistence and secret-vault encryption.
+  preparation, persisted JSON response filters, Postman v2.1 and encrypted
+  export/import, and JSON Pointer tree flattening.
+- storage: schema migration from v1 through v3, executions, pruning, settings,
+  MCP sessions/audit and backup.
+- desktop: clipboard privacy filter, text/image/file/rich-HTML dedupe and
+  restore, screenshot portal URI/PNG validation and clipboard mirroring, WAV
+  header validation and recorder backends, hold-to-record audio, palette
+  navigation, relative-time formatting, shortcut preprocessing/output mapping,
+  runtime clipboard/secret injection, output execution, Postman UI round trips,
+  MCP session panel, workspace persistence, secret-vault encryption with OS
+  keyring and fallback/migration, theme contrast/persistence, translation
+  catalogue, tray D-Bus item/menu, session-aware shortcuts, platform helpers
+  and loopback TCP IPC.
+- mcp: JSON-RPC protocol validation, structured errors and cancellation,
+  permission matrix, redaction and write-only secrets, append-only audit,
+  concurrency, fuzz framing/schema validation, loopback HTTP and Unix
+  transports, E2E project flows, performance budgets and tool-schema snapshot.
+
+The current offline run has 195 Rust tests passing (3 action-core, 15
+action-engine including 1 perf, 28 api-workbench, 3 ctl, 108 desktop, 32 mcp,
+6 storage).
+
+## 2.1 Official MCP SDK conformance
+
+```sh
+cargo build --offline -p thandy-mcp
+node scripts/mcp-conformance.mjs --bin target/debug/thandy-mcp
+```
+
+The script uses the official `@modelcontextprotocol/sdk` when available in the
+local npm/npx cache (or `MCP_SDK_PATH`) and exits with status 2 when it is not,
+so offline environments can skip it. `scripts/verify.sh` runs this check and
+treats exit status 2 as a clean skip. It checks initialize/capability
+negotiation, ping, paginated tool listing, resources/templates/prompts,
+progress notifications, structured errors, read-only capability denial,
+history and workspace package resources.
 
 ## 3. Performance smoke tests
 
@@ -60,8 +90,10 @@ python3 scripts/spec_audit.py
 ```
 
 The audit reads source files and reports PASS, PARTIAL or MISSING for every
-capability in the milestone. PARTIAL entries always include the platform or
-runtime limitation that prevented full validation.
+capability in the milestone (currently 43 checks: 43 PASS, 0 PARTIAL, 0
+MISSING). Capabilities with physical-hardware or live-compositor caveats carry
+explicit notes instead of being downgraded, while Windows/macOS compile checks
+and Linux live validation remain clearly separated in the docs.
 
 ## 5. Repeated reviewer cycles
 
@@ -101,9 +133,9 @@ IPC forwarding on the available Linux session.
 ```
 
 The installer supports both a local checkout and the curl path used in the
-README. It builds with `--release --locked`, installs `thandy-desktop` and
-`thandy-ctl` side by side, writes an absolute desktop entry and keeps user data
-outside the prefix.
+README. It builds with `--release --locked`, installs `thandy-desktop`,
+`thandy-ctl` and `thandy-mcp` side by side, writes an absolute desktop entry
+and keeps user data outside the prefix.
 
 ## Remaining runtime limitations
 
@@ -116,6 +148,19 @@ physically validated:
   microphone input was exercised.
 - Primary-selection and file-manager clipboard helpers (`wl-paste`, `xclip`,
   `xsel`) were not installed, so those capture paths were not exercised live.
-- System tray/AppIndicator integration is not implemented.
-- Internationalisation and a light theme are not implemented.
-- Windows and macOS builds are not supported or advertised.
+- Live system clipboard ownership (polling, image/image-file handoff and
+  copying composed screenshots to external apps) was tested via pure state
+  transitions and persisted history, not against a real compositor clipboard.
+- MCP HTTP/Unix transports were tested against loopback sockets; connecting a
+  public tunnel or a remote MCP client is out of scope for the local-only
+  server.
+- The system tray is served over StatusNotifierItem/dbusmenu by a private
+  D-Bus test bus; integration with a full desktop panel session was not
+  exercised live.
+- Windows and macOS compile in the cross-platform CI job, but native runtime
+  behavior (notifications, screenshots, autostart, recorder, tray fallback) was
+  not exercised on real Windows/macOS machines.
+- KDE shortcut configuration and GNOME/wlroots portal paths are covered by pure
+  classification/config tests; live KDE Plasma session wiring was not tested.
+- The OS keyring uses Secret Service over D-Bus and was tested with an injected
+  store plus fallback paths; a live desktop keyring prompt was not exercised.

@@ -13,6 +13,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(120);
 pub const MAX_TEXT_LEN: usize = 1_000_000;
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 pub const MAX_IMAGE_PNG_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_FILES: usize = 256;
+pub const MAX_HTML_LEN: usize = 1_000_000;
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -21,6 +23,11 @@ pub enum Event {
         png: Vec<u8>,
         width: u32,
         height: u32,
+    },
+    Files(Vec<String>),
+    Rich {
+        html: String,
+        text: String,
     },
     Unavailable(String),
 }
@@ -34,6 +41,11 @@ pub enum Snapshot {
         png: Vec<u8>,
         width: u32,
         height: u32,
+    },
+    Files(Vec<String>),
+    Rich {
+        html: String,
+        text: String,
     },
     Empty,
     Busy,
@@ -86,7 +98,55 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
     Ok(bytes.into_inner())
 }
 
+/// Reads the clipboard in preference order: files, rich HTML (with its plain
+/// text fallback), plain text, then PNG images. Every supported desktop
+/// clipboard exposes these through `arboard`, so file-manager copies and
+/// browser rich-text copies land in history without shelling out on every
+/// 120 ms poll.
 pub fn read_snapshot(clipboard: &mut Clipboard) -> Snapshot {
+    match clipboard.get().file_list() {
+        Ok(files) if !files.is_empty() => {
+            let paths = files
+                .into_iter()
+                .take(MAX_FILES)
+                .map(|path| path.to_string_lossy().into_owned())
+                .filter(|path| !path.is_empty() && path.len() <= 4096)
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                return Snapshot::Files(paths);
+            }
+        }
+        Ok(_) => {}
+        Err(ClipboardError::ClipboardOccupied) => return Snapshot::Busy,
+        Err(ClipboardError::ClipboardNotSupported) => {
+            return Snapshot::Error("clipboard is not supported in this session".to_owned());
+        }
+        Err(_) => {}
+    }
+    match clipboard.get().html() {
+        Ok(html) => {
+            let trimmed = html.trim();
+            if !trimmed.is_empty() && trimmed.contains('<') {
+                if html.len() > MAX_HTML_LEN {
+                    return Snapshot::Empty;
+                }
+                let text = clipboard
+                    .get_text()
+                    .ok()
+                    .filter(|value| value.len() <= MAX_TEXT_LEN)
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_default();
+                return Snapshot::Rich { html, text };
+            }
+        }
+        Err(ClipboardError::ClipboardOccupied) => return Snapshot::Busy,
+        Err(ClipboardError::ClipboardNotSupported) => {
+            return Snapshot::Error(
+                "clipboard rich text is not supported in this session".to_owned(),
+            );
+        }
+        Err(_) => {}
+    }
     match clipboard.get_text() {
         Ok(value) => {
             if !value.trim().is_empty() {
@@ -117,7 +177,9 @@ pub fn read_snapshot(clipboard: &mut Clipboard) -> Snapshot {
                 return Snapshot::Empty;
             };
             match encode_png(&rgba) {
-                Ok(png) if png.len() <= MAX_IMAGE_PNG_BYTES => Snapshot::Image { png, width, height },
+                Ok(png) if png.len() <= MAX_IMAGE_PNG_BYTES => {
+                    Snapshot::Image { png, width, height }
+                }
                 Ok(_) => Snapshot::Empty,
                 Err(error) => Snapshot::Error(error),
             }
@@ -137,31 +199,73 @@ pub fn read_snapshot(clipboard: &mut Clipboard) -> Snapshot {
 struct SeenClipboard {
     text: Option<String>,
     image_png: Option<Vec<u8>>,
+    files: Option<Vec<String>>,
+    html: Option<String>,
 }
 
 impl SeenClipboard {
+    fn clear(&mut self) {
+        self.text = None;
+        self.image_png = None;
+        self.files = None;
+        self.html = None;
+    }
+
     /// Returns true when the value is new and should be emitted.
     fn observe_text(&mut self, value: &str) -> bool {
-        if self.text.as_deref() == Some(value) && self.image_png.is_none() {
+        let same = self.text.as_deref() == Some(value)
+            && self.image_png.is_none()
+            && self.files.is_none()
+            && self.html.is_none();
+        if same {
             return false;
         }
+        self.clear();
         self.text = Some(value.to_owned());
-        self.image_png = None;
         true
     }
 
     fn observe_image(&mut self, png: &[u8]) -> bool {
-        if self.image_png.as_deref() == Some(png) && self.text.is_none() {
+        let same = self.image_png.as_deref() == Some(png)
+            && self.text.is_none()
+            && self.files.is_none()
+            && self.html.is_none();
+        if same {
             return false;
         }
-        self.text = None;
+        self.clear();
         self.image_png = Some(png.to_vec());
         true
     }
 
+    fn observe_files(&mut self, paths: &[String]) -> bool {
+        let same = self.files.as_deref() == Some(paths)
+            && self.text.is_none()
+            && self.image_png.is_none()
+            && self.html.is_none();
+        if same {
+            return false;
+        }
+        self.clear();
+        self.files = Some(paths.to_vec());
+        true
+    }
+
+    fn observe_rich(&mut self, html: &str) -> bool {
+        let same = self.html.as_deref() == Some(html)
+            && self.text.is_none()
+            && self.image_png.is_none()
+            && self.files.is_none();
+        if same {
+            return false;
+        }
+        self.clear();
+        self.html = Some(html.to_owned());
+        true
+    }
+
     fn reset(&mut self) {
-        self.text = None;
-        self.image_png = None;
+        self.clear();
     }
 }
 
@@ -192,7 +296,8 @@ fn event_stream() -> impl iced::futures::Stream<Item = Event> {
                             }
                             Err(error) => {
                                 if !reported_unavailable {
-                                    let _ = worker_sender.send(Event::Unavailable(error.to_string()));
+                                    let _ =
+                                        worker_sender.send(Event::Unavailable(error.to_string()));
                                     reported_unavailable = true;
                                 }
                                 thread::sleep(POLL_INTERVAL);
@@ -200,15 +305,16 @@ fn event_stream() -> impl iced::futures::Stream<Item = Event> {
                             }
                         }
                     }
-                    let snapshot = read_snapshot(clipboard.as_mut().expect("clipboard initialized"));
+                    let snapshot =
+                        read_snapshot(clipboard.as_mut().expect("clipboard initialized"));
                     match snapshot {
                         Snapshot::Text(value) => {
                             reported_unavailable = false;
                             consecutive_errors = 0;
-                            if seen.observe_text(&value) {
-                                if worker_sender.send(Event::Text(value)).is_err() {
-                                    break;
-                                }
+                            if seen.observe_text(&value)
+                                && worker_sender.send(Event::Text(value)).is_err()
+                            {
+                                break;
                             }
                         }
                         Snapshot::Image { png, width, height } => {
@@ -218,6 +324,24 @@ fn event_stream() -> impl iced::futures::Stream<Item = Event> {
                                 && worker_sender
                                     .send(Event::Image { png, width, height })
                                     .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Snapshot::Files(files) => {
+                            reported_unavailable = false;
+                            consecutive_errors = 0;
+                            if seen.observe_files(&files)
+                                && worker_sender.send(Event::Files(files)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Snapshot::Rich { html, text } => {
+                            reported_unavailable = false;
+                            consecutive_errors = 0;
+                            if seen.observe_rich(&html)
+                                && worker_sender.send(Event::Rich { html, text }).is_err()
                             {
                                 break;
                             }
@@ -293,6 +417,12 @@ mod tests {
         assert!(seen.observe_text("first"));
         seen.reset();
         assert!(seen.observe_text("first"));
+        assert!(seen.observe_files(&["/tmp/a.txt".to_owned()]));
+        assert!(!seen.observe_files(&["/tmp/a.txt".to_owned()]));
+        assert!(seen.observe_rich("<b>bold</b>"));
+        assert!(!seen.observe_rich("<b>bold</b>"));
+        assert!(seen.observe_text("first"));
+        assert!(seen.observe_image(&[1, 2, 3]));
     }
 
     #[test]

@@ -14,6 +14,9 @@ pub enum Backend {
     PipeWire,
     PulseAudio,
     Alsa,
+    /// macOS AVFoundation capture through ffmpeg.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Ffmpeg,
 }
 
 impl Backend {
@@ -22,6 +25,7 @@ impl Backend {
             Self::PipeWire => "pw-record",
             Self::PulseAudio => "parecord",
             Self::Alsa => "arecord",
+            Self::Ffmpeg => "ffmpeg",
         }
     }
 
@@ -55,6 +59,23 @@ impl Backend {
                 "wav".to_owned(),
                 path.to_string_lossy().into_owned(),
             ],
+            Self::Ffmpeg => vec![
+                "-hide_banner".to_owned(),
+                "-loglevel".to_owned(),
+                "error".to_owned(),
+                "-f".to_owned(),
+                "avfoundation".to_owned(),
+                "-i".to_owned(),
+                ":0".to_owned(),
+                "-ar".to_owned(),
+                "16000".to_owned(),
+                "-ac".to_owned(),
+                "1".to_owned(),
+                "-c:a".to_owned(),
+                "pcm_s16le".to_owned(),
+                "-y".to_owned(),
+                path.to_string_lossy().into_owned(),
+            ],
         }
     }
 }
@@ -71,17 +92,31 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn start() -> Result<Self, String> {
-        let backend = detect_backend().ok_or_else(|| {
-            "No microphone recorder found. Install pw-record, parecord, or arecord.".to_owned()
-        })?;
+        let backend = detect_backend().ok_or_else(recorder_help)?;
         let path = std::env::temp_dir().join(format!("thandy-recording-{}.wav", Uuid::new_v4()));
-        let child = Command::new(backend.command())
-            .args(backend.arguments(&path))
+        Self::start_with_program(
+            PathBuf::from(backend.command()),
+            backend.arguments(&path),
+            path,
+        )
+    }
+
+    /// Launches an explicit recorder executable. Production uses this with the
+    /// detected desktop recorder; integration tests point it at a deterministic
+    /// WAV-producing stub so the full start/stop/validate flow is covered
+    /// without a microphone.
+    fn start_with_program(
+        program: PathBuf,
+        args: Vec<String>,
+        path: PathBuf,
+    ) -> Result<Self, String> {
+        let child = Command::new(&program)
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("Could not start {}: {error}", backend.command()))?;
+            .map_err(|error| format!("Could not start {}: {error}", program.display()))?;
         Ok(Self {
             child,
             path,
@@ -101,20 +136,7 @@ impl Recorder {
             .is_none()
         {
             // Let the native recorder update the WAV chunk sizes before exit.
-            let status = Command::new("kill")
-                .args(["-INT", &self.child.id().to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|error| format!("Could not stop the recorder: {error}"))?;
-            if !status.success()
-                && self
-                    .child
-                    .try_wait()
-                    .map_err(|error| error.to_string())?
-                    .is_none()
-            {
-                return Err("Could not stop the recorder.".to_owned());
-            }
+            crate::platform::interrupt_process(self.child.id())?;
             let deadline = Instant::now() + Duration::from_secs(2);
             while self
                 .child
@@ -151,9 +173,32 @@ impl Drop for Recorder {
 }
 
 pub fn detect_backend() -> Option<Backend> {
-    [Backend::PipeWire, Backend::PulseAudio, Backend::Alsa]
-        .into_iter()
-        .find(|backend| command_exists(backend.command()))
+    #[cfg(target_os = "linux")]
+    let backends: &[Backend] = &[Backend::PipeWire, Backend::PulseAudio, Backend::Alsa];
+    #[cfg(target_os = "macos")]
+    let backends: &[Backend] = &[Backend::Ffmpeg];
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let backends: &[Backend] = &[];
+    backends
+        .iter()
+        .copied()
+        .find(|backend| crate::platform::command_exists(backend.command()))
+}
+
+fn recorder_help() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        "No microphone recorder found. Install pw-record, parecord, or arecord.".to_owned()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "No microphone recorder found. Install ffmpeg or choose an audio file instead.".to_owned()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "Live microphone recording is not available on this platform; choose an audio file instead."
+            .to_owned()
+    }
 }
 
 fn is_wav_file(path: &Path) -> bool {
@@ -185,16 +230,6 @@ fn is_wav_file(path: &Path) -> bool {
     inspect(path).unwrap_or(false)
 }
 
-fn command_exists(command: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|directory| {
-        let candidate = directory.join(command);
-        candidate.is_file() || (cfg!(windows) && directory.join(format!("{command}.exe")).is_file())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,7 +241,12 @@ mod tests {
     #[test]
     fn backend_arguments_request_16khz_mono_wav() {
         let path = Path::new("/tmp/example.wav");
-        for backend in [Backend::PipeWire, Backend::PulseAudio, Backend::Alsa] {
+        for backend in [
+            Backend::PipeWire,
+            Backend::PulseAudio,
+            Backend::Alsa,
+            Backend::Ffmpeg,
+        ] {
             let args = backend.arguments(path);
             assert!(args.iter().any(|arg| arg.contains("16000")));
             assert!(args.iter().any(|arg| arg.contains('1')));
@@ -236,5 +276,63 @@ mod tests {
         // Detection reads the process PATH; the assertion only guarantees a
         // stable result shape on CI machines without audio utilities.
         let _ = detect_backend();
+    }
+
+    #[cfg(unix)]
+    fn fake_recorder_script(body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("thandy-recorder-bin-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create stub dir");
+        let program = directory.join("stub-recorder");
+        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+        (directory, program)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorder_start_stop_validates_a_wav_written_by_the_backend() {
+        // Minimal valid 16 kHz mono 16-bit PCM WAV with two sample frames.
+        let wav = "RIFF\\046\\000\\000\\000WAVEfmt \\020\\000\\000\\000\\001\\000\\001\\000\\200\\076\\000\\000\\000\\375\\000\\000\\002\\000\\020\\000data\\004\\000\\000\\000\\000\\000\\000\\000";
+        let (directory, script) = fake_recorder_script(&format!(
+            "out=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf '{wav}' > \"$out\"\ntrap 'exit 0' INT TERM\nwhile true; do sleep 0.05; done"
+        ));
+        let output = directory.join("capture.wav");
+        let args = vec![
+            script.to_string_lossy().into_owned(),
+            output.to_string_lossy().into_owned(),
+        ];
+        let recorder = Recorder::start_with_program(PathBuf::from("/bin/sh"), args, output.clone())
+            .expect("start stub recorder");
+        thread::sleep(Duration::from_millis(80));
+        let path = recorder.stop().expect("stop stub recorder");
+        assert_eq!(path, output);
+        assert!(is_wav_file(&path));
+        assert_eq!(
+            std::fs::metadata(&path).expect("wav metadata").len(),
+            44 + 4
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorder_stop_rejects_missing_or_invalid_audio() {
+        let (directory, script) =
+            fake_recorder_script("trap 'exit 0' INT TERM\nwhile true; do sleep 0.05; done");
+        let output = directory.join("silent.wav");
+        let args = vec![
+            script.to_string_lossy().into_owned(),
+            output.to_string_lossy().into_owned(),
+        ];
+        let recorder = Recorder::start_with_program(PathBuf::from("/bin/sh"), args, output.clone())
+            .expect("start stub recorder");
+        thread::sleep(Duration::from_millis(40));
+        let error = recorder.stop().expect_err("empty output must be rejected");
+        assert!(error.contains("No valid audio"));
+        assert!(!output.exists());
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -380,11 +380,7 @@ impl Storage {
         Ok(sessions)
     }
 
-    pub fn touch_mcp_session(
-        &mut self,
-        id: &str,
-        timestamp: i64,
-    ) -> Result<bool, StorageError> {
+    pub fn touch_mcp_session(&mut self, id: &str, timestamp: i64) -> Result<bool, StorageError> {
         Ok(self.connection.execute(
             "UPDATE mcp_sessions SET last_call_at = ?2
              WHERE id = ?1 AND revoked_at IS NULL",
@@ -392,11 +388,7 @@ impl Storage {
         )? > 0)
     }
 
-    pub fn revoke_mcp_session(
-        &mut self,
-        id: &str,
-        timestamp: i64,
-    ) -> Result<bool, StorageError> {
+    pub fn revoke_mcp_session(&mut self, id: &str, timestamp: i64) -> Result<bool, StorageError> {
         Ok(self.connection.execute(
             "UPDATE mcp_sessions SET revoked_at = ?2
              WHERE id = ?1 AND revoked_at IS NULL",
@@ -458,16 +450,18 @@ fn parse_mcp_session(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Result<McpSessionRecord, serde_json::Error>> {
     let scopes: String = row.get(4)?;
-    Ok(serde_json::from_str(&scopes).map(|scopes| McpSessionRecord {
-        id: row.get_unwrap(0),
-        label: row.get_unwrap(1),
-        client_name: row.get_unwrap(2),
-        transport: row.get_unwrap(3),
-        scopes,
-        created_at: row.get_unwrap(5),
-        last_call_at: row.get_unwrap(6),
-        revoked_at: row.get_unwrap(7),
-    }))
+    Ok(
+        serde_json::from_str(&scopes).map(|scopes| McpSessionRecord {
+            id: row.get_unwrap(0),
+            label: row.get_unwrap(1),
+            client_name: row.get_unwrap(2),
+            transport: row.get_unwrap(3),
+            scopes,
+            created_at: row.get_unwrap(5),
+            last_call_at: row.get_unwrap(6),
+            revoked_at: row.get_unwrap(7),
+        }),
+    )
 }
 
 fn migrate(connection: &Connection) -> Result<(), StorageError> {
@@ -656,7 +650,11 @@ mod tests {
         );
         assert!(connection.execute("DELETE FROM mcp_audit", []).is_err());
 
-        assert!(storage.revoke_mcp_session("session-1", 130).expect("revoke"));
+        assert!(
+            storage
+                .revoke_mcp_session("session-1", 130)
+                .expect("revoke")
+        );
         let listed = storage.list_mcp_sessions(false).expect("active");
         assert!(listed.is_empty());
         let all = storage.list_mcp_sessions(true).expect("all");

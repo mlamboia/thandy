@@ -88,7 +88,9 @@ fn required_argument<'a>(args: &'a Map<String, Value>, name: &str) -> ServiceRes
     args.get(name)
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ServiceError::InvalidParams(format!("missing required prompt argument '{name}'")))
+        .ok_or_else(|| {
+            ServiceError::InvalidParams(format!("missing required prompt argument '{name}'"))
+        })
 }
 
 fn text_result(description: &str, text: String) -> PromptResult {
@@ -104,7 +106,10 @@ fn text_result(description: &str, text: String) -> PromptResult {
     }
 }
 
-fn debug_failed_request(service: &McpService, args: &Map<String, Value>) -> ServiceResult<PromptResult> {
+fn debug_failed_request(
+    service: &McpService,
+    args: &Map<String, Value>,
+) -> ServiceResult<PromptResult> {
     let execution_id = required_argument(args, "execution_id")?;
     let record = service
         .with_storage(|storage| Ok(storage.get_execution(execution_id)?))?
@@ -161,8 +166,9 @@ fn debug_failed_request(service: &McpService, args: &Map<String, Value>) -> Serv
 }
 
 fn load_request_context(service: &McpService, request_id: &str) -> ServiceResult<(Value, Value)> {
-    let uuid = uuid::Uuid::parse_str(request_id.trim())
-        .map_err(|_| ServiceError::InvalidParams(format!("'{request_id}' is not a valid request UUID")))?;
+    let uuid = uuid::Uuid::parse_str(request_id.trim()).map_err(|_| {
+        ServiceError::InvalidParams(format!("'{request_id}' is not a valid request UUID"))
+    })?;
     let state = service.workspace_state()?;
     let redactor = service.redactor(Some(&state));
     let (workspace, collection_id, folder_path) = state
@@ -183,7 +189,10 @@ fn load_request_context(service: &McpService, request_id: &str) -> ServiceResult
     Ok((request_value, schema))
 }
 
-fn document_endpoint(service: &McpService, args: &Map<String, Value>) -> ServiceResult<PromptResult> {
+fn document_endpoint(
+    service: &McpService,
+    args: &Map<String, Value>,
+) -> ServiceResult<PromptResult> {
     let request_id = required_argument(args, "request_id")?;
     let (request_value, schema) = load_request_context(service, request_id)?;
     let mut context = json!({
@@ -231,10 +240,14 @@ fn generate_tests(service: &McpService, args: &Map<String, Value>) -> ServiceRes
     ))
 }
 
-fn migrate_collection(service: &McpService, args: &Map<String, Value>) -> ServiceResult<PromptResult> {
+fn migrate_collection(
+    service: &McpService,
+    args: &Map<String, Value>,
+) -> ServiceResult<PromptResult> {
     let collection_id = required_argument(args, "collection_id")?;
-    let uuid = uuid::Uuid::parse_str(collection_id.trim())
-        .map_err(|_| ServiceError::InvalidParams(format!("'{collection_id}' is not a valid collection UUID")))?;
+    let uuid = uuid::Uuid::parse_str(collection_id.trim()).map_err(|_| {
+        ServiceError::InvalidParams(format!("'{collection_id}' is not a valid collection UUID"))
+    })?;
     let state = service.workspace_state()?;
     let redactor = service.redactor(Some(&state));
     let (workspace, collection) = state
@@ -297,10 +310,9 @@ fn review_secrets(service: &McpService, args: &Map<String, Value>) -> ServiceRes
     let state = service.workspace_state()?;
     let redactor = service.redactor(Some(&state));
     let workspace_filter = match workspace_id {
-        Some(id) => Some(
-            uuid::Uuid::parse_str(id.trim())
-                .map_err(|_| ServiceError::InvalidParams(format!("'{id}' is not a valid workspace UUID")))?,
-        ),
+        Some(id) => Some(uuid::Uuid::parse_str(id.trim()).map_err(|_| {
+            ServiceError::InvalidParams(format!("'{id}' is not a valid workspace UUID"))
+        })?),
         None => None,
     };
     if let Some(id) = workspace_filter

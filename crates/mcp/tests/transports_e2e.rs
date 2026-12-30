@@ -24,10 +24,8 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "thandy-mcp-transport-{tag}-{}",
-            Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("thandy-mcp-transport-{tag}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -86,9 +84,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn collect_lines<R: Read + Send + 'static>(
-    reader: R,
-) -> Arc<Mutex<Vec<String>>> {
+fn collect_lines<R: Read + Send + 'static>(reader: R) -> Arc<Mutex<Vec<String>>> {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = lines.clone();
     std::thread::spawn(move || {
@@ -106,11 +102,7 @@ fn env_var(line: &str, key: &str) -> Option<String> {
     line.strip_prefix(key)?.strip_prefix('=').map(str::to_owned)
 }
 
-async fn wait_for_var(
-    lines: &Arc<Mutex<Vec<String>>>,
-    key: &str,
-    timeout: Duration,
-) -> String {
+async fn wait_for_var(lines: &Arc<Mutex<Vec<String>>>, key: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(guard) = lines.lock() {
@@ -137,10 +129,10 @@ fn find_json_line(
     loop {
         if let Ok(guard) = lines.lock() {
             for line in guard.iter() {
-                if let Ok(value) = serde_json::from_str::<Value>(line) {
-                    if predicate(&value) {
-                        return value;
-                    }
+                if let Ok(value) = serde_json::from_str::<Value>(line)
+                    && predicate(&value)
+                {
+                    return value;
                 }
             }
         }
@@ -340,6 +332,120 @@ fn stdio_cli_smoke_and_sessions_helpers() {
     assert!(after[0]["revoked_at"].is_i64());
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_sessions_coexist_with_desktop_socket() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = TempDir::new("coexist");
+    let desktop_socket = dir.path().join("thandy.sock");
+    let listener = UnixListener::bind(&desktop_socket).expect("bind desktop socket");
+    // Two MCP clients open independent sessions against the same data directory.
+    let mut first = ChildGuard::new(
+        Command::new(BIN)
+            .arg("--data-dir")
+            .arg(dir.path())
+            .args(["--stdio", "--label", "First", "--rate-limit", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn first stdio server"),
+    );
+    let first_stdout = collect_lines(first.take_stdout());
+    let first_stderr = collect_lines(first.take_stderr());
+    let mut first_stdin = first.take_stdin();
+    let first_session = wait_for_var(
+        &first_stderr,
+        "THANDY_MCP_SESSION_ID",
+        Duration::from_secs(5),
+    )
+    .await;
+    let _first_token =
+        wait_for_var(&first_stderr, "THANDY_MCP_TOKEN", Duration::from_secs(5)).await;
+
+    let mut second = ChildGuard::new(
+        Command::new(BIN)
+            .arg("--data-dir")
+            .arg(dir.path())
+            .args(["--stdio", "--label", "Second", "--rate-limit", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn second stdio server"),
+    );
+    let second_stdout = collect_lines(second.take_stdout());
+    let second_stderr = collect_lines(second.take_stderr());
+    let mut second_stdin = second.take_stdin();
+    let second_session = wait_for_var(
+        &second_stderr,
+        "THANDY_MCP_SESSION_ID",
+        Duration::from_secs(5),
+    )
+    .await;
+    let _second_token =
+        wait_for_var(&second_stderr, "THANDY_MCP_TOKEN", Duration::from_secs(5)).await;
+    assert_ne!(first_session, second_session);
+
+    for (stdin, stdout) in [
+        (&mut first_stdin, &first_stdout),
+        (&mut second_stdin, &second_stdout),
+    ] {
+        let initialized = stdio_rpc(
+            stdin,
+            stdout,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "coexist-test", "version": "1"}
+            }),
+        );
+        assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+        send_frame(
+            stdin,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        );
+    }
+
+    // A mutation through the first session is visible to the second session,
+    // while the desktop single-instance socket remains owned by the desktop.
+    let created = stdio_rpc(
+        &mut first_stdin,
+        &first_stdout,
+        2,
+        "tools/call",
+        json!({"name": "workspace.create", "arguments": {"name": "Shared"}}),
+    );
+    assert_eq!(created["result"]["isError"], false);
+    let listed = stdio_rpc(
+        &mut second_stdin,
+        &second_stdout,
+        2,
+        "tools/call",
+        json!({"name": "workspace.list", "arguments": {}}),
+    );
+    assert_eq!(listed["result"]["isError"], false);
+    assert!(
+        listed["result"]["structuredContent"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|workspace| workspace["name"] == "Shared")
+    );
+
+    UnixStream::connect(&desktop_socket).expect("desktop socket still accepts connections");
+    drop(first_stdin);
+    drop(second_stdin);
+    assert!(first.wait_exit(Duration::from_secs(5)).success());
+    assert!(second.wait_exit(Duration::from_secs(5)).success());
+    UnixStream::connect(&desktop_socket).expect("desktop socket survives MCP shutdown");
+    assert!(desktop_socket.exists());
+    drop(listener);
+}
+
 fn parse_http_response(raw: &[u8]) -> (u16, HashMap<String, String>, String) {
     let text = String::from_utf8_lossy(raw);
     let (head, body) = text
@@ -371,7 +477,8 @@ async fn http_request(
     let mut stream = TcpStream::connect(address)
         .await
         .unwrap_or_else(|error| panic!("connect to {address}: {error}"));
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -380,7 +487,10 @@ async fn http_request(
     }
     request.push_str("\r\n");
     request.push_str(body.unwrap_or(""));
-    stream.write_all(request.as_bytes()).await.expect("write HTTP");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write HTTP");
     let mut response = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
         .await
@@ -410,13 +520,7 @@ async fn post_json(
     http_request(address, "POST", "/mcp", &headers, Some(body)).await
 }
 
-async fn http_rpc(
-    address: &str,
-    token: &str,
-    id: u64,
-    method: &str,
-    params: Value,
-) -> Value {
+async fn http_rpc(address: &str, token: &str, id: u64, method: &str, params: Value) -> Value {
     let frame = rpc_frame(id, method, params);
     let (status, _, body) = post_json(
         address,
@@ -430,13 +534,7 @@ async fn http_rpc(
     serde_json::from_str(&body).unwrap_or_else(|error| panic!("invalid JSON {body}: {error}"))
 }
 
-async fn http_tool(
-    address: &str,
-    token: &str,
-    id: u64,
-    name: &str,
-    arguments: Value,
-) -> Value {
+async fn http_tool(address: &str, token: &str, id: u64, name: &str, arguments: Value) -> Value {
     http_rpc(
         address,
         token,
@@ -473,7 +571,9 @@ struct LoopbackServer {
 
 impl LoopbackServer {
     async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let captured = Arc::new(Mutex::new(Vec::new()));
         let shutdown = CancellationToken::new();
@@ -606,18 +706,8 @@ async fn http_cli_streamable_transport_security_and_project_flow() {
     let stdout = collect_lines(child.stdout.take().expect("child stdout"));
     let stderr = collect_lines(child.stderr.take().expect("child stderr"));
 
-    let url = wait_for_var(
-        &stderr,
-        "THANDY_MCP_HTTP_URL",
-        Duration::from_secs(10),
-    )
-    .await;
-    let session_id = wait_for_var(
-        &stderr,
-        "THANDY_MCP_SESSION_ID",
-        Duration::from_secs(5),
-    )
-    .await;
+    let url = wait_for_var(&stderr, "THANDY_MCP_HTTP_URL", Duration::from_secs(10)).await;
+    let session_id = wait_for_var(&stderr, "THANDY_MCP_SESSION_ID", Duration::from_secs(5)).await;
     let token = wait_for_var(&stderr, "THANDY_MCP_TOKEN", Duration::from_secs(5)).await;
     assert!(url.starts_with("http://127.0.0.1:"), "url: {url}");
     assert!(url.ends_with("/mcp"));
@@ -641,9 +731,11 @@ async fn http_cli_streamable_transport_security_and_project_flow() {
     )
     .await;
     assert_eq!(status, 401);
-    assert!(headers
-        .get("www-authenticate")
-        .is_some_and(|value| value.contains("Bearer")));
+    assert!(
+        headers
+            .get("www-authenticate")
+            .is_some_and(|value| value.contains("Bearer"))
+    );
     let (status, _, _) = post_json(
         &address,
         Some(&token),
@@ -671,12 +763,13 @@ async fn http_cli_streamable_transport_security_and_project_flow() {
     )
     .await;
     assert_eq!(status, 415);
-    let (status, headers, _) =
-        http_request(&address, "OPTIONS", "/mcp", &[], None).await;
+    let (status, headers, _) = http_request(&address, "OPTIONS", "/mcp", &[], None).await;
     assert_eq!(status, 204);
-    assert!(headers
-        .get("allow")
-        .is_some_and(|value| value.contains("POST")));
+    assert!(
+        headers
+            .get("allow")
+            .is_some_and(|value| value.contains("POST"))
+    );
 
     let (status, _, body) = post_json(
         &address,
@@ -704,10 +797,9 @@ async fn http_cli_streamable_transport_security_and_project_flow() {
     )
     .await;
     assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
-    let notification = serde_json::to_string(
-        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-    )
-    .unwrap();
+    let notification =
+        serde_json::to_string(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .unwrap();
     let (status, _, body) = post_json(
         &address,
         Some(&token),
@@ -731,9 +823,11 @@ async fn http_cli_streamable_transport_security_and_project_flow() {
     )
     .await;
     assert_eq!(status, 405);
-    assert!(headers
-        .get("allow")
-        .is_some_and(|value| value.contains("POST")));
+    assert!(
+        headers
+            .get("allow")
+            .is_some_and(|value| value.contains("POST"))
+    );
 
     // Project workflow over the real transport.
     let workspace = tool_result_value(
@@ -846,14 +940,7 @@ async fn http_cli_streamable_transport_security_and_project_flow() {
 
     let execution_id = sent["execution_id"].as_str().unwrap().to_owned();
     let history = tool_result_value(
-        &http_tool(
-            &address,
-            &token,
-            11,
-            "history.list",
-            json!({"limit": 10}),
-        )
-        .await,
+        &http_tool(&address, &token, 11, "history.list", json!({"limit": 10})).await,
     );
     assert_eq!(history["total"], 1);
     assert_eq!(history["executions"][0]["id"], execution_id);
@@ -924,6 +1011,8 @@ async fn http_cli_streamable_transport_security_and_project_flow() {
         1,
         "credentials should be announced exactly once: {stderr_text}"
     );
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(unix)]
@@ -952,19 +1041,9 @@ async fn unix_socket_shares_session_and_secures_permissions() {
         .expect("spawn unix server");
     let stdout = collect_lines(child.stdout.take().expect("child stdout"));
     let stderr = collect_lines(child.stderr.take().expect("child stderr"));
-    let advertised = wait_for_var(
-        &stderr,
-        "THANDY_MCP_UNIX_SOCKET",
-        Duration::from_secs(10),
-    )
-    .await;
+    let advertised = wait_for_var(&stderr, "THANDY_MCP_UNIX_SOCKET", Duration::from_secs(10)).await;
     assert_eq!(advertised, socket_path.to_string_lossy());
-    let _session_id = wait_for_var(
-        &stderr,
-        "THANDY_MCP_SESSION_ID",
-        Duration::from_secs(5),
-    )
-    .await;
+    let _session_id = wait_for_var(&stderr, "THANDY_MCP_SESSION_ID", Duration::from_secs(5)).await;
     let _token = wait_for_var(&stderr, "THANDY_MCP_TOKEN", Duration::from_secs(5)).await;
 
     let mode = std::fs::metadata(&socket_path)
@@ -1044,11 +1123,12 @@ async fn unix_socket_shares_session_and_secures_permissions() {
         .expect("read tool response");
     let response: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(response["result"]["isError"], false);
-    assert!(response["result"]["structuredContent"]["workspaces"]
-        .as_array()
-        .unwrap()
-        .len()
-        >= 1);
+    assert!(
+        !response["result"]["structuredContent"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Read-only scope rejects mutations over the Unix transport.
     writer
@@ -1080,6 +1160,8 @@ async fn unix_socket_shares_session_and_secures_permissions() {
     assert!(stdout.lock().unwrap().is_empty());
     let stderr_text = stderr.lock().unwrap().join("\n");
     assert!(stderr_text.contains("THANDY_MCP_TOKEN=thm_"));
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
@@ -1090,7 +1172,12 @@ fn cli_rejects_unsafe_transport_configuration() {
     let output = Command::new(BIN)
         .arg("--data-dir")
         .arg(dir.path())
-        .args(["--unix-socket", non_socket.to_str().unwrap(), "--rate-limit", "0"])
+        .args([
+            "--unix-socket",
+            non_socket.to_str().unwrap(),
+            "--rate-limit",
+            "0",
+        ])
         .output()
         .expect("run unix refusal");
     assert!(!output.status.success());
@@ -1115,7 +1202,12 @@ fn cli_rejects_unsafe_transport_configuration() {
     );
 
     let output = Command::new(BIN)
-        .args(["--data-dir", dir.path().to_str().unwrap(), "--scopes", "bogus"])
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "--scopes",
+            "bogus",
+        ])
         .output()
         .expect("run scopes refusal");
     assert!(!output.status.success());

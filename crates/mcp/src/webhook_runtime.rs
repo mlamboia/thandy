@@ -116,10 +116,18 @@ async fn receive_request(
         .ok()
         .and_then(|endpoints| endpoints.get(&id).cloned());
     let Some(endpoint) = endpoint else {
-        return response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", "Webhook not found");
+        return response(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "Webhook not found",
+        );
     };
     if !endpoint.is_active(now_seconds()) {
-        return response(StatusCode::GONE, "text/plain; charset=utf-8", "Webhook expired");
+        return response(
+            StatusCode::GONE,
+            "text/plain; charset=utf-8",
+            "Webhook expired",
+        );
     }
     let (parts, body) = request.into_parts();
     let body = match to_bytes(body, MAX_REQUEST_BYTES).await {
@@ -129,7 +137,7 @@ async fn receive_request(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "text/plain; charset=utf-8",
                 "Webhook request body exceeds 512 KiB",
-            )
+            );
         }
     };
     let headers = parts
@@ -143,8 +151,8 @@ async fn receive_request(
                 .unwrap_or_else(|_| "<binary header value>".to_owned()),
         })
         .collect();
-    let status = StatusCode::from_u16(endpoint.response_status)
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status =
+        StatusCode::from_u16(endpoint.response_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let entry = WebhookRequest {
         id: Uuid::new_v4(),
         webhook_id: id,

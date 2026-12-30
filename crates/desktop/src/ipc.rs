@@ -32,7 +32,14 @@ struct CommandBridge {
 static COMMANDS: OnceLock<CommandBridge> = OnceLock::new();
 
 pub fn socket_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("thandy.sock")
+    #[cfg(unix)]
+    {
+        data_dir.join("thandy.sock")
+    }
+    #[cfg(not(unix))]
+    {
+        data_dir.join("thandy.port")
+    }
 }
 
 pub fn forward_existing(
@@ -67,8 +74,7 @@ pub fn forward_existing(
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, command, activation_token);
-        Err("Local command forwarding is not available on this platform.".to_owned())
+        tcp::forward(path, command, activation_token)
     }
 }
 
@@ -106,21 +112,9 @@ pub fn start_server(path: &Path) -> Result<(), String> {
                     if socket.read_to_string(&mut command).is_err() {
                         continue;
                     }
-                    let (name, token) = command
-                        .trim_end_matches('\n')
-                        .split_once('\n')
-                        .map_or((command.trim(), None), |(name, token)| {
-                            (name, (!token.is_empty()).then(|| token.to_owned()))
-                        });
-                    if let Some(command) = parse_command(name.trim()) {
-                        let accepted = sender
-                            .send(Invocation {
-                                command,
-                                activation_token: token,
-                            })
-                            .is_ok();
-                        let _ = socket.write_all(if accepted { b"ok" } else { b"error" });
-                    }
+                    let accepted = parse_invocation(&command)
+                        .is_some_and(|invocation| sender.send(invocation).is_ok());
+                    let _ = socket.write_all(if accepted { b"ok" } else { b"error" });
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -128,8 +122,125 @@ pub fn start_server(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let listener = tcp::bind(path)?;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        COMMANDS
+            .set(CommandBridge {
+                receiver: Mutex::new(Some(receiver)),
+            })
+            .map_err(|_| "The local command server has already been started.".to_owned())?;
+        thread::Builder::new()
+            .name("thandy-local-command-server".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    tcp::dispatch(stream, &sender);
+                }
+            })
+            .map_err(|error| error.to_string())?;
         Ok(())
+    }
+}
+
+fn parse_invocation(message: &str) -> Option<Invocation> {
+    let trimmed = message.trim_end_matches('\n');
+    let (name, token) = trimmed
+        .split_once('\n')
+        .map_or((trimmed.trim(), None), |(name, token)| {
+            (name, (!token.is_empty()).then(|| token.to_owned()))
+        });
+    parse_command(name.trim()).map(|command| Invocation {
+        command,
+        activation_token: token,
+    })
+}
+
+/// Loopback TCP fallback used on Windows/macOS, where Thandy writes the chosen
+/// port to `<data_dir>/thandy.port` and forwards commands over localhost.
+#[cfg_attr(unix, allow(dead_code))]
+mod tcp {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    pub fn bind(port_file: &Path) -> Result<TcpListener, String> {
+        if let Some(parent) = port_file.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if port_file.exists() {
+            if let Ok(port) = read_port(port_file)
+                && TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], port)),
+                    Duration::from_millis(300),
+                )
+                .is_ok()
+            {
+                return Err("Another Thandy instance is already running.".to_owned());
+            }
+            let _ = fs::remove_file(port_file);
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        fs::write(port_file, port.to_string()).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(port_file, fs::Permissions::from_mode(0o600));
+        }
+        Ok(listener)
+    }
+
+    pub fn read_port(port_file: &Path) -> Result<u16, String> {
+        fs::read_to_string(port_file)
+            .map_err(|error| error.to_string())?
+            .trim()
+            .parse()
+            .map_err(|error| format!("Invalid local IPC port file: {error}"))
+    }
+
+    pub fn forward(
+        port_file: &Path,
+        command: Command,
+        activation_token: Option<&str>,
+    ) -> Result<(), String> {
+        let mut message = command_name(command);
+        if let Some(token) = activation_token.filter(|token| !token.is_empty()) {
+            message.push('\n');
+            message.push_str(token);
+        }
+        let port = read_port(port_file)?;
+        let mut stream = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(2),
+        )
+        .map_err(|error| error.to_string())?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        stream
+            .write_all(message.as_bytes())
+            .map_err(|error| error.to_string())?;
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|error| error.to_string())?;
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .map_err(|error| error.to_string())?;
+        if response != "ok" {
+            return Err("The running Thandy instance did not accept the command.".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn dispatch(mut stream: TcpStream, sender: &mpsc::UnboundedSender<Invocation>) {
+        let mut command = String::new();
+        if stream.read_to_string(&mut command).is_err() {
+            return;
+        }
+        let accepted =
+            parse_invocation(&command).is_some_and(|invocation| sender.send(invocation).is_ok());
+        let _ = stream.write_all(if accepted { b"ok" } else { b"error" });
     }
 }
 
@@ -179,5 +290,60 @@ fn parse_command(value: &str) -> Option<Command> {
             .strip_prefix("run-action:")
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
             .map(Command::RunAction),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands_and_optional_activation_tokens() {
+        let invocation = parse_invocation("toggle-main-window\nactivation-token").unwrap();
+        assert!(matches!(invocation.command, Command::ToggleMainWindow));
+        assert_eq!(
+            invocation.activation_token.as_deref(),
+            Some("activation-token")
+        );
+        let id = uuid::Uuid::new_v4();
+        let invocation = parse_invocation(&format!("run-action:{id}")).unwrap();
+        assert!(matches!(invocation.command, Command::RunAction(value) if value == id));
+        assert!(invocation.activation_token.is_none());
+        assert!(parse_invocation("unknown-command").is_none());
+    }
+
+    #[test]
+    fn tcp_backend_forwards_commands_and_cleans_up_stale_port_files() {
+        let directory =
+            std::env::temp_dir().join(format!("thandy-ipc-tcp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let port_file = directory.join("thandy.port");
+        let listener = tcp::bind(&port_file).unwrap();
+        assert!(
+            tcp::bind(&port_file).is_err(),
+            "live instance must be detected"
+        );
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let worker = thread::spawn(move || {
+            // The live-instance probe above opens and closes one connection;
+            // the following forwarded command is the second one.
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                tcp::dispatch(stream, &sender);
+            }
+        });
+        tcp::forward(&port_file, Command::ToggleMainWindow, Some("token-123")).unwrap();
+        let invocation = receiver.blocking_recv().expect("command delivered");
+        assert!(matches!(invocation.command, Command::ToggleMainWindow));
+        assert_eq!(invocation.activation_token.as_deref(), Some("token-123"));
+        worker.join().unwrap();
+
+        // The listener is closed now; the leftover port file is stale and the
+        // next instance must remove it and bind successfully.
+        let replacement = tcp::bind(&port_file).expect("stale port file is replaced");
+        assert!(port_file.exists());
+        drop(replacement);
+        let _ = fs::remove_dir_all(directory);
     }
 }

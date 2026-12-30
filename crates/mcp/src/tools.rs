@@ -84,7 +84,10 @@ fn props(entries: Vec<(&str, Value)>) -> Value {
 
 fn pagination_props() -> Vec<(&'static str, Value)> {
     vec![
-        ("limit", json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE_LIMIT})),
+        (
+            "limit",
+            json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE_LIMIT}),
+        ),
         ("cursor", string()),
         ("offset", json!({"type": "integer", "minimum": 0})),
     ]
@@ -100,8 +103,14 @@ fn request_field_props() -> Vec<(&'static str, Value)> {
         ("auth", object()),
         ("body", object()),
         ("variables", json!({"type": "array", "items": object()})),
-        ("timeout_ms", json!({"type": "integer", "minimum": 1, "maximum": 600000})),
-        ("max_response_bytes", json!({"type": "integer", "minimum": 1, "maximum": 67108864})),
+        (
+            "timeout_ms",
+            json!({"type": "integer", "minimum": 1, "maximum": 600000}),
+        ),
+        (
+            "max_response_bytes",
+            json!({"type": "integer", "minimum": 1, "maximum": 67108864}),
+        ),
         ("response_kind", string()),
         ("json_pointer", string()),
         ("follow_redirects", boolean()),
@@ -128,8 +137,14 @@ fn action_field_props() -> Vec<(&'static str, Value)> {
         ("headers", key_value_array()),
         ("query", key_value_array()),
         ("body", object()),
-        ("timeout_ms", json!({"type": "integer", "minimum": 1, "maximum": 600000})),
-        ("max_response_bytes", json!({"type": "integer", "minimum": 1, "maximum": 67108864})),
+        (
+            "timeout_ms",
+            json!({"type": "integer", "minimum": 1, "maximum": 600000}),
+        ),
+        (
+            "max_response_bytes",
+            json!({"type": "integer", "minimum": 1, "maximum": 67108864}),
+        ),
         ("follow_redirects", boolean()),
         ("json_pointer", string()),
         ("response_kind", string()),
@@ -139,9 +154,18 @@ fn action_field_props() -> Vec<(&'static str, Value)> {
 fn webhook_field_props() -> Vec<(&'static str, Value)> {
     vec![
         ("name", json!({"type": "string", "minLength": 1})),
-        ("duration_hours", json!({"type": "integer", "minimum": 1, "maximum": 168})),
-        ("response_status", json!({"type": "integer", "minimum": 100, "maximum": 599})),
-        ("response_content_type", json!({"type": "string", "minLength": 1})),
+        (
+            "duration_hours",
+            json!({"type": "integer", "minimum": 1, "maximum": 168}),
+        ),
+        (
+            "response_status",
+            json!({"type": "integer", "minimum": 100, "maximum": 599}),
+        ),
+        (
+            "response_content_type",
+            json!({"type": "string", "minLength": 1}),
+        ),
         ("response_body", string()),
     ]
 }
@@ -185,8 +209,20 @@ pub fn required_scopes(tool: &Value) -> Vec<&str> {
 
 pub fn list_tools() -> Vec<Value> {
     let mut tools = Vec::new();
-    let mut add = |name: &str, description: &str, scopes: &[&str], read_only: bool, destructive: bool, input_schema: Value| {
-        tools.push(tool(name, description, scopes, read_only, destructive, input_schema));
+    let mut add = |name: &str,
+                   description: &str,
+                   scopes: &[&str],
+                   read_only: bool,
+                   destructive: bool,
+                   input_schema: Value| {
+        tools.push(tool(
+            name,
+            description,
+            scopes,
+            read_only,
+            destructive,
+            input_schema,
+        ));
     };
 
     add(
@@ -203,10 +239,7 @@ pub fn list_tools() -> Vec<Value> {
         &["read"],
         true,
         false,
-        schema(
-            &[],
-            props(vec![("workspace_id", string())]),
-        ),
+        schema(&[], props(vec![("workspace_id", string())])),
     );
     add(
         "collection.list",
@@ -297,13 +330,22 @@ pub fn list_tools() -> Vec<Value> {
                 ("folder_id", string()),
                 ("folder_path", string_array()),
                 ("request_id", string()),
-                ("variables", json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}})),
+                (
+                    "variables",
+                    json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}}),
+                ),
             ]),
         ),
     );
     for (name, description) in [
-        ("history.list", "List recent execution history with redaction."),
-        ("execution.list", "List recent executions (alias of history.list)."),
+        (
+            "history.list",
+            "List recent execution history with redaction.",
+        ),
+        (
+            "execution.list",
+            "List recent executions (alias of history.list).",
+        ),
     ] {
         add(
             name,
@@ -314,10 +356,7 @@ pub fn list_tools() -> Vec<Value> {
             schema(
                 &[],
                 props({
-                    let mut entries = vec![
-                        ("action_id", string()),
-                        ("state", string()),
-                    ];
+                    let mut entries = vec![("action_id", string()), ("state", string())];
                     entries.extend(pagination_props());
                     entries
                 }),
@@ -326,7 +365,10 @@ pub fn list_tools() -> Vec<Value> {
     }
     for (name, description) in [
         ("history.get", "Inspect one execution record."),
-        ("execution.get", "Inspect one execution record (alias of history.get)."),
+        (
+            "execution.get",
+            "Inspect one execution record (alias of history.get).",
+        ),
     ] {
         add(
             name,
@@ -351,10 +393,7 @@ pub fn list_tools() -> Vec<Value> {
         &["read"],
         true,
         false,
-        schema(
-            &[],
-            props(vec![("include_requests", boolean())]),
-        ),
+        schema(&[], props(vec![("include_requests", boolean())])),
     );
     add(
         "settings.get",
@@ -373,12 +412,18 @@ pub fn list_tools() -> Vec<Value> {
         schema(
             &[],
             props(vec![
-                ("status", json!({"type": "integer", "minimum": 0, "maximum": 999})),
+                (
+                    "status",
+                    json!({"type": "integer", "minimum": 0, "maximum": 999}),
+                ),
                 ("headers", object()),
                 ("content_type", string()),
                 ("body", json!({})),
                 ("json_pointer", string()),
-                ("max_bytes", json!({"type": "integer", "minimum": 64, "maximum": 262144})),
+                (
+                    "max_bytes",
+                    json!({"type": "integer", "minimum": 64, "maximum": 262144}),
+                ),
             ]),
         ),
     );
@@ -397,7 +442,10 @@ pub fn list_tools() -> Vec<Value> {
         &["write"],
         false,
         false,
-        schema(&["name"], props(vec![("name", json!({"type": "string", "minLength": 1}))])),
+        schema(
+            &["name"],
+            props(vec![("name", json!({"type": "string", "minLength": 1}))]),
+        ),
     );
     add(
         "workspace.rename",
@@ -492,7 +540,10 @@ pub fn list_tools() -> Vec<Value> {
         false,
         schema(
             &["collection_id", "workspace_id"],
-            props(vec![("collection_id", string()), ("workspace_id", string())]),
+            props(vec![
+                ("collection_id", string()),
+                ("workspace_id", string()),
+            ]),
         ),
     );
     add(
@@ -710,7 +761,10 @@ pub fn list_tools() -> Vec<Value> {
         &["write"],
         false,
         true,
-        schema(&["environment_id"], props(vec![("environment_id", string())])),
+        schema(
+            &["environment_id"],
+            props(vec![("environment_id", string())]),
+        ),
     );
     add(
         "environment.select",
@@ -736,7 +790,10 @@ pub fn list_tools() -> Vec<Value> {
         schema(
             &["scope", "name", "value"],
             props(vec![
-                ("scope", json!({"type": "string", "enum": ["workspace", "global", "environment", "collection", "folder", "request"]})),
+                (
+                    "scope",
+                    json!({"type": "string", "enum": ["workspace", "global", "environment", "collection", "folder", "request"]}),
+                ),
                 ("target_id", string()),
                 ("workspace_id", string()),
                 ("environment_id", string()),
@@ -746,10 +803,16 @@ pub fn list_tools() -> Vec<Value> {
                 ("name", json!({"type": "string", "minLength": 1})),
                 ("value", string()),
                 ("secret", boolean()),
-                ("kind", json!({"type": "string", "enum": ["text", "select"]})),
+                (
+                    "kind",
+                    json!({"type": "string", "enum": ["text", "select"]}),
+                ),
                 ("options", string_array()),
                 ("enabled", boolean()),
-                ("mode", json!({"type": "string", "enum": ["create", "update"]})),
+                (
+                    "mode",
+                    json!({"type": "string", "enum": ["create", "update"]}),
+                ),
             ]),
         ),
     );
@@ -762,7 +825,10 @@ pub fn list_tools() -> Vec<Value> {
         schema(
             &["scope", "name"],
             props(vec![
-                ("scope", json!({"type": "string", "enum": ["workspace", "global", "environment", "collection", "folder", "request", "vault", "secret"]})),
+                (
+                    "scope",
+                    json!({"type": "string", "enum": ["workspace", "global", "environment", "collection", "folder", "request", "vault", "secret"]}),
+                ),
                 ("target_id", string()),
                 ("workspace_id", string()),
                 ("environment_id", string()),
@@ -795,8 +861,14 @@ pub fn list_tools() -> Vec<Value> {
                 ("execution_id", string()),
                 ("input_text", string()),
                 ("text", string()),
-                ("variables", json!({"type": "object", "additionalProperties": {"type": "string"}})),
-                ("timeout_ms", json!({"type": "integer", "minimum": 1, "maximum": 600000})),
+                (
+                    "variables",
+                    json!({"type": "object", "additionalProperties": {"type": "string"}}),
+                ),
+                (
+                    "timeout_ms",
+                    json!({"type": "integer", "minimum": 1, "maximum": 600000}),
+                ),
             ]),
         ),
     );
@@ -852,8 +924,14 @@ pub fn list_tools() -> Vec<Value> {
                 ("shortcut_id", string()),
                 ("input_text", string()),
                 ("text", string()),
-                ("variables", json!({"type": "object", "additionalProperties": {"type": "string"}})),
-                ("timeout_ms", json!({"type": "integer", "minimum": 1, "maximum": 600000})),
+                (
+                    "variables",
+                    json!({"type": "object", "additionalProperties": {"type": "string"}}),
+                ),
+                (
+                    "timeout_ms",
+                    json!({"type": "integer", "minimum": 1, "maximum": 600000}),
+                ),
             ]),
         ),
     );
@@ -864,10 +942,7 @@ pub fn list_tools() -> Vec<Value> {
         &["webhooks"],
         false,
         false,
-        schema(
-            &["name"],
-            props(webhook_field_props()),
-        ),
+        schema(&["name"], props(webhook_field_props())),
     );
     add(
         "webhook.update",
@@ -902,7 +977,10 @@ pub fn list_tools() -> Vec<Value> {
             &["webhook_id"],
             props(vec![
                 ("webhook_id", string()),
-                ("duration_hours", json!({"type": "integer", "minimum": 1, "maximum": 168})),
+                (
+                    "duration_hours",
+                    json!({"type": "integer", "minimum": 1, "maximum": 168}),
+                ),
             ]),
         ),
     );
@@ -951,7 +1029,10 @@ pub fn list_tools() -> Vec<Value> {
         false,
         schema(
             &["passphrase"],
-            props(vec![("passphrase", json!({"type": "string", "minLength": 1}))]),
+            props(vec![(
+                "passphrase",
+                json!({"type": "string", "minLength": 1}),
+            )]),
         ),
     );
     add(
@@ -984,7 +1065,10 @@ pub fn list_tools() -> Vec<Value> {
                 ("request_id", string()),
                 ("input_text", string()),
                 ("text", string()),
-                ("variables", json!({"type": "object", "additionalProperties": {"type": "string"}})),
+                (
+                    "variables",
+                    json!({"type": "object", "additionalProperties": {"type": "string"}}),
+                ),
             ]),
         ),
     );
@@ -1000,8 +1084,14 @@ pub fn list_tools() -> Vec<Value> {
                 ("request_id", string()),
                 ("input_text", string()),
                 ("text", string()),
-                ("variables", json!({"type": "object", "additionalProperties": {"type": "string"}})),
-                ("timeout_ms", json!({"type": "integer", "minimum": 1, "maximum": 600000})),
+                (
+                    "variables",
+                    json!({"type": "object", "additionalProperties": {"type": "string"}}),
+                ),
+                (
+                    "timeout_ms",
+                    json!({"type": "integer", "minimum": 1, "maximum": 600000}),
+                ),
             ]),
         ),
     );
@@ -1082,10 +1172,10 @@ fn validate_value(schema: &Value, value: &Value, path: &mut String) -> Result<()
         }
         return Ok(());
     }
-    if let Some(expected) = schema.get("enum").and_then(Value::as_array) {
-        if !expected.iter().any(|item| item == value) {
-            return Err(format!("{path} must be one of {expected:?}"));
-        }
+    if let Some(expected) = schema.get("enum").and_then(Value::as_array)
+        && !expected.iter().any(|item| item == value)
+    {
+        return Err(format!("{path} must be one of {expected:?}"));
     }
     let Some(kind) = schema.get("type") else {
         return Ok(());
@@ -1126,35 +1216,37 @@ fn validate_value(schema: &Value, value: &Value, path: &mut String) -> Result<()
             }
             let properties = schema.get("properties").and_then(Value::as_object);
             for (key, child) in object {
-                if let Some(property_schema) = properties.and_then(|properties| properties.get(key)) {
+                if let Some(property_schema) = properties.and_then(|properties| properties.get(key))
+                {
                     let previous = path.len();
                     path.push('.');
                     path.push_str(key);
                     validate_value(property_schema, child, path)?;
                     path.truncate(previous);
-                } else if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                } else if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+                {
                     return Err(format!("{path}.{key} is not a recognised parameter"));
-                } else if let Some(additional) = schema.get("additionalProperties") {
-                    if let Some(additional_schema) = additional.as_object() {
-                        let previous = path.len();
-                        path.push('.');
-                        path.push_str(key);
-                        validate_value(&Value::Object(additional_schema.clone()), child, path)?;
-                        path.truncate(previous);
-                    }
+                } else if let Some(additional) = schema.get("additionalProperties")
+                    && let Some(additional_schema) = additional.as_object()
+                {
+                    let previous = path.len();
+                    path.push('.');
+                    path.push_str(key);
+                    validate_value(&Value::Object(additional_schema.clone()), child, path)?;
+                    path.truncate(previous);
                 }
             }
         }
         Value::Array(items) => {
-            if let Some(min) = schema.get("minItems").and_then(Value::as_u64) {
-                if (items.len() as u64) < min {
-                    return Err(format!("{path} must contain at least {min} items"));
-                }
+            if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
+                && (items.len() as u64) < min
+            {
+                return Err(format!("{path} must contain at least {min} items"));
             }
-            if let Some(max) = schema.get("maxItems").and_then(Value::as_u64) {
-                if (items.len() as u64) > max {
-                    return Err(format!("{path} must contain at most {max} items"));
-                }
+            if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
+                && (items.len() as u64) > max
+            {
+                return Err(format!("{path} must contain at most {max} items"));
             }
             if let Some(item_schema) = schema.get("items") {
                 for (index, item) in items.iter().enumerate() {
@@ -1169,27 +1261,27 @@ fn validate_value(schema: &Value, value: &Value, path: &mut String) -> Result<()
         }
         Value::String(text) => {
             let length = text.chars().count() as u64;
-            if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
-                if length < min {
-                    return Err(format!("{path} must be at least {min} characters"));
-                }
+            if let Some(min) = schema.get("minLength").and_then(Value::as_u64)
+                && length < min
+            {
+                return Err(format!("{path} must be at least {min} characters"));
             }
-            if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
-                if length > max {
-                    return Err(format!("{path} must be at most {max} characters"));
-                }
+            if let Some(max) = schema.get("maxLength").and_then(Value::as_u64)
+                && length > max
+            {
+                return Err(format!("{path} must be at most {max} characters"));
             }
         }
         Value::Number(number) => {
-            if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
-                if number.as_f64().is_some_and(|value| value < minimum) {
-                    return Err(format!("{path} must be >= {minimum}"));
-                }
+            if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
+                && number.as_f64().is_some_and(|value| value < minimum)
+            {
+                return Err(format!("{path} must be >= {minimum}"));
             }
-            if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64) {
-                if number.as_f64().is_some_and(|value| value > maximum) {
-                    return Err(format!("{path} must be <= {maximum}"));
-                }
+            if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
+                && number.as_f64().is_some_and(|value| value > maximum)
+            {
+                return Err(format!("{path} must be <= {maximum}"));
             }
         }
         _ => {}
@@ -1250,8 +1342,20 @@ mod tests {
         assert!(error.contains("not a recognised"));
         assert!(validate_arguments("request.send", &json!({"request_id": "abc"})).is_ok());
         assert!(validate_arguments("request.send", &json!({"request_id": 42})).is_err());
-        assert!(validate_arguments("variable.set", &json!({"scope": "workspace", "name": "x", "value": "y"})).is_ok());
-        assert!(validate_arguments("variable.set", &json!({"scope": "root", "name": "x", "value": "y"})).is_err());
+        assert!(
+            validate_arguments(
+                "variable.set",
+                &json!({"scope": "workspace", "name": "x", "value": "y"})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arguments(
+                "variable.set",
+                &json!({"scope": "root", "name": "x", "value": "y"})
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 use thandy_action_engine::OutputAction;
 use uuid::Uuid;
@@ -72,48 +69,7 @@ fn resolve_path(base_directory: &Path, path: &str) -> PathBuf {
 }
 
 fn notify(title: &str, body: &str) -> Result<(), String> {
-    if command_exists("notify-send") {
-        let status = Command::new("notify-send")
-            .arg("--app-name=Thandy")
-            .arg(title)
-            .arg(body)
-            .status()
-            .map_err(|error| format!("could not show notification: {error}"))?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err("notify-send returned a failure status".to_owned());
-    }
-    if cfg!(target_os = "macos") {
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            escape_applescript(body),
-            escape_applescript(title)
-        );
-        let status = Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .status()
-            .map_err(|error| format!("could not show notification: {error}"))?;
-        if status.success() {
-            return Ok(());
-        }
-    }
-    Err("no supported notification command is available".to_owned())
-}
-
-fn escape_applescript(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn command_exists(command: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|directory| {
-        directory.join(command).is_file()
-            || (cfg!(windows) && directory.join(format!("{command}.exe")).is_file())
-    })
+    crate::platform::notify(title, body)
 }
 
 #[cfg(test)]
@@ -184,11 +140,6 @@ mod tests {
         assert!(report.saved.is_empty());
         assert_eq!(report.errors.len(), 1);
         let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn applescript_values_are_escaped() {
-        assert_eq!(escape_applescript("a\"b\\c"), "a\\\"b\\\\c");
     }
 
     #[test]

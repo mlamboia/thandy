@@ -1,7 +1,9 @@
 //! MCP resources: workspace documents, request schemas, history and docs.
 
 use serde_json::{Value, json};
-use thandy_api_workbench::{ApiBody, ApiRequest, ApiWorkspace, CollectionEntry, ExportContent, ExportPackage};
+use thandy_api_workbench::{
+    ApiBody, ApiRequest, ApiWorkspace, CollectionEntry, ExportContent, ExportPackage,
+};
 use thandy_storage::ExecutionRecord;
 
 use crate::{
@@ -28,7 +30,11 @@ pub enum DocTopic {
 }
 
 impl DocTopic {
-    pub const ALL: &'static [Self] = &[Self::RequestDsl, Self::VariablePrecedence, Self::ImportFormat];
+    pub const ALL: &'static [Self] = &[
+        Self::RequestDsl,
+        Self::VariablePrecedence,
+        Self::ImportFormat,
+    ];
 
     pub fn slug(self) -> &'static str {
         match self {
@@ -190,7 +196,7 @@ pub fn list_resource_templates() -> Vec<Value> {
             "mimeType": MIME_JSON
         }),
         json!({
-            "uriTemplate": "thandy://export/workspace/{id}",
+            "uriTemplate": "thandy://workspace/{id}/package",
             "name": "Redacted workspace package",
             "description": "Workspace package envelope with secret values redacted.",
             "mimeType": MIME_PACKAGE
@@ -200,8 +206,9 @@ pub fn list_resource_templates() -> Vec<Value> {
 
 pub fn read_resource(service: &McpService, uri: &str) -> ServiceResult<ResourceContents> {
     if let Some(rest) = uri.strip_prefix("thandy://docs/") {
-        let topic = DocTopic::parse(rest)
-            .ok_or_else(|| ServiceError::NotFound(format!("documentation topic '{rest}' not found")))?;
+        let topic = DocTopic::parse(rest).ok_or_else(|| {
+            ServiceError::NotFound(format!("documentation topic '{rest}' not found"))
+        })?;
         return Ok(ResourceContents {
             uri: uri.to_owned(),
             mime_type: MIME_MARKDOWN.to_owned(),
@@ -216,7 +223,8 @@ pub fn read_resource(service: &McpService, uri: &str) -> ServiceResult<ResourceC
                 .workspace(Some(id))
                 .map_err(ServiceError::NotFound)?
                 .clone();
-            let mut value = serde_json::to_value(ExportPackage::new(ExportContent::Workspace(workspace)))?;
+            let mut value =
+                serde_json::to_value(ExportPackage::new(ExportContent::Workspace(workspace)))?;
             service.redactor(Some(&state)).redact_value(&mut value);
             return Ok(json_resource(uri, MIME_PACKAGE, &value));
         }
@@ -296,7 +304,7 @@ pub fn read_resource(service: &McpService, uri: &str) -> ServiceResult<ResourceC
         let state = service.workspace_state()?;
         let mut value = service
             .with_storage(|storage| Ok(storage.get_execution(id)?))?
-            .map(|record| serde_json::to_value(record))
+            .map(serde_json::to_value)
             .transpose()?
             .ok_or_else(|| ServiceError::NotFound(format!("execution {id} not found")))?;
         service.redactor(Some(&state)).redact_value(&mut value);
@@ -348,7 +356,10 @@ fn find_folder(
     })
 }
 
-fn request_location(workspace: &ApiWorkspace, request_id: uuid::Uuid) -> Option<(uuid::Uuid, Vec<uuid::Uuid>)> {
+fn request_location(
+    workspace: &ApiWorkspace,
+    request_id: uuid::Uuid,
+) -> Option<(uuid::Uuid, Vec<uuid::Uuid>)> {
     for collection in &workspace.collections {
         for entry in &collection.entries {
             match entry {
@@ -375,7 +386,9 @@ fn find_request_path(
 ) -> Option<Vec<uuid::Uuid>> {
     for entry in &folder.entries {
         match entry {
-            CollectionEntry::Request(request) if request.id == request_id => return Some(Vec::new()),
+            CollectionEntry::Request(request) if request.id == request_id => {
+                return Some(Vec::new());
+            }
             CollectionEntry::Folder(child) => {
                 if let Some(mut path) = find_request_path(child, request_id) {
                     path.insert(0, child.id);
@@ -400,24 +413,30 @@ pub fn request_schema(service: &McpService, request_id: uuid::Uuid) -> ServiceRe
         .ok_or_else(|| ServiceError::NotFound(format!("request {request_id} not found")))?;
     let redactor = service.redactor(Some(&state));
     let example_body = match &request.body {
-        ApiBody::Json { raw } => serde_json::from_str::<Value>(raw).unwrap_or(json!({ "__raw": raw })),
+        ApiBody::Json { raw } => {
+            serde_json::from_str::<Value>(raw).unwrap_or(json!({ "__raw": raw }))
+        }
         ApiBody::Text { raw, content_type } => json!({
             "content_type": content_type,
             "example": raw
         }),
-        ApiBody::FormUrlEncoded { fields } => json!(fields
-            .iter()
-            .map(|field| json!({"name": field.name, "example": field.value}))
-            .collect::<Vec<_>>()),
-        ApiBody::Multipart { fields } => json!(fields
-            .iter()
-            .map(|field| json!({
-                "name": field.name,
-                "kind": field.kind,
-                "filename": field.filename,
-                "example": field.value
-            }))
-            .collect::<Vec<_>>()),
+        ApiBody::FormUrlEncoded { fields } => json!(
+            fields
+                .iter()
+                .map(|field| json!({"name": field.name, "example": field.value}))
+                .collect::<Vec<_>>()
+        ),
+        ApiBody::Multipart { fields } => json!(
+            fields
+                .iter()
+                .map(|field| json!({
+                    "name": field.name,
+                    "kind": field.kind,
+                    "filename": field.filename,
+                    "example": field.value
+                }))
+                .collect::<Vec<_>>()
+        ),
         ApiBody::Binary { path, content_type } => json!({
             "binary": true,
             "content_type": content_type,

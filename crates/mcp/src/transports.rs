@@ -55,7 +55,11 @@ pub fn read_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> FrameRead {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => {
-                return if first { FrameRead::Eof } else { FrameRead::Frame(Vec::new()) };
+                return if first {
+                    FrameRead::Eof
+                } else {
+                    FrameRead::Frame(Vec::new())
+                };
             }
             Ok(_) => {}
             Err(error) => {
@@ -72,60 +76,55 @@ pub fn read_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> FrameRead {
             }
             return FrameRead::Error(None, RpcError::new(-32700, "empty frame"));
         }
-        if first {
-            if let Some(result) = parse_content_length(trimmed) {
-                match result {
-                    Ok(length) => {
-                        if length > max_bytes {
-                            return FrameRead::Error(
-                                None,
-                                RpcError::new(
-                                    -32600,
-                                    format!("message exceeds {max_bytes} bytes"),
-                                ),
-                            );
-                        }
-                        for _ in 0..MAX_HEADER_LINES {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) => {
-                                    return FrameRead::Error(
-                                        None,
-                                        RpcError::new(-32700, "unexpected end of headers"),
-                                    );
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    return FrameRead::Error(
-                                        None,
-                                        RpcError::new(-32700, format!("failed to read header: {error}")),
-                                    );
-                                }
-                            }
-                            if line.trim().is_empty() {
-                                let mut buffer = vec![0_u8; length];
-                                if let Err(error) = reader.read_exact(&mut buffer) {
-                                    return FrameRead::Error(
-                                        None,
-                                        RpcError::new(-32700, format!("truncated frame: {error}")),
-                                    );
-                                }
-                                return FrameRead::Frame(buffer);
-                            }
-                            if line.len() > 4096 {
+        if first && let Some(result) = parse_content_length(trimmed) {
+            match result {
+                Ok(length) => {
+                    if length > max_bytes {
+                        return FrameRead::Error(
+                            None,
+                            RpcError::new(-32600, format!("message exceeds {max_bytes} bytes")),
+                        );
+                    }
+                    for _ in 0..MAX_HEADER_LINES {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => {
                                 return FrameRead::Error(
                                     None,
-                                    RpcError::new(-32700, "header line too long"),
+                                    RpcError::new(-32700, "unexpected end of headers"),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                return FrameRead::Error(
+                                    None,
+                                    RpcError::new(
+                                        -32700,
+                                        format!("failed to read header: {error}"),
+                                    ),
                                 );
                             }
                         }
-                        return FrameRead::Error(
-                            None,
-                            RpcError::new(-32700, "too many header lines"),
-                        );
+                        if line.trim().is_empty() {
+                            let mut buffer = vec![0_u8; length];
+                            if let Err(error) = reader.read_exact(&mut buffer) {
+                                return FrameRead::Error(
+                                    None,
+                                    RpcError::new(-32700, format!("truncated frame: {error}")),
+                                );
+                            }
+                            return FrameRead::Frame(buffer);
+                        }
+                        if line.len() > 4096 {
+                            return FrameRead::Error(
+                                None,
+                                RpcError::new(-32700, "header line too long"),
+                            );
+                        }
                     }
-                    Err(error) => return FrameRead::Error(None, error),
+                    return FrameRead::Error(None, RpcError::new(-32700, "too many header lines"));
                 }
+                Err(error) => return FrameRead::Error(None, error),
             }
         }
         if line.len() > max_bytes + 1 {
@@ -281,16 +280,20 @@ async fn http_handler(State(state): State<Arc<HttpState>>, request: Request<Body
     let method = request.method().clone();
     let headers = request.headers().clone();
     if method == Method::OPTIONS {
-        return (StatusCode::NO_CONTENT, [(ALLOW, "POST, GET, DELETE, OPTIONS")]).into_response();
+        return (
+            StatusCode::NO_CONTENT,
+            [(ALLOW, "POST, GET, DELETE, OPTIONS")],
+        )
+            .into_response();
     }
-    if let Some(origin) = header_text(&headers, ORIGIN.as_str()) {
-        if !origin_allowed(&origin) {
-            return (
-                StatusCode::FORBIDDEN,
-                "origin is not a loopback origin".to_owned(),
-            )
-                .into_response();
-        }
+    if let Some(origin) = header_text(&headers, ORIGIN.as_str())
+        && !origin_allowed(&origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "origin is not a loopback origin".to_owned(),
+        )
+            .into_response();
     }
     let Some(token) = bearer_token(&headers) else {
         return unauthorized("missing MCP bearer token");
@@ -310,19 +313,23 @@ async fn http_handler(State(state): State<Arc<HttpState>>, request: Request<Body
             "GET streaming is not enabled; use POST /mcp",
         )
             .into_response(),
-        Method::DELETE => {
-            match state.service.revoke_session(&session.id) {
-                Ok(revoked) => {
-                    if let Ok(mut sessions) = state.sessions.lock() {
-                        sessions.remove(&session.id);
-                    }
-                    json_response(StatusCode::OK, &json!({ "revoked": revoked, "session_id": session.id }))
+        Method::DELETE => match state.service.revoke_session(&session.id) {
+            Ok(revoked) => {
+                if let Ok(mut sessions) = state.sessions.lock() {
+                    sessions.remove(&session.id);
                 }
-                Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({
-                    "error": map_service_error(error)
-                })),
+                json_response(
+                    StatusCode::OK,
+                    &json!({ "revoked": revoked, "session_id": session.id }),
+                )
             }
-        }
+            Err(error) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "error": map_service_error(error)
+                }),
+            ),
+        },
         Method::POST => {
             let content_type = header_text(&headers, CONTENT_TYPE.as_str());
             let valid_content_type = content_type.as_deref().is_some_and(|content_type| {
@@ -351,7 +358,10 @@ async fn http_handler(State(state): State<Arc<HttpState>>, request: Request<Body
                         .into_response();
                 }
                 Err(error) => {
-                    return (StatusCode::BAD_REQUEST, format!("could not read body: {error}"))
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("could not read body: {error}"),
+                    )
                         .into_response();
                 }
             };
@@ -376,10 +386,7 @@ async fn http_handler(State(state): State<Arc<HttpState>>, request: Request<Body
             match incoming {
                 Incoming::Notification { method, params } => {
                     server
-                        .handle_incoming(
-                            Incoming::Notification { method, params },
-                            None,
-                        )
+                        .handle_incoming(Incoming::Notification { method, params }, None)
                         .await;
                     StatusCode::ACCEPTED.into_response()
                 }
@@ -402,10 +409,7 @@ async fn http_handler(State(state): State<Arc<HttpState>>, request: Request<Body
     }
 }
 
-fn server_for_session(
-    state: &HttpState,
-    session_id: &str,
-) -> Result<Arc<McpServer>, RpcError> {
+fn server_for_session(state: &HttpState, session_id: &str) -> Result<Arc<McpServer>, RpcError> {
     let mut sessions = state
         .sessions
         .lock()
@@ -435,11 +439,13 @@ pub async fn run_unix(
         use std::os::unix::fs::FileTypeExt;
         if !metadata.file_type().is_socket() {
             return Err(format!(
-                "refusing to replace non-socket path {}", path.display()
+                "refusing to replace non-socket path {}",
+                path.display()
             ));
         }
-        std::fs::remove_file(&path)
-            .map_err(|error| format!("could not remove stale socket {}: {error}", path.display()))?;
+        std::fs::remove_file(&path).map_err(|error| {
+            format!("could not remove stale socket {}: {error}", path.display())
+        })?;
     }
     let listener = tokio::net::UnixListener::bind(&path)
         .map_err(|error| format!("could not bind Unix socket {}: {error}", path.display()))?;
@@ -552,7 +558,9 @@ mod tests {
             b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\nContent-Length: 2\r\n\r\n{}",
         );
         assert_eq!(frames.len(), 2);
-        assert!(matches!(&frames[0], FrameRead::Frame(bytes) if bytes == br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#));
+        assert!(
+            matches!(&frames[0], FrameRead::Frame(bytes) if bytes == br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        );
         assert!(matches!(&frames[1], FrameRead::Frame(bytes) if bytes == b"{}"));
     }
 

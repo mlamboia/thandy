@@ -24,6 +24,18 @@ step "performance smoke tests"
 cargo test -p thandy-action-engine --test perf
 cargo test -p thandy-api-workbench json_tree::tests::flattens_large_documents_within_budget
 
+step "MCP official SDK conformance (skips when the SDK is not cached)"
+cargo build -p thandy-mcp
+set +e
+node scripts/mcp-conformance.mjs --bin "${CARGO_TARGET_DIR}/debug/thandy-mcp"
+mcp_status=$?
+set -e
+if [[ "$mcp_status" -eq 2 ]]; then
+    echo "[verify] SKIP: official @modelcontextprotocol/sdk not found in the local npm/npx cache"
+elif [[ "$mcp_status" -ne 0 ]]; then
+    exit "$mcp_status"
+fi
+
 step "capability audit"
 python3 scripts/spec_audit.py
 

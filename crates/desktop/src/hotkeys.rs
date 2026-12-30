@@ -13,6 +13,58 @@ pub enum Event {
     Unavailable(String),
 }
 
+/// Desktop session families that need different global-shortcut plumbing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopSession {
+    GnomeWayland,
+    KdeWayland,
+    WlrootsWayland,
+    OtherWayland,
+    Native,
+}
+
+impl DesktopSession {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GnomeWayland => "GNOME on Wayland",
+            Self::KdeWayland => "KDE Plasma on Wayland",
+            Self::WlrootsWayland => "wlroots Wayland",
+            Self::OtherWayland => "Wayland",
+            Self::Native => "native desktop",
+        }
+    }
+}
+
+/// Classifies a session from `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP`.
+pub fn classify_session(wayland: Option<&str>, desktop: &str) -> DesktopSession {
+    let Some(wayland) = wayland.filter(|value| !value.trim().is_empty()) else {
+        return DesktopSession::Native;
+    };
+    let _ = wayland;
+    let desktop = desktop.to_ascii_lowercase();
+    if desktop.contains("gnome") || desktop.contains("unity") || desktop.contains("budgie") {
+        DesktopSession::GnomeWayland
+    } else if desktop.contains("kde") || desktop.contains("plasma") {
+        DesktopSession::KdeWayland
+    } else if [
+        "sway", "hyprland", "river", "wayfire", "labwc", "wlroots", "niri", "cosmic", "lxqt",
+    ]
+    .iter()
+    .any(|name| desktop.contains(name))
+    {
+        DesktopSession::WlrootsWayland
+    } else {
+        DesktopSession::OtherWayland
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_session() -> DesktopSession {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    classify_session(wayland.as_deref(), &desktop)
+}
+
 const MODIFIERS: [(&str, &str); 4] = [
     ("Ctrl", "<Control>"),
     ("Alt", "<Alt>"),
@@ -389,6 +441,101 @@ pub fn remove_gnome_action_shortcut(_id: Uuid) -> Result<(), String> {
     Ok(())
 }
 
+/// Shortcuts the desktop should bind for the always-available Thandy commands.
+pub const KDE_SHORTCUTS: [(&str, &str, &str); 3] = [
+    (
+        "toggle-clipboard-history",
+        "Ctrl+Alt+H",
+        "Open or close clipboard history",
+    ),
+    (
+        "favorite-clipboard-history",
+        "Ctrl+Alt+F",
+        "Favorite the last clipboard item",
+    ),
+    ("toggle-main-window", "Ctrl+Alt+K", "Show or hide Thandy"),
+];
+
+/// KDE's `kglobalshortcutsrc` stores each shortcut as
+/// `activator,default,description`.
+pub fn kde_shortcut_value(accelerator: &str, description: &str) -> String {
+    format!("{accelerator},none,{description}")
+}
+
+/// Re-applies the desktop bindings for the current session. Native sessions
+/// (X11, Windows, macOS) register through `global-hotkey` at startup and do not
+/// need a repair step.
+pub fn refresh_shortcuts() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        match current_session() {
+            DesktopSession::GnomeWayland => configure_gnome_shortcuts(),
+            DesktopSession::KdeWayland => configure_kde_shortcuts(),
+            DesktopSession::WlrootsWayland | DesktopSession::OtherWayland => Ok(()),
+            DesktopSession::Native => Ok(()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn configure_kde_shortcuts() -> Result<(), String> {
+    use std::process::Command;
+
+    if current_session() != DesktopSession::KdeWayland {
+        return Err("KDE shortcut setup requires a KDE Plasma Wayland session.".to_owned());
+    }
+    let writer = ["kwriteconfig6", "kwriteconfig5"]
+        .into_iter()
+        .find(|program| crate::platform::command_exists(program))
+        .ok_or_else(|| {
+            "KDE shortcut fallback requires kwriteconfig6 or kwriteconfig5.".to_owned()
+        })?;
+    for (key, accelerator, description) in KDE_SHORTCUTS {
+        let output = Command::new(writer)
+            .args([
+                "--file",
+                "kglobalshortcutsrc",
+                "--group",
+                "thandy",
+                "--key",
+                key,
+                &kde_shortcut_value(accelerator, description),
+            ])
+            .output()
+            .map_err(|error| format!("Could not configure KDE shortcuts: {error}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+    }
+    for bus in ["qdbus6", "qdbus"] {
+        if crate::platform::command_exists(bus) {
+            let _ = Command::new(bus)
+                .args([
+                    "org.kde.kglobalaccel",
+                    "/kglobalaccel",
+                    "org.kde.KGlobalAccel.reconfigure",
+                ])
+                .status();
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn configure_kde_shortcuts() -> Result<(), String> {
+    Err("KDE shortcut configuration is only available on Linux.".to_owned())
+}
+
+/// Dispatches per-action shortcut registration for the active session.
+pub fn configure_action_shortcut(id: Uuid, name: &str, display: &str) -> Result<(), String> {
+    configure_gnome_action_shortcut(id, name, display)
+}
+
 pub fn subscription() -> Subscription<Event> {
     Subscription::run(event_stream)
 }
@@ -400,19 +547,39 @@ fn event_stream() -> impl iced::futures::Stream<Item = Event> {
             .name("thandy-global-hotkeys".to_owned())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                    if std::env::var("XDG_CURRENT_DESKTOP")
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .contains("gnome")
-                    {
+                match current_session() {
+                    DesktopSession::GnomeWayland => {
                         if let Err(error) = configure_gnome_shortcuts() {
                             let _ = sender.send(Event::Unavailable(error));
                         }
                         return;
                     }
-                    run_portal(sender);
-                    return;
+                    DesktopSession::KdeWayland => {
+                        if let Err(portal_error) = run_portal(sender.clone())
+                            && let Err(kde_error) = configure_kde_shortcuts()
+                        {
+                            let _ = sender.send(Event::Unavailable(format!(
+                                "{portal_error}; KDE shortcut setup failed: {kde_error}"
+                            )));
+                        }
+                        return;
+                    }
+                    DesktopSession::WlrootsWayland => {
+                        if let Err(error) = run_portal(sender.clone()) {
+                            let _ = sender.send(Event::Unavailable(format!(
+                                "{error}; {} compositors expose global shortcuts through xdg-desktop-portal (install xdg-desktop-portal-hyprland, -wlr, or -gtk).",
+                                DesktopSession::WlrootsWayland.label()
+                            )));
+                        }
+                        return;
+                    }
+                    DesktopSession::OtherWayland => {
+                        if let Err(error) = run_portal(sender.clone()) {
+                            let _ = sender.send(Event::Unavailable(error));
+                        }
+                        return;
+                    }
+                    DesktopSession::Native => {}
                 }
                 run_native(sender);
             });
@@ -431,7 +598,7 @@ fn event_stream() -> impl iced::futures::Stream<Item = Event> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_portal(sender: mpsc::UnboundedSender<Event>) {
+fn run_portal(sender: mpsc::UnboundedSender<Event>) -> Result<(), String> {
     use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
     use iced::futures::StreamExt;
 
@@ -480,14 +647,7 @@ fn run_portal(sender: mpsc::UnboundedSender<Event>) {
         Ok(())
     }
 
-    let result = iced::futures::executor::block_on(listen(sender.clone()));
-    if let Err(portal_error) = result
-        && let Err(gnome_error) = configure_gnome_shortcuts()
-    {
-        let _ = sender.send(Event::Unavailable(format!(
-            "{portal_error}; GNOME shortcut setup failed: {gnome_error}"
-        )));
-    }
+    iced::futures::executor::block_on(listen(sender))
 }
 
 #[cfg(target_os = "linux")]
@@ -683,5 +843,58 @@ fn run_native(sender: mpsc::UnboundedSender<Event>) {
         if sender.send(event).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_classification_covers_linux_desktops_and_native_sessions() {
+        assert_eq!(
+            classify_session(Some("wayland-0"), "GNOME"),
+            DesktopSession::GnomeWayland
+        );
+        assert_eq!(
+            classify_session(Some("wayland-0"), "ubuntu:GNOME"),
+            DesktopSession::GnomeWayland
+        );
+        assert_eq!(
+            classify_session(Some("wayland-0"), "KDE"),
+            DesktopSession::KdeWayland
+        );
+        assert_eq!(
+            classify_session(Some("wayland-0"), "Plasma"),
+            DesktopSession::KdeWayland
+        );
+        for desktop in ["sway", "Hyprland", "river", "Wayfire", "labwc", "niri"] {
+            assert_eq!(
+                classify_session(Some("wayland-0"), desktop),
+                DesktopSession::WlrootsWayland,
+                "{desktop}"
+            );
+        }
+        assert_eq!(
+            classify_session(Some("wayland-0"), "X-Cinnamon"),
+            DesktopSession::OtherWayland
+        );
+        assert_eq!(classify_session(None, "GNOME"), DesktopSession::Native);
+        assert_eq!(classify_session(Some(""), "KDE"), DesktopSession::Native);
+    }
+
+    #[test]
+    fn kde_shortcut_entries_use_the_kglobalshortcutsrc_format() {
+        assert_eq!(
+            kde_shortcut_value("Ctrl+Alt+H", "Open or close clipboard history"),
+            "Ctrl+Alt+H,none,Open or close clipboard history"
+        );
+        assert_eq!(KDE_SHORTCUTS.len(), 3);
+        assert!(
+            KDE_SHORTCUTS
+                .iter()
+                .any(|(key, accelerator, _)| *key == "toggle-main-window"
+                    && *accelerator == "Ctrl+Alt+K")
+        );
     }
 }

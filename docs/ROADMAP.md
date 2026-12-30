@@ -1,15 +1,22 @@
 # Thandy roadmap
 
 This document records the next milestone after the Linux-first desktop release.
-It is deliberately separated from implemented features: items below are planned,
-not shipped.
+The MCP server milestone below is now implemented in `crates/mcp` and shipped by
+the installer and Linux package; the performance work remains planned.
 
-## Complete MCP server
+## Complete MCP server (delivered)
 
-Thandy should expose the entire project as a Model Context Protocol server, not
-as a thin demo wrapper. The MCP layer will reuse the existing domain crates and
-the action engine so an MCP client sees exactly the same collections, variables,
-requests and execution history as the desktop UI.
+Thandy exposes the project as a Model Context Protocol server through the
+`thandy-mcp` crate. The MCP layer reuses the existing domain crates and the
+action engine so an MCP client sees the same collections, variables, requests
+and execution history as the desktop UI.
+
+Implementation notes: tool schemas are maintained in `crates/mcp/src/tools.rs`
+with a JSON-Schema subset validator and a snapshot at
+`crates/mcp/tests/snapshots/tools_list.json` (offline builds do not include
+`schemars`). Official-client conformance is verified by
+`scripts/mcp-conformance.mjs` against the TypeScript MCP SDK, in addition to the
+Rust protocol/security/transport suites.
 
 ### Process and transports
 
@@ -97,8 +104,9 @@ read secrets.
 ### Protocol and testing
 
 - JSON-RPC request validation with structured errors and cancellation.
-- Tool input/output JSON schemas generated from the Rust types and snapshot
-  tested.
+- Tool input/output JSON schemas maintained explicitly in
+  `crates/mcp/src/tools.rs` with a JSON-Schema subset validator and snapshot
+  tested (64 tools).
 - Conformance tests with an official MCP client, including initialize,
   capability negotiation, pagination, progress notifications and errors.
 - Permission-matrix tests proving that read-only tokens cannot mutate, execute
@@ -208,11 +216,21 @@ machine before claiming a regression or improvement.
 | MCP tool overhead | under 5 ms excluding network |
 | JSON tree, 5,000 items | under 100 ms |
 
-## Other follow-ups
+## Desktop follow-ups delivered
 
-- System tray/AppIndicator integration.
-- Internationalisation with a locale catalogue and translated layouts.
-- Light theme through a design-token refactor.
-- Native Windows and macOS builds, tested before being advertised.
-- Live validation of the screenshot portal, microphone capture and selection
-  helpers on GNOME, KDE and wlroots compositors.
+- System tray integration over StatusNotifierItem + dbusmenu with a graceful
+  non-Linux fallback.
+- Internationalisation with an English, Português (Brasil) and Español
+  catalogue and persisted selector.
+- Light theme through the `theme.rs` design-token refactor with WCAG AA contrast
+  tests.
+- Platform helpers, loopback TCP single-instance IPC, macOS ffmpeg recording,
+  autostart/notifications/screenshot commands and Windows/macOS CI compile
+  checks. Native runtime validation on real Windows/macOS machines remains
+  pending before full support is advertised.
+
+## Remaining validation follow-ups
+
+- Live validation of the screenshot portal, microphone capture, system tray
+  session, OS keyring prompts and selection helpers on GNOME, KDE and wlroots
+  compositors.

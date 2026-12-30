@@ -9,9 +9,9 @@ use serde_json::{Map, Value, json};
 use thandy_action_core::{ActionDefinition, ProviderConfig, normalize_json_pointer};
 use thandy_action_engine::{ActionEngine, ExecutionInput, ExecutionResult, ResponseBody};
 use thandy_api_workbench::{
-    ApiBody, ApiCollection, ApiRequest, ApiWorkspace, AuthConfig,
-    CollectionEntry, ExportContent, ExportPackage, KeyValue, Variable, VariableKind,
-    decrypt_export, effective_variables, encrypt_export, resolve_variables,
+    ApiBody, ApiCollection, ApiRequest, ApiWorkspace, AuthConfig, CollectionEntry, ExportContent,
+    ExportPackage, KeyValue, Variable, VariableKind, decrypt_export, effective_variables,
+    encrypt_export, resolve_variables,
 };
 use thandy_storage::{ExecutionRecord, McpSessionRecord, Storage};
 use thiserror::Error;
@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::{
     context::CallContext,
     domain::{
-        ACTIVE_WORKSPACE_SETTING, WEBHOOK_RETENTION_SETTING, WEBHOOK_REQUESTS_SETTING,
+        ACTIVE_WORKSPACE_SETTING, WEBHOOK_REQUESTS_SETTING, WEBHOOK_RETENTION_SETTING,
         WEBHOOKS_SETTING, WORKSPACES_SETTING, WebhookEndpoint, WebhookRequest, WorkspaceState,
         collect_entries_flat, find_folder_parent, import_content_into_state, now_millis,
         now_seconds, regenerate_collection_ids, regenerate_folder_ids, regenerate_request_id,
@@ -85,7 +85,6 @@ impl ToolOutcome {
             value,
         }
     }
-
 }
 
 impl McpService {
@@ -105,9 +104,11 @@ impl McpService {
             .map_err(|error| ServiceError::Storage(error.to_string()))?;
         let needs_persist = stored.as_ref().is_none_or(Vec::is_empty)
             || active != Some(state.active_id)
-            || stored
-                .as_ref()
-                .is_some_and(|workspaces| workspaces.iter().any(|workspace| workspace.collections.is_empty()));
+            || stored.as_ref().is_some_and(|workspaces| {
+                workspaces
+                    .iter()
+                    .any(|workspace| workspace.collections.is_empty())
+            });
         if needs_persist {
             state
                 .persist(&mut storage)
@@ -126,7 +127,10 @@ impl McpService {
         }))
     }
 
-    pub fn with_storage<T>(&self, f: impl FnOnce(&Storage) -> ServiceResult<T>) -> ServiceResult<T> {
+    pub fn with_storage<T>(
+        &self,
+        f: impl FnOnce(&Storage) -> ServiceResult<T>,
+    ) -> ServiceResult<T> {
         let storage = self
             .storage
             .lock()
@@ -150,9 +154,7 @@ impl McpService {
     }
 
     pub fn persist_state(&self, state: &WorkspaceState) -> ServiceResult<()> {
-        self.with_storage_mut(|storage| {
-            state.persist(storage).map_err(ServiceError::Internal)
-        })
+        self.with_storage_mut(|storage| state.persist(storage).map_err(ServiceError::Internal))
     }
 
     pub fn redactor(&self, state: Option<&WorkspaceState>) -> Redactor {
@@ -265,7 +267,11 @@ impl McpService {
         Ok((session, token))
     }
 
-    pub fn authenticate(&self, token: &str, session_id: Option<&str>) -> ServiceResult<McpSessionRecord> {
+    pub fn authenticate(
+        &self,
+        token: &str,
+        session_id: Option<&str>,
+    ) -> ServiceResult<McpSessionRecord> {
         let token_hash = crate::security::hash_token(token);
         let session = self
             .with_storage(|storage| Ok(storage.find_mcp_session_by_token_hash(&token_hash)?))?
@@ -302,9 +308,7 @@ impl McpService {
     }
 
     pub fn revoke_session(&self, session_id: &str) -> ServiceResult<bool> {
-        self.with_storage_mut(|storage| {
-            Ok(storage.revoke_mcp_session(session_id, now_millis())?)
-        })
+        self.with_storage_mut(|storage| Ok(storage.revoke_mcp_session(session_id, now_millis())?))
     }
 
     // ---- Tool dispatch -----------------------------------------------------
@@ -320,7 +324,8 @@ impl McpService {
         } else {
             None
         };
-        let result = match name {
+
+        match name {
             "workspace.list" => self.tool_workspace_list(ctx, params),
             "workspace.get" => self.tool_workspace_get(ctx, params),
             "collection.list" => self.tool_collection_list(ctx, params),
@@ -383,14 +388,19 @@ impl McpService {
             "request.send" => self.tool_request_send(ctx, params).await,
             "secret.set" => self.tool_secret_set(ctx, params),
             "secret.delete" => self.tool_secret_delete(ctx, params),
-            _ => return Err(ServiceError::InvalidParams(format!("unknown tool '{name}'"))),
-        };
-        result
+            _ => Err(ServiceError::InvalidParams(format!(
+                "unknown tool '{name}'"
+            ))),
+        }
     }
 
     // ---- Read tools --------------------------------------------------------
 
-    fn tool_workspace_list(&self, ctx: &CallContext, _params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_workspace_list(
+        &self,
+        ctx: &CallContext,
+        _params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["read"])?;
         let state = self.workspace_state()?;
         let workspaces = state
@@ -417,16 +427,18 @@ impl McpService {
         Self::require(ctx, &["read"])?;
         let state = self.workspace_state()?;
         let id = optional_uuid(params, &["workspace_id", "id"])?;
-        let workspace = state
-            .workspace(id)
-            .map_err(|error| ServiceError::NotFound(error))?;
+        let workspace = state.workspace(id).map_err(ServiceError::NotFound)?;
         let redactor = self.redactor(Some(&state));
         let mut value = serde_json::to_value(workspace)?;
         redactor.redact_value(&mut value);
         Ok(ToolOutcome::ok(value))
     }
 
-    fn tool_collection_list(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_collection_list(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["read"])?;
         let state = self.workspace_state()?;
         let workspace_id = optional_uuid(params, &["workspace_id"])?;
@@ -434,9 +446,7 @@ impl McpService {
         let offset = pagination_offset(params)?;
         let mut collections = Vec::new();
         let workspaces: Vec<&ApiWorkspace> = match workspace_id {
-            Some(id) => vec![state
-                .workspace(Some(id))
-                .map_err(ServiceError::NotFound)?],
+            Some(id) => vec![state.workspace(Some(id)).map_err(ServiceError::NotFound)?],
             None => state.workspaces.iter().collect(),
         };
         for workspace in workspaces {
@@ -452,7 +462,11 @@ impl McpService {
             }
         }
         let total = collections.len();
-        let page = collections.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+        let page = collections
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
         let next_cursor = if offset + page.len() < total {
             Some(crate::tools::encode_cursor(offset + page.len()))
         } else {
@@ -475,12 +489,16 @@ impl McpService {
             .workspaces
             .iter()
             .find_map(|workspace| workspace.find_collection(collection_id))
-            .ok_or_else(|| ServiceError::NotFound(format!("collection {collection_id} not found")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("collection {collection_id} not found"))
+            })?;
         let entries = match parent {
-            Some(folder_id) => &collection
-                .find_folder(folder_id)
-                .ok_or_else(|| ServiceError::NotFound(format!("folder {folder_id} not found")))?
-                .entries,
+            Some(folder_id) => {
+                &collection
+                    .find_folder(folder_id)
+                    .ok_or_else(|| ServiceError::NotFound(format!("folder {folder_id} not found")))?
+                    .entries
+            }
             None => &collection.entries,
         };
         let redactor = self.redactor(Some(&state));
@@ -553,8 +571,8 @@ impl McpService {
                     let Some(folder) = collection.find_folder(folder_id) else {
                         continue;
                     };
-                    let path = find_folder_parent(&collection.entries, folder_id)
-                        .unwrap_or_default();
+                    let path =
+                        find_folder_parent(&collection.entries, folder_id).unwrap_or_default();
                     (Some(path), &folder.entries)
                 } else {
                     (None, &collection.entries)
@@ -594,7 +612,11 @@ impl McpService {
         }
         let total = rows.len();
         let redactor = self.redactor(Some(&state));
-        let mut page = rows.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+        let mut page = rows
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
         for row in &mut page {
             redactor.redact_value(row);
         }
@@ -704,7 +726,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "scopes": scopes })))
     }
 
-    fn tool_variable_resolve(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_variable_resolve(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["read"])?;
         let state = self.workspace_state()?;
         let workspace_id = optional_uuid(params, &["workspace_id"])?;
@@ -716,7 +742,9 @@ impl McpService {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let workspace = state.workspace(workspace_id).map_err(ServiceError::NotFound)?;
+        let workspace = state
+            .workspace(workspace_id)
+            .map_err(ServiceError::NotFound)?;
         let redactor = self.redactor(Some(&state));
         let mut secret_names = BTreeSet::new();
         let mut values = BTreeMap::new();
@@ -756,19 +784,19 @@ impl McpService {
                         CollectionEntry::Folder(folder) if folder.id == *folder_id => Some(folder),
                         _ => None,
                     })
-                    .ok_or_else(|| ServiceError::NotFound(format!("folder {folder_id} not found")))?;
+                    .ok_or_else(|| {
+                        ServiceError::NotFound(format!("folder {folder_id} not found"))
+                    })?;
                 apply(&folder.variables)?;
                 entries = &folder.entries;
             }
             if let Some(request_id) = request_id {
-                request = entries
-                    .iter()
-                    .find_map(|entry| match entry {
-                        CollectionEntry::Request(request) if request.id == request_id => {
-                            Some(request.as_ref())
-                        }
-                        _ => None,
-                    });
+                request = entries.iter().find_map(|entry| match entry {
+                    CollectionEntry::Request(request) if request.id == request_id => {
+                        Some(request.as_ref())
+                    }
+                    _ => None,
+                });
             }
         } else if let Some(request_id) = request_id {
             request = workspace.find_request(request_id);
@@ -792,7 +820,8 @@ impl McpService {
                 values.insert(key.clone(), text);
             }
         }
-        let resolved = resolve_variables(&values).map_err(|error| ServiceError::Invalid(error.to_string()))?;
+        let resolved =
+            resolve_variables(&values).map_err(|error| ServiceError::Invalid(error.to_string()))?;
         let resolved = resolved
             .into_iter()
             .map(|(name, value)| {
@@ -829,7 +858,11 @@ impl McpService {
         let filtered = records
             .into_iter()
             .filter(|record| action_filter.is_none_or(|id| record.action_id == id))
-            .filter(|record| state_filter.as_ref().is_none_or(|state| record.state.eq_ignore_ascii_case(state)))
+            .filter(|record| {
+                state_filter
+                    .as_ref()
+                    .is_none_or(|state| record.state.eq_ignore_ascii_case(state))
+            })
             .collect::<Vec<_>>();
         let total = filtered.len();
         let mut page = filtered
@@ -967,7 +1000,10 @@ impl McpService {
                                     } else {
                                         text.to_owned()
                                     };
-                                    object.insert("text".to_owned(), json!(redactor.redact_text(&preview)));
+                                    object.insert(
+                                        "text".to_owned(),
+                                        json!(redactor.redact_text(&preview)),
+                                    );
                                 }
                                 if object.contains_key("png_base64") {
                                     object.insert("image_omitted".to_owned(), json!(true));
@@ -989,7 +1025,11 @@ impl McpService {
         Ok(ToolOutcome::ok(output))
     }
 
-    fn tool_response_inspect(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_response_inspect(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["read"])?;
         let state = self.workspace_state()?;
         let redactor = self.redactor(Some(&state));
@@ -1070,11 +1110,17 @@ impl McpService {
 
     // ---- Mutating tools ----------------------------------------------------
 
-    fn tool_workspace_create(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_workspace_create(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
         let mut workspace = ApiWorkspace::new(name);
@@ -1084,15 +1130,23 @@ impl McpService {
         state.active_id = id;
         self.persist_state(&state)?;
         self.audit_tool(ctx, "workspace.create", &id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": id, "name": state.workspace(Some(id)).map_err(ServiceError::NotFound)?.name })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": id, "name": state.workspace(Some(id)).map_err(ServiceError::NotFound)?.name }),
+        ))
     }
 
-    fn tool_workspace_rename(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_workspace_rename(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = optional_uuid(params, &["workspace_id", "id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
         let workspace = state.workspace_mut(id).map_err(ServiceError::NotFound)?;
@@ -1103,7 +1157,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id })))
     }
 
-    fn tool_workspace_duplicate(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_workspace_duplicate(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = optional_uuid(params, &["workspace_id", "id"])?;
         let name = param_str(params, "name").map(str::to_owned);
@@ -1124,10 +1182,16 @@ impl McpService {
         state.workspaces.push(duplicate);
         self.persist_state(&state)?;
         self.audit_tool(ctx, "workspace.duplicate", &new_id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": new_id, "source_id": source.id })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": new_id, "source_id": source.id }),
+        ))
     }
 
-    fn tool_workspace_delete(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_workspace_delete(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["workspace_id", "id"])?;
         let mut state = self.workspace_state()?;
@@ -1150,15 +1214,23 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "deleted": id })))
     }
 
-    fn tool_collection_create(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_collection_create(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let workspace_id = optional_uuid(params, &["workspace_id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
-        let workspace = state.workspace_mut(workspace_id).map_err(ServiceError::NotFound)?;
+        let workspace = state
+            .workspace_mut(workspace_id)
+            .map_err(ServiceError::NotFound)?;
         let names = workspace
             .collections
             .iter()
@@ -1170,15 +1242,23 @@ impl McpService {
         workspace.collections.push(collection);
         self.persist_state(&state)?;
         self.audit_tool(ctx, "collection.create", &id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": id, "workspace_id": workspace_id, "name": name })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": id, "workspace_id": workspace_id, "name": name }),
+        ))
     }
 
-    fn tool_collection_rename(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_collection_rename(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "collection_id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
         let collection = state
@@ -1192,7 +1272,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id })))
     }
 
-    fn tool_collection_duplicate(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_collection_duplicate(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "collection_id"])?;
         let target_workspace = optional_uuid(params, &["workspace_id"])?;
@@ -1226,10 +1310,16 @@ impl McpService {
         workspace.collections.push(duplicate);
         self.persist_state(&state)?;
         self.audit_tool(ctx, "collection.duplicate", &new_id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": new_id, "workspace_id": workspace_id })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": new_id, "workspace_id": workspace_id }),
+        ))
     }
 
-    fn tool_collection_delete(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_collection_delete(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "collection_id"])?;
         let mut state = self.workspace_state()?;
@@ -1253,7 +1343,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "deleted": id })))
     }
 
-    fn tool_collection_move(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_collection_move(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "collection_id"])?;
         let target_workspace = required_uuid(params, &["workspace_id", "target_workspace_id"])?;
@@ -1262,7 +1356,9 @@ impl McpService {
             .workspace_of_collection(id)
             .ok_or_else(|| ServiceError::NotFound(format!("collection {id} not found")))?;
         if source_workspace == target_workspace {
-            return Ok(ToolOutcome::ok(json!({ "id": id, "workspace_id": target_workspace })));
+            return Ok(ToolOutcome::ok(
+                json!({ "id": id, "workspace_id": target_workspace }),
+            ));
         }
         let source_index = state
             .workspaces
@@ -1274,7 +1370,9 @@ impl McpService {
             .iter()
             .position(|collection| collection.id == id)
             .ok_or_else(|| ServiceError::NotFound(format!("collection {id} not found")))?;
-        let collection = state.workspaces[source_index].collections.remove(collection_index);
+        let collection = state.workspaces[source_index]
+            .collections
+            .remove(collection_index);
         let target = state
             .workspace_mut(Some(target_workspace))
             .map_err(ServiceError::NotFound)?;
@@ -1288,14 +1386,26 @@ impl McpService {
         target.collections.push(collection);
         self.persist_state(&state)?;
         self.audit_tool(ctx, "collection.move", &id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": id, "workspace_id": target_workspace })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": id, "workspace_id": target_workspace }),
+        ))
     }
 
-    fn tool_collection_reorder(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_collection_reorder(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         let result = self.reorder_collection(params);
         if result.is_ok() {
-            let id = optional_uuid(params, &["id", "collection_id"]).ok().flatten();
-            self.audit_tool(ctx, "collection.reorder", &id.map(|value| value.to_string()).unwrap_or_default());
+            let id = optional_uuid(params, &["id", "collection_id"])
+                .ok()
+                .flatten();
+            self.audit_tool(
+                ctx,
+                "collection.reorder",
+                &id.map(|value| value.to_string()).unwrap_or_default(),
+            );
         }
         result
     }
@@ -1307,7 +1417,9 @@ impl McpService {
         let workspace_id = state
             .workspace_of_collection(id)
             .ok_or_else(|| ServiceError::NotFound(format!("collection {id} not found")))?;
-        let workspace = state.workspace_mut(Some(workspace_id)).map_err(ServiceError::NotFound)?;
+        let workspace = state
+            .workspace_mut(Some(workspace_id))
+            .map_err(ServiceError::NotFound)?;
         let current = workspace
             .collections
             .iter()
@@ -1326,20 +1438,26 @@ impl McpService {
         let parent_folder_id = optional_uuid(params, &["parent_folder_id", "folder_id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
         let collection = state
             .workspaces
             .iter_mut()
             .find_map(|workspace| workspace.find_collection_mut(collection_id))
-            .ok_or_else(|| ServiceError::NotFound(format!("collection {collection_id} not found")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("collection {collection_id} not found"))
+            })?;
         let folder_id = collection
             .add_folder(parent_folder_id, name)
             .ok_or_else(|| ServiceError::Invalid("parent folder was not found".to_owned()))?;
         self.persist_state(&state)?;
         self.audit_tool(ctx, "folder.create", &folder_id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": folder_id, "collection_id": collection_id })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": folder_id, "collection_id": collection_id }),
+        ))
     }
 
     fn tool_folder_rename(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
@@ -1347,7 +1465,9 @@ impl McpService {
         let id = required_uuid(params, &["id", "folder_id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
         let folder = state
@@ -1361,7 +1481,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id })))
     }
 
-    fn tool_folder_duplicate(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_folder_duplicate(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "folder_id"])?;
         let mut state = self.workspace_state()?;
@@ -1383,12 +1507,16 @@ impl McpService {
             .iter_mut()
             .find(|workspace| workspace.id == workspace_id)
             .and_then(|workspace| workspace.find_collection_mut(collection_id))
-            .ok_or_else(|| ServiceError::NotFound(format!("collection {collection_id} not found")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("collection {collection_id} not found"))
+            })?;
         let entries = match parent_id {
-            Some(parent) => &mut collection
-                .find_folder_mut(parent)
-                .ok_or_else(|| ServiceError::NotFound(format!("folder {parent} not found")))?
-                .entries,
+            Some(parent) => {
+                &mut collection
+                    .find_folder_mut(parent)
+                    .ok_or_else(|| ServiceError::NotFound(format!("folder {parent} not found")))?
+                    .entries
+            }
             None => &mut collection.entries,
         };
         let sibling_names = entries
@@ -1428,10 +1556,13 @@ impl McpService {
     fn tool_folder_move(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "folder_id"])?;
-        let target_collection_id = required_uuid(params, &["collection_id", "target_collection_id"])?;
+        let target_collection_id =
+            required_uuid(params, &["collection_id", "target_collection_id"])?;
         let target_folder_id = optional_uuid(params, &["parent_folder_id", "target_folder_id"])?;
         if target_folder_id == Some(id) {
-            return Err(ServiceError::Invalid("cannot move a folder into itself".to_owned()));
+            return Err(ServiceError::Invalid(
+                "cannot move a folder into itself".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
         let (workspace_id, source_collection_id, source_parent_path) = state
@@ -1450,17 +1581,23 @@ impl McpService {
                 .ok_or_else(|| ServiceError::NotFound("parent folder not found".to_owned()))?
                 .entries
                 .iter()
-                .position(|entry| matches!(entry, CollectionEntry::Folder(folder) if folder.id == id)),
-            None => source_collection
-                .entries
-                .iter()
-                .position(|entry| matches!(entry, CollectionEntry::Folder(folder) if folder.id == id)),
+                .position(
+                    |entry| matches!(entry, CollectionEntry::Folder(folder) if folder.id == id),
+                ),
+            None => source_collection.entries.iter().position(
+                |entry| matches!(entry, CollectionEntry::Folder(folder) if folder.id == id),
+            ),
         };
         let Some(folder_index) = folder_index else {
             return Err(ServiceError::NotFound(format!("folder {id} not found")));
         };
         let folder = match parent {
-            Some(parent) => match source_collection.find_folder_mut(parent).unwrap().entries.remove(folder_index) {
+            Some(parent) => match source_collection
+                .find_folder_mut(parent)
+                .unwrap()
+                .entries
+                .remove(folder_index)
+            {
                 CollectionEntry::Folder(folder) => folder,
                 _ => unreachable!(),
             },
@@ -1474,7 +1611,9 @@ impl McpService {
             .iter_mut()
             .find(|workspace| workspace.id == workspace_id)
             .and_then(|workspace| workspace.find_collection_mut(target_collection_id))
-            .ok_or_else(|| ServiceError::NotFound(format!("collection {target_collection_id} not found")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("collection {target_collection_id} not found"))
+            })?;
         if let Some(target_parent) = target_folder_id {
             target_collection
                 .find_folder_mut(target_parent)
@@ -1482,11 +1621,15 @@ impl McpService {
                 .entries
                 .push(CollectionEntry::Folder(folder));
         } else {
-            target_collection.entries.push(CollectionEntry::Folder(folder));
+            target_collection
+                .entries
+                .push(CollectionEntry::Folder(folder));
         }
         self.persist_state(&state)?;
         self.audit_tool(ctx, "folder.move", &id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": id, "collection_id": target_collection_id, "parent_folder_id": target_folder_id })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": id, "collection_id": target_collection_id, "parent_folder_id": target_folder_id }),
+        ))
     }
 
     fn tool_folder_reorder(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
@@ -1505,10 +1648,12 @@ impl McpService {
             .and_then(|workspace| workspace.find_collection_mut(collection_id))
             .ok_or_else(|| ServiceError::NotFound("collection not found".to_owned()))?;
         let entries = match parent {
-            Some(parent) => &mut collection
-                .find_folder_mut(parent)
-                .ok_or_else(|| ServiceError::NotFound("parent folder not found".to_owned()))?
-                .entries,
+            Some(parent) => {
+                &mut collection
+                    .find_folder_mut(parent)
+                    .ok_or_else(|| ServiceError::NotFound("parent folder not found".to_owned()))?
+                    .entries
+            }
             None => &mut collection.entries,
         };
         let current = entries
@@ -1529,7 +1674,9 @@ impl McpService {
         let folder_id = optional_uuid(params, &["folder_id", "parent_folder_id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut request = ApiRequest::new(name);
         apply_request_fields(&mut request, params, false)?;
@@ -1541,19 +1688,25 @@ impl McpService {
             .workspaces
             .iter_mut()
             .find_map(|workspace| workspace.find_collection_mut(collection_id))
-            .ok_or_else(|| ServiceError::NotFound(format!("collection {collection_id} not found")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("collection {collection_id} not found"))
+            })?;
         let id = request.id;
         let entries = match folder_id {
-            Some(parent) => &mut collection
-                .find_folder_mut(parent)
-                .ok_or_else(|| ServiceError::NotFound(format!("folder {parent} not found")))?
-                .entries,
+            Some(parent) => {
+                &mut collection
+                    .find_folder_mut(parent)
+                    .ok_or_else(|| ServiceError::NotFound(format!("folder {parent} not found")))?
+                    .entries
+            }
             None => &mut collection.entries,
         };
         entries.push(CollectionEntry::Request(Box::new(request)));
         self.persist_state(&state)?;
         self.audit_tool(ctx, "request.create", &id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": id, "collection_id": collection_id, "folder_id": folder_id })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": id, "collection_id": collection_id, "folder_id": folder_id }),
+        ))
     }
 
     fn tool_request_update(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
@@ -1572,7 +1725,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id })))
     }
 
-    fn tool_request_duplicate(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_request_duplicate(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "request_id"])?;
         let target_collection = optional_uuid(params, &["collection_id"])?;
@@ -1601,7 +1758,9 @@ impl McpService {
             .iter_mut()
             .find(|workspace| workspace.id == workspace_id)
             .and_then(|workspace| workspace.find_collection_mut(destination_collection))
-            .ok_or_else(|| ServiceError::NotFound(format!("collection {destination_collection} not found")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("collection {destination_collection} not found"))
+            })?;
         let new_id = duplicate.id;
         match target_folder {
             Some(folder_id) => collection
@@ -1609,11 +1768,15 @@ impl McpService {
                 .ok_or_else(|| ServiceError::NotFound(format!("folder {folder_id} not found")))?
                 .entries
                 .push(CollectionEntry::Request(Box::new(duplicate))),
-            None => collection.entries.push(CollectionEntry::Request(Box::new(duplicate))),
+            None => collection
+                .entries
+                .push(CollectionEntry::Request(Box::new(duplicate))),
         }
         self.persist_state(&state)?;
         self.audit_tool(ctx, "request.duplicate", &new_id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": new_id, "collection_id": destination_collection })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": new_id, "collection_id": destination_collection }),
+        ))
     }
 
     fn tool_request_delete(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
@@ -1654,10 +1817,16 @@ impl McpService {
         }
         self.persist_state(&state)?;
         self.audit_tool(ctx, "request.move", &id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": id, "collection_id": collection_id, "folder_id": folder_id })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": id, "collection_id": collection_id, "folder_id": folder_id }),
+        ))
     }
 
-    fn tool_request_reorder(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_request_reorder(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "request_id"])?;
         let index = required_index(params)?;
@@ -1674,10 +1843,12 @@ impl McpService {
             .and_then(|workspace| workspace.find_collection_mut(collection_id))
             .ok_or_else(|| ServiceError::NotFound("collection not found".to_owned()))?;
         let entries = match parent {
-            Some(parent) => &mut collection
-                .find_folder_mut(parent)
-                .ok_or_else(|| ServiceError::NotFound("folder not found".to_owned()))?
-                .entries,
+            Some(parent) => {
+                &mut collection
+                    .find_folder_mut(parent)
+                    .ok_or_else(|| ServiceError::NotFound("folder not found".to_owned()))?
+                    .entries
+            }
             None => &mut collection.entries,
         };
         let current = entries
@@ -1692,28 +1863,44 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id, "index": target })))
     }
 
-    fn tool_environment_create(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_environment_create(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let workspace_id = optional_uuid(params, &["workspace_id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
-        let workspace = state.workspace_mut(workspace_id).map_err(ServiceError::NotFound)?;
+        let workspace = state
+            .workspace_mut(workspace_id)
+            .map_err(ServiceError::NotFound)?;
         let id = workspace.add_environment(name);
         let workspace_id = workspace.id;
         self.persist_state(&state)?;
         self.audit_tool(ctx, "environment.create", &id.to_string());
-        Ok(ToolOutcome::ok(json!({ "id": id, "workspace_id": workspace_id })))
+        Ok(ToolOutcome::ok(
+            json!({ "id": id, "workspace_id": workspace_id }),
+        ))
     }
 
-    fn tool_environment_rename(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_environment_rename(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "environment_id"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut state = self.workspace_state()?;
         let environment = state
@@ -1727,7 +1914,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id })))
     }
 
-    fn tool_environment_delete(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_environment_delete(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "environment_id"])?;
         let mut state = self.workspace_state()?;
@@ -1740,26 +1931,35 @@ impl McpService {
             {
                 workspace.environments.remove(index);
                 if workspace.active_environment == Some(id) {
-                    workspace.active_environment = workspace.environments.first().map(|item| item.id);
+                    workspace.active_environment =
+                        workspace.environments.first().map(|item| item.id);
                 }
                 removed = true;
                 break;
             }
         }
         if !removed {
-            return Err(ServiceError::NotFound(format!("environment {id} not found")));
+            return Err(ServiceError::NotFound(format!(
+                "environment {id} not found"
+            )));
         }
         self.persist_state(&state)?;
         self.audit_tool(ctx, "environment.delete", &id.to_string());
         Ok(ToolOutcome::ok(json!({ "deleted": id })))
     }
 
-    fn tool_environment_select(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_environment_select(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let workspace_id = optional_uuid(params, &["workspace_id"])?;
         let environment_id = optional_uuid(params, &["environment_id", "id"])?;
         let mut state = self.workspace_state()?;
-        let workspace = state.workspace_mut(workspace_id).map_err(ServiceError::NotFound)?;
+        let workspace = state
+            .workspace_mut(workspace_id)
+            .map_err(ServiceError::NotFound)?;
         if let Some(environment_id) = environment_id
             && workspace.find_environment(environment_id).is_none()
         {
@@ -1770,11 +1970,7 @@ impl McpService {
         workspace.active_environment = environment_id;
         let workspace_id = workspace.id;
         self.persist_state(&state)?;
-        self.audit_tool(
-            ctx,
-            "environment.select",
-            &workspace_id.to_string(),
-        );
+        self.audit_tool(ctx, "environment.select", &workspace_id.to_string());
         Ok(ToolOutcome::ok(json!({
             "workspace_id": workspace_id,
             "active_environment": environment_id,
@@ -1791,7 +1987,9 @@ impl McpService {
         }
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let value = required_str(params, &["value"])?.to_owned();
         let kind = match param_str(params, "kind").unwrap_or("text") {
@@ -1818,7 +2016,9 @@ impl McpService {
         let mode = param_str(params, "mode");
         let mut state = self.workspace_state()?;
         let target_variables = variable_scope_mut(&mut state, params, &scope)?;
-        let existing = target_variables.iter().position(|variable| variable.name == name);
+        let existing = target_variables
+            .iter()
+            .position(|variable| variable.name == name);
         let variable_id;
         if existing.is_none() && mode == Some("update") {
             return Err(ServiceError::NotFound(format!(
@@ -1871,7 +2071,11 @@ impl McpService {
         })))
     }
 
-    fn tool_variable_delete(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_variable_delete(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let scope = required_str(params, &["scope"])?.to_ascii_lowercase();
         if scope == "vault" || scope == "secret" {
@@ -1882,20 +2086,15 @@ impl McpService {
         let mut state = self.workspace_state()?;
         let variables = variable_scope_mut(&mut state, params, &scope)?;
         let before = variables.len();
-        variables.retain(|variable| {
-            !(variable.name == name || id.is_some_and(|id| variable.id == id))
-        });
+        variables
+            .retain(|variable| !(variable.name == name || id.is_some_and(|id| variable.id == id)));
         if variables.len() == before {
             return Err(ServiceError::NotFound(format!(
                 "variable '{name}' was not found in scope '{scope}'"
             )));
         }
         self.persist_state(&state)?;
-        self.audit_tool(
-            ctx,
-            "variable.delete",
-            &format!("{scope}:{name}"),
-        );
+        self.audit_tool(ctx, "variable.delete", &format!("{scope}:{name}"));
         Ok(ToolOutcome::ok(json!({ "deleted": name, "scope": scope })))
     }
 
@@ -1923,8 +2122,7 @@ impl McpService {
         })?;
         let state = self.workspace_state()?;
         if state.find_request_workspace(action_id).is_some() {
-            let (prepared, input) =
-                self.prepare_request_execution(&state, action_id, params)?;
+            let (prepared, input) = self.prepare_request_execution(&state, action_id, params)?;
             let result = self
                 .execute_action_with_audit(
                     ctx,
@@ -1948,8 +2146,7 @@ impl McpService {
             })?;
         let mut action = action;
         let input = if let Some(request_id) = request_id_from_action(&action) {
-            let (prepared, input) =
-                self.prepare_request_execution(&state, request_id, params)?;
+            let (prepared, input) = self.prepare_request_execution(&state, request_id, params)?;
             action.execution = prepared.execution;
             action.response = prepared.response;
             input
@@ -1970,19 +2167,16 @@ impl McpService {
             input
         };
         let result = self
-            .execute_action(
-                ctx,
-                &action,
-                input,
-                params,
-                "history.replay",
-                execution_id,
-            )
+            .execute_action(ctx, &action, input, params, "history.replay", execution_id)
             .await?;
         Ok(ToolOutcome::ok(result))
     }
 
-    fn tool_shortcut_create(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_shortcut_create(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let mut action = if let Some(action) = params.get("action") {
             serde_json::from_value::<ActionDefinition>(action.clone())
@@ -1990,7 +2184,9 @@ impl McpService {
         } else {
             let name = required_str(params, &["name"])?.trim().to_owned();
             if name.is_empty() {
-                return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+                return Err(ServiceError::InvalidParams(
+                    "name cannot be empty".to_owned(),
+                ));
             }
             let mut action = ActionDefinition::new(name);
             apply_action_fields(&mut action, params)?;
@@ -2003,7 +2199,9 @@ impl McpService {
                 "request_id must be a UUID".to_owned(),
             ));
         }
-        action.validate().map_err(|error| ServiceError::Invalid(error.to_string()))?;
+        action
+            .validate()
+            .map_err(|error| ServiceError::Invalid(error.to_string()))?;
         let id = action.id;
         self.with_storage_mut(|storage| {
             storage.save_action(&action)?;
@@ -2016,7 +2214,11 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id, "shortcut": value })))
     }
 
-    fn tool_shortcut_update(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_shortcut_update(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "shortcut_id"])?;
         let mut actions = self.with_storage(|storage| Ok(storage.list_actions()?))?;
@@ -2035,7 +2237,9 @@ impl McpService {
             link_action_to_request(self, &mut action, request_id, params)?;
         }
         action.id = id;
-        action.validate().map_err(|error| ServiceError::Invalid(error.to_string()))?;
+        action
+            .validate()
+            .map_err(|error| ServiceError::Invalid(error.to_string()))?;
         self.with_storage_mut(|storage| {
             storage.save_action(&action)?;
             Ok(())
@@ -2047,10 +2251,15 @@ impl McpService {
         Ok(ToolOutcome::ok(json!({ "id": id, "shortcut": value })))
     }
 
-    fn tool_shortcut_delete(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_shortcut_delete(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["write"])?;
         let id = required_uuid(params, &["id", "shortcut_id"])?;
-        let deleted = self.with_storage_mut(|storage| Ok(storage.delete_action(&id.to_string())?))?;
+        let deleted =
+            self.with_storage_mut(|storage| Ok(storage.delete_action(&id.to_string())?))?;
         if !deleted {
             return Err(ServiceError::NotFound(format!("shortcut {id} not found")));
         }
@@ -2101,14 +2310,7 @@ impl McpService {
             input
         };
         let result = self
-            .execute_action(
-                ctx,
-                &action,
-                input,
-                params,
-                "shortcut.run",
-                &id.to_string(),
-            )
+            .execute_action(ctx, &action, input, params, "shortcut.run", &id.to_string())
             .await?;
         Ok(ToolOutcome::ok(result))
     }
@@ -2117,7 +2319,9 @@ impl McpService {
         Self::require(ctx, &["webhooks"])?;
         let name = required_str(params, &["name"])?.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         let mut endpoint = WebhookEndpoint::new(name);
         apply_webhook_fields(&mut endpoint, params)?;
@@ -2209,9 +2413,8 @@ impl McpService {
                 "duration_hours must be between 1 and 168".to_owned(),
             ));
         }
-        endpoint.active_until = Some(
-            now_seconds().saturating_add(u64::from(endpoint.duration_hours) * 3_600),
-        );
+        endpoint.active_until =
+            Some(now_seconds().saturating_add(u64::from(endpoint.duration_hours) * 3_600));
         let updated = endpoint.clone();
         self.with_storage_mut(|storage| {
             storage.set_setting(WEBHOOKS_SETTING, &endpoints)?;
@@ -2268,7 +2471,10 @@ impl McpService {
         });
     }
 
-    fn ensure_webhook_runtime(&self, endpoints: &[WebhookEndpoint]) -> ServiceResult<std::net::SocketAddr> {
+    fn ensure_webhook_runtime(
+        &self,
+        endpoints: &[WebhookEndpoint],
+    ) -> ServiceResult<std::net::SocketAddr> {
         let mut slot = self
             .webhook_runtime
             .lock()
@@ -2285,14 +2491,13 @@ impl McpService {
                     let Ok(mut storage) = storage.lock() else {
                         return;
                     };
-                    let Ok(retention) = storage
-                        .get_setting::<usize>(WEBHOOK_RETENTION_SETTING)
+                    let Ok(retention) = storage.get_setting::<usize>(WEBHOOK_RETENTION_SETTING)
                     else {
                         return;
                     };
                     let retention = retention.unwrap_or(20).clamp(1, 1_000);
-                    let Ok(mut stored) = storage
-                        .get_setting::<Vec<WebhookRequest>>(WEBHOOK_REQUESTS_SETTING)
+                    let Ok(mut stored) =
+                        storage.get_setting::<Vec<WebhookRequest>>(WEBHOOK_REQUESTS_SETTING)
                     else {
                         return;
                     };
@@ -2322,7 +2527,11 @@ impl McpService {
         }
     }
 
-    fn tool_export_workspace(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_export_workspace(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["export"])?;
         let passphrase = required_str(params, &["passphrase"])?;
         let workspace_id = optional_uuid(params, &["workspace_id", "id"])?;
@@ -2344,7 +2553,11 @@ impl McpService {
         })))
     }
 
-    fn tool_export_collection(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_export_collection(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["export"])?;
         let passphrase = required_str(params, &["passphrase"])?;
         let collection_id = required_uuid(params, &["collection_id", "id"])?;
@@ -2354,7 +2567,9 @@ impl McpService {
             .iter()
             .find_map(|workspace| workspace.find_collection(collection_id))
             .cloned()
-            .ok_or_else(|| ServiceError::NotFound(format!("collection {collection_id} not found")))?;
+            .ok_or_else(|| {
+                ServiceError::NotFound(format!("collection {collection_id} not found"))
+            })?;
         let package = ExportPackage::new(ExportContent::Collection(collection.clone()));
         let bytes = encrypt_export(&package, passphrase)
             .map_err(|error| ServiceError::Invalid(error.to_string()))?;
@@ -2368,7 +2583,11 @@ impl McpService {
         })))
     }
 
-    fn tool_export_shortcuts(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_export_shortcuts(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["export"])?;
         let passphrase = required_str(params, &["passphrase"])?;
         let actions = self.with_storage(|storage| Ok(storage.list_actions()?))?;
@@ -2424,7 +2643,11 @@ impl McpService {
         Ok(ToolOutcome::ok(result))
     }
 
-    fn tool_request_prepare(&self, ctx: &CallContext, params: &Value) -> ServiceResult<ToolOutcome> {
+    fn tool_request_prepare(
+        &self,
+        ctx: &CallContext,
+        params: &Value,
+    ) -> ServiceResult<ToolOutcome> {
         Self::require(ctx, &["execute"])?;
         let request_id = required_uuid(params, &["id", "request_id"])?;
         let state = self.workspace_state()?;
@@ -2434,17 +2657,14 @@ impl McpService {
                 (workspace.id, collection_id, folder_path)
             })
             .ok_or_else(|| ServiceError::NotFound(format!("request {request_id} not found")))?;
-        let workspace = state.workspace(Some(workspace)).map_err(ServiceError::NotFound)?;
+        let workspace = state
+            .workspace(Some(workspace))
+            .map_err(ServiceError::NotFound)?;
         let request = workspace
             .find_request(request_id)
             .ok_or_else(|| ServiceError::NotFound(format!("request {request_id} not found")))?;
-        let mut variables = resolve_request_variables(
-            workspace,
-            collection_id,
-            &folder_path,
-            request_id,
-            params,
-        )?;
+        let mut variables =
+            resolve_request_variables(workspace, collection_id, &folder_path, request_id, params)?;
         self.inject_vault_variables(&mut variables)?;
         let prepared = request
             .prepare(&variables)
@@ -2472,8 +2692,7 @@ impl McpService {
         Self::require(ctx, &["execute"])?;
         let request_id = required_uuid(params, &["id", "request_id"])?;
         let state = self.workspace_state()?;
-        let (prepared, input) =
-            self.prepare_request_execution(&state, request_id, params)?;
+        let (prepared, input) = self.prepare_request_execution(&state, request_id, params)?;
         let result = self
             .execute_action_with_audit(
                 ctx,
@@ -2571,9 +2790,7 @@ impl McpService {
             .lock()
             .map_err(|_| ServiceError::Internal("vault lock poisoned".to_owned()))?;
         for (name, value) in vault.values() {
-            input
-                .values
-                .insert(format!("secret.{name}"), json!(value));
+            input.values.insert(format!("secret.{name}"), json!(value));
         }
         Ok(())
     }
@@ -2601,22 +2818,22 @@ impl McpService {
         audit_target: &str,
     ) -> ServiceResult<Value> {
         let mut action = action.clone();
-        if let Some(timeout) = params.get("timeout_ms") {
-            if !timeout.is_null() {
-                let timeout_ms = timeout.as_u64().ok_or_else(|| {
-                    ServiceError::InvalidParams("'timeout_ms' must be an integer".to_owned())
-                })?;
-                if timeout_ms == 0 || timeout_ms > 600_000 {
-                    return Err(ServiceError::InvalidParams(
-                        "'timeout_ms' must be between 1 and 600000".to_owned(),
-                    ));
-                }
-                if !action.execution.config.is_object() {
-                    action.execution.config = json!({});
-                }
-                if let Some(config) = action.execution.config.as_object_mut() {
-                    config.insert("timeout_ms".to_owned(), json!(timeout_ms));
-                }
+        if let Some(timeout) = params.get("timeout_ms")
+            && !timeout.is_null()
+        {
+            let timeout_ms = timeout.as_u64().ok_or_else(|| {
+                ServiceError::InvalidParams("'timeout_ms' must be an integer".to_owned())
+            })?;
+            if timeout_ms == 0 || timeout_ms > 600_000 {
+                return Err(ServiceError::InvalidParams(
+                    "'timeout_ms' must be between 1 and 600000".to_owned(),
+                ));
+            }
+            if !action.execution.config.is_object() {
+                action.execution.config = json!({});
+            }
+            if let Some(config) = action.execution.config.as_object_mut() {
+                config.insert("timeout_ms".to_owned(), json!(timeout_ms));
             }
         }
         let action = &action;
@@ -2817,7 +3034,10 @@ fn execution_result_value(result: &ExecutionResult, redactor: &Redactor) -> Valu
 }
 
 impl McpService {
-    fn inject_vault_variables(&self, variables: &mut BTreeMap<String, String>) -> ServiceResult<()> {
+    fn inject_vault_variables(
+        &self,
+        variables: &mut BTreeMap<String, String>,
+    ) -> ServiceResult<()> {
         let vault = self
             .vault
             .lock()
@@ -2860,9 +3080,9 @@ fn optional_uuid(params: &Value, names: &[&str]) -> ServiceResult<Option<Uuid>> 
             if value.is_null() {
                 return Ok(None);
             }
-            let text = value
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams(format!("'{name}' must be a UUID string")))?;
+            let text = value.as_str().ok_or_else(|| {
+                ServiceError::InvalidParams(format!("'{name}' must be a UUID string"))
+            })?;
             if text.trim().is_empty() {
                 return Ok(None);
             }
@@ -2888,15 +3108,15 @@ fn parse_uuid_array(params: &Value, name: &str) -> ServiceResult<Vec<Uuid>> {
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let array = value
-        .as_array()
-        .ok_or_else(|| ServiceError::InvalidParams(format!("'{name}' must be an array of UUIDs")))?;
+    let array = value.as_array().ok_or_else(|| {
+        ServiceError::InvalidParams(format!("'{name}' must be an array of UUIDs"))
+    })?;
     array
         .iter()
         .map(|item| {
-            let text = item
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams(format!("'{name}' must be an array of UUIDs")))?;
+            let text = item.as_str().ok_or_else(|| {
+                ServiceError::InvalidParams(format!("'{name}' must be an array of UUIDs"))
+            })?;
             Uuid::parse_str(text.trim()).map_err(|_| {
                 ServiceError::InvalidParams(format!("'{name}' contains an invalid UUID: {text}"))
             })
@@ -2912,9 +3132,9 @@ fn pagination_limit(params: &Value) -> ServiceResult<usize> {
     if value.is_null() {
         return Ok(crate::tools::DEFAULT_PAGE_LIMIT);
     }
-    let number = value
-        .as_u64()
-        .ok_or_else(|| ServiceError::InvalidParams("'limit' must be a positive integer".to_owned()))?;
+    let number = value.as_u64().ok_or_else(|| {
+        ServiceError::InvalidParams("'limit' must be a positive integer".to_owned())
+    })?;
     if number == 0 || number > crate::tools::MAX_PAGE_LIMIT as u64 {
         return Err(ServiceError::InvalidParams(format!(
             "'limit' must be between 1 and {}",
@@ -2929,12 +3149,11 @@ fn pagination_offset(params: &Value) -> ServiceResult<usize> {
         if cursor.is_null() {
             // fall through to offset
         } else {
-            let cursor = cursor
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams("'cursor' must be a string".to_owned()))?;
+            let cursor = cursor.as_str().ok_or_else(|| {
+                ServiceError::InvalidParams("'cursor' must be a string".to_owned())
+            })?;
             if !cursor.is_empty() {
-                return crate::tools::decode_cursor(cursor)
-                    .map_err(ServiceError::InvalidParams);
+                return crate::tools::decode_cursor(cursor).map_err(ServiceError::InvalidParams);
             }
         }
     }
@@ -2944,66 +3163,76 @@ fn pagination_offset(params: &Value) -> ServiceResult<usize> {
     if offset.is_null() {
         return Ok(0);
     }
-    offset
-        .as_u64()
-        .map(|value| value as usize)
-        .ok_or_else(|| ServiceError::InvalidParams("'offset' must be a non-negative integer".to_owned()))
+    offset.as_u64().map(|value| value as usize).ok_or_else(|| {
+        ServiceError::InvalidParams("'offset' must be a non-negative integer".to_owned())
+    })
 }
 
 fn required_index(params: &Value) -> ServiceResult<usize> {
     let value = params
         .get("index")
         .or_else(|| params.get("position"))
-        .ok_or_else(|| ServiceError::InvalidParams("missing required parameter 'index'".to_owned()))?;
-    value
-        .as_u64()
-        .map(|value| value as usize)
-        .ok_or_else(|| ServiceError::InvalidParams("'index' must be a non-negative integer".to_owned()))
+        .ok_or_else(|| {
+            ServiceError::InvalidParams("missing required parameter 'index'".to_owned())
+        })?;
+    value.as_u64().map(|value| value as usize).ok_or_else(|| {
+        ServiceError::InvalidParams("'index' must be a non-negative integer".to_owned())
+    })
 }
 
-fn apply_request_fields(request: &mut ApiRequest, params: &Value, update: bool) -> ServiceResult<()> {
+fn apply_request_fields(
+    request: &mut ApiRequest,
+    params: &Value,
+    update: bool,
+) -> ServiceResult<()> {
     if let Some(name) = params.get("name") {
         let name = name
             .as_str()
             .ok_or_else(|| ServiceError::InvalidParams("'name' must be a string".to_owned()))?;
         if name.trim().is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         if update || request.name.is_empty() {
             request.name = name.trim().to_owned();
         }
     }
-    if let Some(description) = params.get("description") {
-        if !description.is_null() {
-            request.description = description
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams("'description' must be a string".to_owned()))?
-                .to_owned();
-        }
+    if let Some(description) = params.get("description")
+        && !description.is_null()
+    {
+        request.description = description
+            .as_str()
+            .ok_or_else(|| {
+                ServiceError::InvalidParams("'description' must be a string".to_owned())
+            })?
+            .to_owned();
     }
-    if let Some(method) = params.get("method") {
-        if !method.is_null() {
-            let method = method
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams("'method' must be a string".to_owned()))?;
-            let method = method.trim().to_uppercase();
-            if method.is_empty()
-                || !method.chars().all(|character| character.is_ascii_alphabetic())
-            {
-                return Err(ServiceError::InvalidParams(format!(
-                    "invalid HTTP method '{method}'"
-                )));
-            }
-            request.method = method;
+    if let Some(method) = params.get("method")
+        && !method.is_null()
+    {
+        let method = method
+            .as_str()
+            .ok_or_else(|| ServiceError::InvalidParams("'method' must be a string".to_owned()))?;
+        let method = method.trim().to_uppercase();
+        if method.is_empty()
+            || !method
+                .chars()
+                .all(|character| character.is_ascii_alphabetic())
+        {
+            return Err(ServiceError::InvalidParams(format!(
+                "invalid HTTP method '{method}'"
+            )));
         }
+        request.method = method;
     }
-    if let Some(url) = params.get("url") {
-        if !url.is_null() {
-            request.url = url
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams("'url' must be a string".to_owned()))?
-                .to_owned();
-        }
+    if let Some(url) = params.get("url")
+        && !url.is_null()
+    {
+        request.url = url
+            .as_str()
+            .ok_or_else(|| ServiceError::InvalidParams("'url' must be a string".to_owned()))?
+            .to_owned();
     }
     if let Some(query) = params.get("query") {
         request.query = parse_key_values(query, "query")?;
@@ -3011,67 +3240,69 @@ fn apply_request_fields(request: &mut ApiRequest, params: &Value, update: bool) 
     if let Some(headers) = params.get("headers") {
         request.headers = parse_key_values(headers, "headers")?;
     }
-    if let Some(auth) = params.get("auth") {
-        if !auth.is_null() {
-            request.auth = serde_json::from_value::<AuthConfig>(auth.clone())
-                .map_err(|error| ServiceError::InvalidParams(format!("invalid auth: {error}")))?;
-        }
+    if let Some(auth) = params.get("auth")
+        && !auth.is_null()
+    {
+        request.auth = serde_json::from_value::<AuthConfig>(auth.clone())
+            .map_err(|error| ServiceError::InvalidParams(format!("invalid auth: {error}")))?;
     }
-    if let Some(body) = params.get("body") {
-        if !body.is_null() {
-            request.body = serde_json::from_value::<ApiBody>(body.clone())
-                .map_err(|error| ServiceError::InvalidParams(format!("invalid body: {error}")))?;
-        }
+    if let Some(body) = params.get("body")
+        && !body.is_null()
+    {
+        request.body = serde_json::from_value::<ApiBody>(body.clone())
+            .map_err(|error| ServiceError::InvalidParams(format!("invalid body: {error}")))?;
     }
-    if let Some(variables) = params.get("variables") {
-        if let Some(array) = variables.as_array() {
-            request.variables = serde_json::from_value::<Vec<Variable>>(Value::Array(array.clone()))
-                .map_err(|error| ServiceError::InvalidParams(format!("invalid variables: {error}")))?;
-        }
+    if let Some(variables) = params.get("variables")
+        && let Some(array) = variables.as_array()
+    {
+        request.variables = serde_json::from_value::<Vec<Variable>>(Value::Array(array.clone()))
+            .map_err(|error| ServiceError::InvalidParams(format!("invalid variables: {error}")))?;
     }
-    if let Some(timeout) = params.get("timeout_ms") {
-        if !timeout.is_null() {
-            let timeout = timeout
-                .as_u64()
-                .ok_or_else(|| ServiceError::InvalidParams("'timeout_ms' must be an integer".to_owned()))?;
-            if timeout == 0 || timeout > 600_000 {
-                return Err(ServiceError::InvalidParams(
-                    "'timeout_ms' must be between 1 and 600000".to_owned(),
-                ));
-            }
-            request.timeout_ms = timeout;
+    if let Some(timeout) = params.get("timeout_ms")
+        && !timeout.is_null()
+    {
+        let timeout = timeout.as_u64().ok_or_else(|| {
+            ServiceError::InvalidParams("'timeout_ms' must be an integer".to_owned())
+        })?;
+        if timeout == 0 || timeout > 600_000 {
+            return Err(ServiceError::InvalidParams(
+                "'timeout_ms' must be between 1 and 600000".to_owned(),
+            ));
         }
+        request.timeout_ms = timeout;
     }
-    if let Some(limit) = params.get("max_response_bytes") {
-        if !limit.is_null() {
-            let limit = limit
-                .as_u64()
-                .ok_or_else(|| ServiceError::InvalidParams("'max_response_bytes' must be an integer".to_owned()))?;
-            if limit == 0 || limit > 64 * 1024 * 1024 {
-                return Err(ServiceError::InvalidParams(
-                    "'max_response_bytes' must be between 1 and 67108864".to_owned(),
-                ));
-            }
-            request.max_response_bytes = limit as usize;
+    if let Some(limit) = params.get("max_response_bytes")
+        && !limit.is_null()
+    {
+        let limit = limit.as_u64().ok_or_else(|| {
+            ServiceError::InvalidParams("'max_response_bytes' must be an integer".to_owned())
+        })?;
+        if limit == 0 || limit > 64 * 1024 * 1024 {
+            return Err(ServiceError::InvalidParams(
+                "'max_response_bytes' must be between 1 and 67108864".to_owned(),
+            ));
         }
+        request.max_response_bytes = limit as usize;
     }
-    if let Some(kind) = params.get("response_kind") {
-        if !kind.is_null() {
-            request.response_kind = kind
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams("'response_kind' must be a string".to_owned()))?
-                .to_owned();
-        }
+    if let Some(kind) = params.get("response_kind")
+        && !kind.is_null()
+    {
+        request.response_kind = kind
+            .as_str()
+            .ok_or_else(|| {
+                ServiceError::InvalidParams("'response_kind' must be a string".to_owned())
+            })?
+            .to_owned();
     }
     if let Some(pointer) = params.get("json_pointer") {
         request.json_pointer = pointer.as_str().map(str::to_owned);
     }
-    if let Some(follow) = params.get("follow_redirects") {
-        if !follow.is_null() {
-            request.follow_redirects = follow
-                .as_bool()
-                .ok_or_else(|| ServiceError::InvalidParams("'follow_redirects' must be a boolean".to_owned()))?;
-        }
+    if let Some(follow) = params.get("follow_redirects")
+        && !follow.is_null()
+    {
+        request.follow_redirects = follow.as_bool().ok_or_else(|| {
+            ServiceError::InvalidParams("'follow_redirects' must be a boolean".to_owned())
+        })?;
     }
     Ok(())
 }
@@ -3090,13 +3321,18 @@ fn parse_key_values(value: &Value, field: &str) -> ServiceResult<Vec<KeyValue>> 
                 .get("name")
                 .or_else(|| object.get("key"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| ServiceError::InvalidParams(format!("each '{field}' item needs a name")))?;
+                .ok_or_else(|| {
+                    ServiceError::InvalidParams(format!("each '{field}' item needs a name"))
+                })?;
             let value = object
                 .get("value")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let enabled = object.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let enabled = object
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let description = object
                 .get("description")
                 .and_then(Value::as_str)
@@ -3149,7 +3385,9 @@ fn apply_action_fields(action: &mut ActionDefinition, params: &Value) -> Service
             .as_str()
             .ok_or_else(|| ServiceError::InvalidParams("'name' must be a string".to_owned()))?;
         if name.trim().is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         action.name = name.trim().to_owned();
     }
@@ -3171,16 +3409,16 @@ fn apply_action_fields(action: &mut ActionDefinition, params: &Value) -> Service
         ("execution", "execution"),
         ("response", "response"),
     ] {
-        if let Some(value) = params.get(field) {
-            if !value.is_null() {
-                let provider = parse_provider(value, role)?;
-                match field {
-                    "trigger" => action.trigger = provider,
-                    "input" => action.input = provider,
-                    "execution" => action.execution = provider,
-                    "response" => action.response = provider,
-                    _ => {}
-                }
+        if let Some(value) = params.get(field)
+            && !value.is_null()
+        {
+            let provider = parse_provider(value, role)?;
+            match field {
+                "trigger" => action.trigger = provider,
+                "input" => action.input = provider,
+                "execution" => action.execution = provider,
+                "response" => action.response = provider,
+                _ => {}
             }
         }
     }
@@ -3216,28 +3454,29 @@ fn apply_action_fields(action: &mut ActionDefinition, params: &Value) -> Service
         let headers = parse_key_values(headers, "headers")?;
         config.insert(
             "headers".to_owned(),
-            json!(headers
-                .iter()
-                .map(|item| json!({"name": item.name, "value": item.value}))
-                .collect::<Vec<_>>()),
+            json!(
+                headers
+                    .iter()
+                    .map(|item| json!({"name": item.name, "value": item.value}))
+                    .collect::<Vec<_>>()
+            ),
         );
     }
     if let Some(query) = params.get("query") {
         let query = parse_key_values(query, "query")?;
         config.insert(
             "query".to_owned(),
-            json!(query
-                .iter()
-                .map(|item| json!({"name": item.name, "value": item.value}))
-                .collect::<Vec<_>>()),
+            json!(
+                query
+                    .iter()
+                    .map(|item| json!({"name": item.name, "value": item.value}))
+                    .collect::<Vec<_>>()
+            ),
         );
     }
     if let Some(body) = params.get("body") {
         if let Some(raw) = body.as_str() {
-            config.insert(
-                "body".to_owned(),
-                json!({"type": "text", "value": raw}),
-            );
+            config.insert("body".to_owned(), json!({"type": "text", "value": raw}));
         } else if body.is_object() {
             let body = if body.get("type").is_some() {
                 body.clone()
@@ -3248,10 +3487,10 @@ fn apply_action_fields(action: &mut ActionDefinition, params: &Value) -> Service
         }
     }
     for key in ["timeout_ms", "max_response_bytes", "follow_redirects"] {
-        if let Some(value) = params.get(key) {
-            if !value.is_null() {
-                config.insert(key.to_owned(), value.clone());
-            }
+        if let Some(value) = params.get(key)
+            && !value.is_null()
+        {
+            config.insert(key.to_owned(), value.clone());
         }
     }
     if let Some(pointer) = params.get("json_pointer") {
@@ -3276,56 +3515,60 @@ fn apply_webhook_fields(endpoint: &mut WebhookEndpoint, params: &Value) -> Servi
             .as_str()
             .ok_or_else(|| ServiceError::InvalidParams("'name' must be a string".to_owned()))?;
         if name.trim().is_empty() {
-            return Err(ServiceError::InvalidParams("name cannot be empty".to_owned()));
+            return Err(ServiceError::InvalidParams(
+                "name cannot be empty".to_owned(),
+            ));
         }
         endpoint.name = name.trim().to_owned();
     }
-    if let Some(duration) = params.get("duration_hours") {
-        if !duration.is_null() {
-            let duration = duration
-                .as_u64()
-                .ok_or_else(|| ServiceError::InvalidParams("'duration_hours' must be an integer".to_owned()))?;
-            if !(1..=168).contains(&duration) {
-                return Err(ServiceError::InvalidParams(
-                    "'duration_hours' must be between 1 and 168".to_owned(),
-                ));
-            }
-            endpoint.duration_hours = duration as u16;
+    if let Some(duration) = params.get("duration_hours")
+        && !duration.is_null()
+    {
+        let duration = duration.as_u64().ok_or_else(|| {
+            ServiceError::InvalidParams("'duration_hours' must be an integer".to_owned())
+        })?;
+        if !(1..=168).contains(&duration) {
+            return Err(ServiceError::InvalidParams(
+                "'duration_hours' must be between 1 and 168".to_owned(),
+            ));
         }
+        endpoint.duration_hours = duration as u16;
     }
-    if let Some(status) = params.get("response_status") {
-        if !status.is_null() {
-            let status = status
-                .as_u64()
-                .ok_or_else(|| ServiceError::InvalidParams("'response_status' must be an integer".to_owned()))?;
-            if !(100..=599).contains(&status) {
-                return Err(ServiceError::InvalidParams(
-                    "'response_status' must be between 100 and 599".to_owned(),
-                ));
-            }
-            endpoint.response_status = status as u16;
+    if let Some(status) = params.get("response_status")
+        && !status.is_null()
+    {
+        let status = status.as_u64().ok_or_else(|| {
+            ServiceError::InvalidParams("'response_status' must be an integer".to_owned())
+        })?;
+        if !(100..=599).contains(&status) {
+            return Err(ServiceError::InvalidParams(
+                "'response_status' must be between 100 and 599".to_owned(),
+            ));
         }
+        endpoint.response_status = status as u16;
     }
-    if let Some(content_type) = params.get("response_content_type") {
-        if !content_type.is_null() {
-            let content_type = content_type
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams("'response_content_type' must be a string".to_owned()))?;
-            if content_type.trim().is_empty() {
-                return Err(ServiceError::InvalidParams(
-                    "response_content_type cannot be empty".to_owned(),
-                ));
-            }
-            endpoint.response_content_type = content_type.trim().to_owned();
+    if let Some(content_type) = params.get("response_content_type")
+        && !content_type.is_null()
+    {
+        let content_type = content_type.as_str().ok_or_else(|| {
+            ServiceError::InvalidParams("'response_content_type' must be a string".to_owned())
+        })?;
+        if content_type.trim().is_empty() {
+            return Err(ServiceError::InvalidParams(
+                "response_content_type cannot be empty".to_owned(),
+            ));
         }
+        endpoint.response_content_type = content_type.trim().to_owned();
     }
-    if let Some(body) = params.get("response_body") {
-        if !body.is_null() {
-            endpoint.response_body = body
-                .as_str()
-                .ok_or_else(|| ServiceError::InvalidParams("'response_body' must be a string".to_owned()))?
-                .to_owned();
-        }
+    if let Some(body) = params.get("response_body")
+        && !body.is_null()
+    {
+        endpoint.response_body = body
+            .as_str()
+            .ok_or_else(|| {
+                ServiceError::InvalidParams("'response_body' must be a string".to_owned())
+            })?
+            .to_owned();
     }
     Ok(())
 }
@@ -3338,11 +3581,16 @@ fn variable_scope_mut<'a>(
     match scope {
         "workspace" | "global" => {
             let workspace_id = optional_uuid(params, &["workspace_id"])?;
-            Ok(&mut state.workspace_mut(workspace_id).map_err(ServiceError::NotFound)?.variables)
+            Ok(&mut state
+                .workspace_mut(workspace_id)
+                .map_err(ServiceError::NotFound)?
+                .variables)
         }
         "environment" => {
             let workspace_id = optional_uuid(params, &["workspace_id"])?;
-            let workspace = state.workspace_mut(workspace_id).map_err(ServiceError::NotFound)?;
+            let workspace = state
+                .workspace_mut(workspace_id)
+                .map_err(ServiceError::NotFound)?;
             let environment_id = optional_uuid(params, &["environment_id", "target_id"])?
                 .or(workspace.active_environment)
                 .ok_or_else(|| {
@@ -3350,14 +3598,17 @@ fn variable_scope_mut<'a>(
                 })?;
             let environment = workspace
                 .find_environment_mut(environment_id)
-                .ok_or_else(|| ServiceError::NotFound(format!("environment {environment_id} not found")))?;
+                .ok_or_else(|| {
+                    ServiceError::NotFound(format!("environment {environment_id} not found"))
+                })?;
             Ok(&mut environment.variables)
         }
         "collection" => {
-            let id = optional_uuid(params, &["collection_id", "target_id"])?
-                .ok_or_else(|| {
-                    ServiceError::InvalidParams("collection_id is required for the collection scope".to_owned())
-                })?;
+            let id = optional_uuid(params, &["collection_id", "target_id"])?.ok_or_else(|| {
+                ServiceError::InvalidParams(
+                    "collection_id is required for the collection scope".to_owned(),
+                )
+            })?;
             let collection = state
                 .workspaces
                 .iter_mut()
@@ -3378,7 +3629,9 @@ fn variable_scope_mut<'a>(
         }
         "request" => {
             let id = optional_uuid(params, &["request_id", "target_id"])?.ok_or_else(|| {
-                ServiceError::InvalidParams("request_id is required for the request scope".to_owned())
+                ServiceError::InvalidParams(
+                    "request_id is required for the request scope".to_owned(),
+                )
             })?;
             let request = state
                 .workspaces
@@ -3448,13 +3701,13 @@ fn link_action_to_request(
         .platform
         .insert("request_id".to_owned(), json!(request_id.to_string()));
     if param_bool(params, "snapshot").unwrap_or(true) {
+        action.platform.insert(
+            "request_snapshot".to_owned(),
+            serde_json::to_value(request)?,
+        );
         action
             .platform
-            .insert("request_snapshot".to_owned(), serde_json::to_value(request)?);
-        action.platform.insert(
-            "collection_id".to_owned(),
-            json!(collection_id.to_string()),
-        );
+            .insert("collection_id".to_owned(), json!(collection_id.to_string()));
         action
             .platform
             .insert("folder_path".to_owned(), json!(folder_path));
