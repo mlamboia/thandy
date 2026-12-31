@@ -16,11 +16,22 @@ pub struct OutputReport {
 /// used for relative save paths so exported files always have a predictable
 /// home instead of depending on the process working directory.
 pub fn execute(plan: &[OutputAction], base_directory: &Path) -> OutputReport {
+    execute_with(plan, base_directory, copy_text)
+}
+
+/// Same as [`execute`], with an injectable clipboard writer so the desktop app
+/// can mirror copies into its test sink and future callers can choose a
+/// different backend without duplicating output planning.
+pub fn execute_with(
+    plan: &[OutputAction],
+    base_directory: &Path,
+    mut copy: impl FnMut(&str) -> Result<(), String>,
+) -> OutputReport {
     let mut report = OutputReport::default();
     for action in plan {
         match action {
             OutputAction::ShowResult => {}
-            OutputAction::CopyText(text) => match copy_text(text) {
+            OutputAction::CopyText(text) => match copy(text) {
                 Ok(()) => report.copied += 1,
                 Err(error) => report.errors.push(error),
             },
@@ -54,8 +65,7 @@ pub fn execute(plan: &[OutputAction], base_directory: &Path) -> OutputReport {
 }
 
 fn copy_text(text: &str) -> Result<(), String> {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
+    crate::clipboard_writer::set_text(text)
         .map_err(|error| format!("could not copy output: {error}"))
 }
 

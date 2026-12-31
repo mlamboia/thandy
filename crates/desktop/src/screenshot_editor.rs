@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use uuid::Uuid;
 
 const MAX_HISTORY: usize = 48;
@@ -30,6 +30,12 @@ pub enum Shape {
         width: u32,
     },
     Rectangle {
+        start: (f32, f32),
+        end: (f32, f32),
+        color: [u8; 4],
+        width: u32,
+    },
+    Ellipse {
         start: (f32, f32),
         end: (f32, f32),
         color: [u8; 4],
@@ -105,7 +111,8 @@ impl ScreenshotEditor {
                 }
                 Shape::Line { start, end, .. }
                 | Shape::Arrow { start, end, .. }
-                | Shape::Rectangle { start, end, .. } => {
+                | Shape::Rectangle { start, end, .. }
+                | Shape::Ellipse { start, end, .. } => {
                     start.0 += dx;
                     start.1 += dy;
                     end.0 += dx;
@@ -196,12 +203,35 @@ impl ScreenshotEditor {
 
     /// Crops a centered square, the most common screenshot-editor operation.
     pub fn crop_center_square(&mut self) {
-        let (width, height) = self.base.dimensions();
-        let side = width.min(height).max(1);
-        let x = (width - side) / 2;
-        let y = (height - side) / 2;
-        self.crop(x, y, side, side)
+        self.crop_center_aspect(1, 1)
             .expect("the centered square always fits the image");
+    }
+
+    /// Crops the largest centered rectangle with the given aspect ratio.
+    pub fn crop_center_aspect(
+        &mut self,
+        ratio_width: u32,
+        ratio_height: u32,
+    ) -> Result<(), String> {
+        if ratio_width == 0 || ratio_height == 0 {
+            return Err("aspect ratio must be positive".to_owned());
+        }
+        let (image_width, image_height) = self.base.dimensions();
+        if image_width == 0 || image_height == 0 {
+            return Err("the screenshot has no pixels to crop".to_owned());
+        }
+        let target = ratio_width as f64 / ratio_height as f64;
+        let current = f64::from(image_width) / f64::from(image_height);
+        let (crop_width, crop_height) = if current > target {
+            let width = (f64::from(image_height) * target) as u32;
+            (width.clamp(1, image_width), image_height)
+        } else {
+            let height = (f64::from(image_width) / target) as u32;
+            (image_width, height.clamp(1, image_height))
+        };
+        let x = (image_width - crop_width) / 2;
+        let y = (image_height - crop_height) / 2;
+        self.crop(x, y, crop_width, crop_height)
     }
 
     pub fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String> {
@@ -327,6 +357,31 @@ fn apply_shape(image: &mut RgbaImage, shape: &Shape) {
             draw_line(image, (right, bottom), (left, bottom), *color, *width);
             draw_line(image, (left, bottom), (left, top), *color, *width);
         }
+        Shape::Ellipse {
+            start,
+            end,
+            color,
+            width,
+        } => {
+            let center_x = (start.0 + end.0) / 2.0;
+            let center_y = (start.1 + end.1) / 2.0;
+            let radius_x = ((end.0 - start.0) / 2.0).abs();
+            let radius_y = ((end.1 - start.1) / 2.0).abs();
+            if radius_x < 0.5 || radius_y < 0.5 {
+                return;
+            }
+            let steps = ((radius_x + radius_y) * 2.5).clamp(64.0, 1440.0) as u32;
+            for step in 0..=steps {
+                let angle = std::f32::consts::TAU * step as f32 / steps as f32;
+                stamp(
+                    image,
+                    (center_x + radius_x * angle.cos()).round() as i64,
+                    (center_y + radius_y * angle.sin()).round() as i64,
+                    *color,
+                    *width,
+                );
+            }
+        }
     }
 }
 
@@ -387,18 +442,56 @@ fn stamp(image: &mut RgbaImage, x: i64, y: i64, color: [u8; 4], thickness: u32) 
     let radius = thickness.max(1) / 2;
     for offset_y in -(radius as i64)..=(radius as i64) {
         for offset_x in -(radius as i64)..=(radius as i64) {
+            // Round the brush footprint so thick annotations look hand-drawn
+            // instead of square, while still keeping 1px tools crisp.
+            if radius > 1
+                && offset_x * offset_x + offset_y * offset_y > (radius as i64) * (radius as i64)
+            {
+                continue;
+            }
             let px = x + offset_x;
             let py = y + offset_y;
             if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
-                image.put_pixel(px as u32, py as u32, Rgba(color));
+                let index = ((py as u32 * width + px as u32) * 4) as usize;
+                if color[3] == 255 {
+                    image.as_mut()[index..index + 4].copy_from_slice(&color);
+                } else {
+                    let destination = [
+                        image.as_raw()[index],
+                        image.as_raw()[index + 1],
+                        image.as_raw()[index + 2],
+                        image.as_raw()[index + 3],
+                    ];
+                    let blended = blend_over(destination, color);
+                    image.as_mut()[index..index + 4].copy_from_slice(&blended);
+                }
             }
         }
     }
 }
 
+fn blend_over(destination: [u8; 4], source: [u8; 4]) -> [u8; 4] {
+    let source_alpha = f32::from(source[3]) / 255.0;
+    let destination_alpha = f32::from(destination[3]) / 255.0;
+    let out_alpha = source_alpha + destination_alpha * (1.0 - source_alpha);
+    if out_alpha <= f32::EPSILON {
+        return [0, 0, 0, 0];
+    }
+    let mut output = [0u8; 4];
+    for channel in 0..3 {
+        let value = (f32::from(source[channel]) * source_alpha
+            + f32::from(destination[channel]) * destination_alpha * (1.0 - source_alpha))
+            / out_alpha;
+        output[channel] = value.round().clamp(0.0, 255.0) as u8;
+    }
+    output[3] = (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
     fn sample() -> ScreenshotEditor {
         let image = RgbaImage::from_fn(120, 80, |x, y| {
@@ -511,8 +604,26 @@ mod tests {
             width: 3,
         });
         editor.add_shape(red_rectangle());
-        assert_eq!(editor.shapes().len(), 4);
+        editor.add_shape(Shape::Ellipse {
+            start: (10.0, 10.0),
+            end: (60.0, 40.0),
+            color: [0, 255, 0, 180],
+            width: 3,
+        });
+        assert_eq!(editor.shapes().len(), 5);
         assert_eq!(editor.render().dimensions(), (120, 80));
+    }
+
+    #[test]
+    fn crop_center_aspect_keeps_the_requested_ratio_and_is_undoable() {
+        let mut editor = sample();
+        editor.crop_center_aspect(16, 9).expect("crop 16:9");
+        assert_eq!(editor.dimensions(), (120, 67));
+        assert!(editor.undo());
+        assert_eq!(editor.dimensions(), (120, 80));
+        editor.crop_center_aspect(4, 3).expect("crop 4:3");
+        assert_eq!(editor.dimensions(), (106, 80));
+        assert!(editor.crop_center_aspect(0, 3).is_err());
     }
 
     #[test]

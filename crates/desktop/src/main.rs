@@ -1,4 +1,5 @@
 mod clipboard_monitor;
+mod clipboard_writer;
 mod curl_import;
 mod desktop_integration;
 mod hotkeys;
@@ -301,6 +302,36 @@ enum Selection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropPosition {
+    Before,
+    Inside,
+    After,
+}
+
+fn drop_position_for(target: Selection, local_y: f32) -> DropPosition {
+    match target {
+        Selection::Collection(_) => DropPosition::Inside,
+        Selection::Folder(_) => {
+            if local_y < 8.0 {
+                DropPosition::Before
+            } else if local_y > TREE_ROW_HEIGHT - 8.0 {
+                DropPosition::After
+            } else {
+                DropPosition::Inside
+            }
+        }
+        Selection::Request(_) => {
+            if local_y < TREE_ROW_HEIGHT / 2.0 {
+                DropPosition::Before
+            } else {
+                DropPosition::After
+            }
+        }
+        Selection::Workspace | Selection::Shortcut(_) => DropPosition::Inside,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorTab {
     Params,
     Headers,
@@ -398,33 +429,66 @@ fn screenshot_content_origin(frame: ScreenshotFrame) -> (f32, f32) {
 enum ScreenshotTool {
     #[default]
     Pen,
+    Highlighter,
     Line,
     Arrow,
     Rectangle,
+    Ellipse,
 }
 
 impl ScreenshotTool {
-    const ALL: &'static [Self] = &[Self::Pen, Self::Line, Self::Arrow, Self::Rectangle];
+    const ALL: &'static [Self] = &[
+        Self::Pen,
+        Self::Highlighter,
+        Self::Line,
+        Self::Arrow,
+        Self::Rectangle,
+        Self::Ellipse,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Pen => "Pen",
+            Self::Highlighter => "Marker",
             Self::Line => "Line",
             Self::Arrow => "Arrow",
             Self::Rectangle => "Square",
+            Self::Ellipse => "Circle",
+        }
+    }
+
+    fn shortcut(self) -> &'static str {
+        match self {
+            Self::Pen => "1",
+            Self::Highlighter => "2",
+            Self::Line => "3",
+            Self::Arrow => "4",
+            Self::Rectangle => "5",
+            Self::Ellipse => "6",
         }
     }
 }
 
 /// Swatches offered by the annotator. The first one matches the app accent.
-const SCREENSHOT_COLORS: [[u8; 4]; 6] = [
+const SCREENSHOT_COLORS: [[u8; 4]; 8] = [
     screenshot_editor::ANNOTATION_COLOR,
     [255, 92, 122, 255],
     [62, 224, 176, 255],
     [255, 200, 87, 255],
+    [96, 165, 250, 255],
+    [255, 138, 76, 255],
     [255, 255, 255, 255],
     [10, 12, 20, 255],
 ];
+
+/// Stroke widths offered by the annotator toolbar.
+const SCREENSHOT_THICKNESSES: [(u32, &str); 4] =
+    [(2, "Thin"), (4, "Medium"), (8, "Thick"), (14, "Bold")];
+
+/// Blur presets for the whole capture.
+const SCREENSHOT_BLUR_STRENGTHS: [(u32, &str); 3] = [(3, "Soft"), (6, "Medium"), (12, "Strong")];
+
+const TREE_ROW_HEIGHT: f32 = 30.0;
 
 impl ShortcutInputKind {
     const ALL: &'static [Self] = &[
@@ -876,16 +940,7 @@ impl ClipboardItem {
 }
 
 fn set_system_clipboard_image(image: &image::RgbaImage) -> Result<(), String> {
-    let (width, height) = image.dimensions();
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| {
-            clipboard.set_image(arboard::ImageData {
-                width: width as usize,
-                height: height as usize,
-                bytes: std::borrow::Cow::Owned(image.as_raw().clone()),
-            })
-        })
-        .map_err(|error| error.to_string())
+    clipboard_writer::set_image(image)
 }
 
 struct ActiveExecution {
@@ -906,6 +961,7 @@ enum AudioFeedback {
     Response {
         status: u16,
         body: String,
+        copied: bool,
     },
 }
 
@@ -1020,6 +1076,7 @@ struct App {
     screenshot_tool: ScreenshotTool,
     screenshot_color: [u8; 4],
     screenshot_thickness: u32,
+    screenshot_blur_strength: u32,
     screenshot_preview_handle: Option<iced::widget::image::Handle>,
     screenshot_canvas_size: iced::Size,
     screenshot_pointer: Option<iced::Point>,
@@ -1028,6 +1085,9 @@ struct App {
     startup_prompt_pending: bool,
     clipboard_items: Vec<ClipboardItem>,
     system_clipboard_enabled: bool,
+    /// Captures writes that would have gone to the system clipboard while
+    /// `system_clipboard_enabled` is disabled (tests and headless runs).
+    clipboard_test_writes: Vec<String>,
     screenshot_clipboard_key: Option<String>,
     screenshot_clipboard_status: String,
     clipboard_search: String,
@@ -1067,7 +1127,9 @@ struct App {
     shortcut_request_filter: String,
     renaming: Option<Selection>,
     rename_buffer: String,
-    dragging_request: Option<Uuid>,
+    dragging_entry: Option<Uuid>,
+    drag_hover_target: Option<(Selection, f32)>,
+    drag_generation: u64,
     webhooks: Vec<WebhookEndpoint>,
     selected_webhook_id: Option<Uuid>,
     webhook_name: String,
@@ -1289,6 +1351,7 @@ impl App {
             screenshot_tool: ScreenshotTool::default(),
             screenshot_color: SCREENSHOT_COLORS[0],
             screenshot_thickness: 4,
+            screenshot_blur_strength: 6,
             screenshot_preview_handle: None,
             screenshot_canvas_size: iced::Size::new(780.0, 300.0),
             screenshot_pointer: None,
@@ -1297,6 +1360,7 @@ impl App {
             startup_prompt_pending: !startup_prompt_dismissed && !startup_enabled,
             clipboard_items,
             system_clipboard_enabled: true,
+            clipboard_test_writes: Vec::new(),
             screenshot_clipboard_key: None,
             screenshot_clipboard_status: String::new(),
             clipboard_search: String::new(),
@@ -1336,7 +1400,9 @@ impl App {
             shortcut_request_filter: String::new(),
             renaming: None,
             rename_buffer: String::new(),
-            dragging_request: None,
+            dragging_entry: None,
+            drag_hover_target: None,
+            drag_generation: 0,
             selected_webhook_id: webhooks.first().map(|webhook| webhook.id),
             webhooks,
             webhook_name: String::new(),
@@ -1508,6 +1574,14 @@ impl App {
                     }
                     return Task::none();
                 }
+                if self.screenshot_editor_window_active(window_id) {
+                    return self.handle_screenshot_editor_key(
+                        key,
+                        physical_key,
+                        modifiers,
+                        captured,
+                    );
+                }
                 if self.main_window_id == Some(window_id) {
                     if self.shortcut_capture_active {
                         if self.shortcut_capture_alt[0] {
@@ -1550,26 +1624,86 @@ impl App {
                     {
                         return self.update(Message::ToggleShortcutRequestPicker);
                     }
-                    let command_key = modifiers.control()
-                        && !modifiers.alt()
-                        && physical_key
-                            == iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyK);
-                    if command_key {
+                    use iced::keyboard::key::{Code, Named, Physical};
+                    let command_key = modifiers.command() && !modifiers.alt();
+                    let palette_key = command_key
+                        && !modifiers.shift()
+                        && physical_key == Physical::Code(Code::KeyK);
+                    let palette_alias = command_key
+                        && modifiers.shift()
+                        && physical_key == Physical::Code(Code::KeyP);
+                    if palette_key || palette_alias {
                         return self.update(Message::PaletteToggle);
                     }
                     if self.palette_open {
                         match key.as_ref() {
-                            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
+                            iced::keyboard::Key::Named(Named::Escape) => {
                                 return self.update(Message::PaletteClose);
                             }
-                            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => {
+                            iced::keyboard::Key::Named(Named::ArrowDown) => {
                                 return self.update(Message::PaletteDown);
                             }
-                            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => {
+                            iced::keyboard::Key::Named(Named::ArrowUp) => {
                                 return self.update(Message::PaletteUp);
                             }
-                            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => {
+                            iced::keyboard::Key::Named(Named::Enter) => {
                                 return self.update(Message::PaletteAccept);
+                            }
+                            _ => {}
+                        }
+                        return Task::none();
+                    }
+                    if command_key {
+                        let section = match physical_key {
+                            Physical::Code(Code::Digit1) if !modifiers.shift() => {
+                                Some(AppSection::Api)
+                            }
+                            Physical::Code(Code::Digit2) if !modifiers.shift() => {
+                                Some(AppSection::Shortcuts)
+                            }
+                            Physical::Code(Code::Digit3) if !modifiers.shift() => {
+                                Some(AppSection::Webhooks)
+                            }
+                            Physical::Code(Code::Digit4) if !modifiers.shift() => {
+                                Some(AppSection::History)
+                            }
+                            Physical::Code(Code::Digit5) if !modifiers.shift() => {
+                                Some(AppSection::Mcp)
+                            }
+                            Physical::Code(Code::Digit6) if !modifiers.shift() => {
+                                Some(AppSection::Settings)
+                            }
+                            Physical::Code(Code::Comma) if !modifiers.shift() => {
+                                Some(AppSection::Settings)
+                            }
+                            _ => None,
+                        };
+                        if let Some(section) = section {
+                            return self.update(Message::SectionChanged(section));
+                        }
+                        match (physical_key, modifiers.shift()) {
+                            (Physical::Code(Code::KeyN), true) => {
+                                return self.begin_request_shortcut_task();
+                            }
+                            (Physical::Code(Code::KeyN), false) => {
+                                self.section = AppSection::Api;
+                                return self.update(Message::OpenDialog(Dialog::Create(
+                                    CreateKind::Request,
+                                )));
+                            }
+                            (Physical::Code(Code::KeyF), false) => {
+                                self.section = AppSection::Api;
+                                return iced::widget::operation::focus(
+                                    InputTarget::TreeFilter.widget_id(),
+                                );
+                            }
+                            (Physical::Code(Code::KeyC), true) => {
+                                return self.update(Message::CopyResponse);
+                            }
+                            (Physical::Code(Code::Enter), false)
+                            | (Physical::Code(Code::NumpadEnter), false) => {
+                                self.section = AppSection::Api;
+                                return self.run_request();
                             }
                             _ => {}
                         }
@@ -1623,11 +1757,52 @@ impl App {
             Message::ContextAction(selection, action) => {
                 return self.context_action(selection, action);
             }
-            Message::StartRequestDrag(id) => {
-                self.dragging_request = Some(id);
-                self.status = "Drag the request onto a collection or folder.".to_owned();
+            Message::StartEntryDrag(id) => {
+                self.dragging_entry = Some(id);
+                self.drag_hover_target = None;
+                self.drag_generation = self.drag_generation.wrapping_add(1);
+                self.context_menu_target = None;
+                self.renaming = None;
+                self.status =
+                    "Drag above or below an item to reorder, or onto a folder to move inside."
+                        .to_owned();
             }
-            Message::DropRequestOn(target) => self.move_dragged_request(target),
+            Message::DragHoverOn(target, local_y) => {
+                if self.dragging_entry.is_some() {
+                    let position = drop_position_for(target, local_y);
+                    let previous = self
+                        .drag_hover_target
+                        .map(|(selection, y)| (selection, drop_position_for(selection, y)));
+                    self.drag_hover_target = Some((target, local_y));
+                    if previous != Some((target, position)) {
+                        let name = self
+                            .selection_name(target)
+                            .unwrap_or_else(|| "item".to_owned());
+                        let where_to = match position {
+                            DropPosition::Before => format!("before {name}"),
+                            DropPosition::After => format!("after {name}"),
+                            DropPosition::Inside => format!("inside {name}"),
+                        };
+                        self.status = format!("Release to move the item {where_to}.");
+                    }
+                }
+            }
+            Message::DropEntryOn(target) => self.drop_entry_on(target),
+            Message::CancelEntryDrag => {
+                if self.dragging_entry.take().is_some() {
+                    self.drag_hover_target = None;
+                    self.drag_generation = self.drag_generation.wrapping_add(1);
+                    self.status = "Drag canceled.".to_owned();
+                }
+            }
+            Message::CancelStaleDrag(generation) => {
+                if self.dragging_entry.is_some() && self.drag_generation == generation {
+                    self.dragging_entry = None;
+                    self.drag_hover_target = None;
+                    self.drag_generation = self.drag_generation.wrapping_add(1);
+                    self.status = "Drag canceled.".to_owned();
+                }
+            }
             Message::RenameInputChanged(value) => self.rename_buffer = value,
             Message::CommitRename => self.commit_rename(),
             Message::CreateRequestShortcut => self.begin_request_shortcut(),
@@ -1649,7 +1824,12 @@ impl App {
                 self.shortcut_picker_open = false;
             }
             Message::ShortcutNameChanged(value) => self.shortcut_name = value,
-            Message::ShortcutInputKindChanged(value) => self.shortcut_input_kind = value,
+            Message::ShortcutInputKindChanged(value) => {
+                self.shortcut_input_kind = value;
+                if matches!(value, ShortcutInputKind::AudioRecording) {
+                    self.shortcut_output_copy = true;
+                }
+            }
             Message::ShortcutHoldToRecordToggled(value) => self.shortcut_hold_to_record = value,
             Message::ShortcutJsonPointerChanged(value) => self.shortcut_json_pointer = value,
             Message::HoldRecordingTick => {
@@ -1673,6 +1853,7 @@ impl App {
                     self.screenshot_tool = ScreenshotTool::default();
                     self.screenshot_color = SCREENSHOT_COLORS[0];
                     self.screenshot_thickness = 4;
+                    self.screenshot_blur_strength = 6;
                     self.screenshot_drag = None;
                     self.screenshot_pointer = None;
                     if let Err(error) = self.reset_screenshot_editor() {
@@ -1722,6 +1903,10 @@ impl App {
                     ScreenshotTool::Pen => {
                         "Pen selected. Drag on the preview to draw freehand.".to_owned()
                     }
+                    ScreenshotTool::Highlighter => {
+                        "Marker selected. Drag across the preview to highlight with a translucent stroke."
+                            .to_owned()
+                    }
                     ScreenshotTool::Line => {
                         "Line selected. Drag from where the line starts to where it ends."
                             .to_owned()
@@ -1732,6 +1917,9 @@ impl App {
                     }
                     ScreenshotTool::Rectangle => {
                         "Square selected. Drag from one corner to the opposite corner.".to_owned()
+                    }
+                    ScreenshotTool::Ellipse => {
+                        "Circle selected. Drag across the area to outline an oval.".to_owned()
                     }
                 };
             }
@@ -1746,7 +1934,10 @@ impl App {
                     let point = self.screenshot_clamped_point(position);
                     if let Some(drag) = self.screenshot_drag.as_mut() {
                         drag.current = point;
-                        if self.screenshot_tool == ScreenshotTool::Pen {
+                        if matches!(
+                            self.screenshot_tool,
+                            ScreenshotTool::Pen | ScreenshotTool::Highlighter
+                        ) {
                             drag.points.push(point);
                         }
                     }
@@ -1767,6 +1958,15 @@ impl App {
             }
             Message::ScreenshotPointerReleased => {
                 let Some(drag) = self.screenshot_drag.take() else {
+                    if self.dragging_entry.is_some() {
+                        let generation = self.drag_generation;
+                        return Task::perform(
+                            async move {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            },
+                            move |()| Message::CancelStaleDrag(generation),
+                        );
+                    }
                     return Task::none();
                 };
                 let shape = screenshot_drag_shape(
@@ -2507,9 +2707,7 @@ impl App {
             }
             Message::CopyRequestBody => {
                 let body = self.body_editor.text();
-                self.status = match arboard::Clipboard::new()
-                    .and_then(|mut clipboard| clipboard.set_text(body))
-                {
+                self.status = match self.copy_text_to_system(&body) {
                     Ok(()) => "Request body copied.".to_owned(),
                     Err(error) => format!("Could not copy request body: {error}"),
                 };
@@ -2991,6 +3189,7 @@ impl App {
                 self.status = "Postman import notes cleared.".to_owned();
             }
             Message::RunRequest => return self.run_request(),
+            Message::CopyResponse => return self.copy_response_to_clipboard(),
             Message::CancelRun => {
                 if let Some(cancellation) = &self.active_cancellation {
                     cancellation.cancel();
@@ -3024,6 +3223,7 @@ impl App {
                         Ok(result) => AudioFeedback::Response {
                             status: result.status,
                             body: result.body.display_text(),
+                            copied: false,
                         },
                         Err(error) => AudioFeedback::Error(error.clone()),
                     };
@@ -3035,9 +3235,16 @@ impl App {
                 match result {
                     Ok(result) => {
                         self.show_result(&result);
-                        if (audio_upload || background_audio_id.is_some())
-                            && !(200..300).contains(&result.status)
-                        {
+                        let audio_action = meta
+                            .as_ref()
+                            .and_then(|meta| meta.action_id)
+                            .and_then(|action_id| {
+                                self.actions.iter().find(|action| action.id == action_id)
+                            })
+                            .is_some_and(|action| is_audio_input_kind(&action.input.kind));
+                        let audio_shortcut =
+                            audio_upload || background_audio_id.is_some() || audio_action;
+                        if audio_shortcut && !(200..300).contains(&result.status) {
                             self.record_execution(
                                 meta.as_ref(),
                                 Some(result.status),
@@ -3045,19 +3252,47 @@ impl App {
                                 Some(format!("Audio upload returned HTTP {}.", result.status)),
                                 "FAILED",
                             );
+                            // The user still expects the API response on their
+                            // clipboard after recording, even when the endpoint
+                            // answered with an error status.
+                            let report = self.execute_output_plan(&[
+                                thandy_action_engine::OutputAction::CopyText(
+                                    result.body.display_text(),
+                                ),
+                            ]);
+                            let copied = report.copied > 0;
+                            let mut notes = Vec::new();
+                            if copied {
+                                notes.push("copied to clipboard".to_owned());
+                            }
+                            if audio_upload {
+                                self.mark_audio_response_copied(copied);
+                            }
+                            for error in report.errors {
+                                notes.push(format!("output error: {error}"));
+                            }
+                            if !notes.is_empty() {
+                                self.status = format!("{} · {}", self.status, notes.join(" · "));
+                            }
                             if background_audio_id.is_some() {
-                                self.notify_background(
-                                    &background_name,
-                                    &format!(
-                                        "The audio upload failed with HTTP {}.",
+                                let message = if copied {
+                                    format!(
+                                        "The audio upload failed with HTTP {}. Response copied to clipboard.",
                                         result.status
-                                    ),
-                                );
+                                    )
+                                } else {
+                                    format!(
+                                        "The audio upload failed with HTTP {}. Could not copy the response to the clipboard.",
+                                        result.status
+                                    )
+                                };
+                                self.notify_background(&background_name, &message);
                             }
                             return Task::none();
                         }
                         let mut output_notes = Vec::new();
                         let mut chain = None;
+                        let mut plan = Vec::new();
                         if let Some(action_id) = meta.as_ref().and_then(|meta| meta.action_id)
                             && let Some(action) = self
                                 .actions
@@ -3066,24 +3301,40 @@ impl App {
                                 .cloned()
                         {
                             match plan_outputs(&action, &result) {
-                                Ok(plan) => {
-                                    let report = outputs::execute(&plan, &self.data_dir);
-                                    if report.copied > 0 {
-                                        output_notes.push("copied to clipboard".to_owned());
-                                    }
-                                    for path in &report.saved {
-                                        output_notes.push(format!("saved {}", path.display()));
-                                    }
-                                    if report.notifications > 0 {
-                                        output_notes.push("notification sent".to_owned());
-                                    }
-                                    for error in report.errors {
-                                        output_notes.push(format!("output error: {error}"));
-                                    }
-                                    chain = report.chains.into_iter().next();
-                                }
+                                Ok(planned) => plan = planned,
                                 Err(error) => output_notes.push(format!("output error: {error}")),
                             }
+                        }
+                        // Audio recordings always leave the API response on the
+                        // clipboard, including shortcuts saved before the copy
+                        // output became the default.
+                        if audio_shortcut
+                            && !plan.iter().any(|action| {
+                                matches!(action, thandy_action_engine::OutputAction::CopyText(_))
+                            })
+                        {
+                            plan.push(thandy_action_engine::OutputAction::CopyText(
+                                result.body.display_text(),
+                            ));
+                        }
+                        if !plan.is_empty() {
+                            let report = self.execute_output_plan(&plan);
+                            if audio_upload {
+                                self.mark_audio_response_copied(report.copied > 0);
+                            }
+                            if report.copied > 0 {
+                                output_notes.push("copied to clipboard".to_owned());
+                            }
+                            for path in &report.saved {
+                                output_notes.push(format!("saved {}", path.display()));
+                            }
+                            if report.notifications > 0 {
+                                output_notes.push("notification sent".to_owned());
+                            }
+                            for error in report.errors {
+                                output_notes.push(format!("output error: {error}"));
+                            }
+                            chain = report.chains.into_iter().next();
                         }
                         if !output_notes.is_empty() {
                             self.status = format!("{} · {}", self.status, output_notes.join(" · "));
@@ -3205,9 +3456,14 @@ impl App {
                 );
             }
             Message::ScreenshotBlur => {
+                let sigma = self.screenshot_blur_strength.max(1) as f32;
                 return self.edit_screenshot("Background blurred.", |editor| {
-                    editor.blur(6.0);
+                    editor.blur(sigma);
                 });
+            }
+            Message::ScreenshotBlurStrengthChanged(strength) => {
+                self.screenshot_blur_strength = strength;
+                self.status = format!("Blur strength set to {strength}px. Press Blur to apply it.");
             }
             Message::ScreenshotCropSquare => {
                 return self.edit_screenshot(
@@ -3216,6 +3472,31 @@ impl App {
                         editor.crop_center_square();
                     },
                 );
+            }
+            Message::ScreenshotCropWide => {
+                return self.edit_screenshot(
+                    "Cropped to 16:9. Drawings were cleared so they stay aligned.",
+                    |editor| {
+                        let _ = editor.crop_center_aspect(16, 9);
+                    },
+                );
+            }
+            Message::ScreenshotCropStandard => {
+                return self.edit_screenshot(
+                    "Cropped to 4:3. Drawings were cleared so they stay aligned.",
+                    |editor| {
+                        let _ = editor.crop_center_aspect(4, 3);
+                    },
+                );
+            }
+            Message::ScreenshotReset => {
+                match self.reset_screenshot_editor() {
+                    Ok(()) => {
+                        self.status = "Screenshot reset to the original capture.".to_owned();
+                    }
+                    Err(error) => self.status = error,
+                }
+                return Task::none();
             }
             Message::ScreenshotSave => {
                 if let Some(editor) = &self.screenshot_editor {
@@ -3275,17 +3556,23 @@ impl App {
             Message::PaletteClose => self.palette_open = false,
             Message::PaletteCommand(action) => {
                 use palette::PaletteAction;
+                self.palette_open = false;
                 match action {
                     PaletteAction::OpenApi
                     | PaletteAction::OpenShortcuts
+                    | PaletteAction::OpenWebhooks
                     | PaletteAction::OpenHistory
+                    | PaletteAction::OpenMcp
                     | PaletteAction::OpenSettings => {
-                        self.section = match action {
+                        let section = match action {
                             PaletteAction::OpenApi => AppSection::Api,
                             PaletteAction::OpenShortcuts => AppSection::Shortcuts,
+                            PaletteAction::OpenWebhooks => AppSection::Webhooks,
                             PaletteAction::OpenHistory => AppSection::History,
+                            PaletteAction::OpenMcp => AppSection::Mcp,
                             _ => AppSection::Settings,
                         };
+                        return self.update(Message::SectionChanged(section));
                     }
                     PaletteAction::NewRequest => {
                         self.section = AppSection::Api;
@@ -3293,6 +3580,15 @@ impl App {
                             .update(Message::OpenDialog(Dialog::Create(CreateKind::Request)));
                     }
                     PaletteAction::NewShortcut => self.begin_request_shortcut(),
+                    PaletteAction::RunRequest => {
+                        self.section = AppSection::Api;
+                        return self.run_request();
+                    }
+                    PaletteAction::CopyResponse => return self.update(Message::CopyResponse),
+                    PaletteAction::FocusTreeFilter => {
+                        self.section = AppSection::Api;
+                        return iced::widget::operation::focus(InputTarget::TreeFilter.widget_id());
+                    }
                     PaletteAction::ClipboardHistory => return self.toggle_clipboard_window(),
                     PaletteAction::ToggleClipboardPause => {
                         return self.update(Message::ToggleClipboardPause);
@@ -3347,7 +3643,10 @@ impl App {
             Message::ShortcutStripHtmlToggled(value) => self.shortcut_preprocess_strip_html = value,
             Message::ShortcutBase64Toggled(value) => self.shortcut_preprocess_base64 = value,
             Message::ShortcutOutputSaveChanged(value) => self.shortcut_output_save = value,
-            Message::ShortcutOutputCopyToggled(value) => self.shortcut_output_copy = value,
+            Message::ShortcutOutputCopyToggled(value) => {
+                self.shortcut_output_copy =
+                    value || matches!(self.shortcut_input_kind, ShortcutInputKind::AudioRecording);
+            }
             Message::ShortcutOutputNotifyToggled(value) => self.shortcut_output_notify = value,
             Message::TimeoutChanged(value) => {
                 self.timeout_input = value;
@@ -3580,7 +3879,7 @@ impl App {
         input_kind: &str,
     ) -> iced::window::Settings {
         let (size, min_size) = match input_kind {
-            "screenshot" => ((900.0, 780.0), (720.0, 620.0)),
+            "screenshot" => ((1120.0, 780.0), (860.0, 620.0)),
             "audio_recording" | "audio" => ((620.0, 520.0), (460.0, 360.0)),
             _ => ((620.0, 520.0), (460.0, 360.0)),
         };
@@ -3787,6 +4086,7 @@ impl App {
             self.screenshot_tool = ScreenshotTool::default();
             self.screenshot_color = SCREENSHOT_COLORS[0];
             self.screenshot_thickness = 4;
+            self.screenshot_blur_strength = 6;
         }
     }
 
@@ -4013,33 +4313,134 @@ impl App {
         self.context_menu_target = None;
     }
 
-    fn move_dragged_request(&mut self, target: Selection) {
-        let Some(request_id) = self.dragging_request.take() else {
+    fn drop_entry_on(&mut self, target: Selection) {
+        let Some(entry_id) = self.dragging_entry.take() else {
             return;
         };
-        let destination = match target {
-            Selection::Collection(collection_id) => Some((collection_id, None)),
-            Selection::Folder(folder_id) => find_folder_location(&self.workspace, folder_id)
-                .map(|(collection_id, _)| (collection_id, Some(folder_id))),
-            _ => None,
-        };
-        let Some((collection_id, folder_id)) = destination else {
-            self.status = "Drop a request on a collection or folder.".to_owned();
-            return;
-        };
-        if self
-            .workspace
-            .move_request(request_id, collection_id, folder_id)
-        {
-            self.select(Selection::Request(request_id));
-            self.persist_workspace("Request moved.");
+        self.drag_generation = self.drag_generation.wrapping_add(1);
+        let local_y = self
+            .drag_hover_target
+            .take()
+            .filter(|(selection, _)| *selection == target)
+            .map_or(TREE_ROW_HEIGHT / 2.0, |(_, y)| y);
+        let selected_entry = if self.workspace.find_folder(entry_id).is_some() {
+            Selection::Folder(entry_id)
         } else {
-            self.status = "Could not move the request to that location.".to_owned();
+            Selection::Request(entry_id)
+        };
+        if selected_entry == target {
+            self.status = "Drop the item on another item to move it.".to_owned();
+            return;
+        }
+        let target_entry_id = match target {
+            Selection::Folder(id) | Selection::Request(id) => Some(id),
+            Selection::Collection(_) => None,
+            Selection::Workspace | Selection::Shortcut(_) => None,
+        };
+        if target_entry_id == Some(entry_id) {
+            self.status = "Drop the item on another item to move it.".to_owned();
+            return;
+        }
+        let position = drop_position_for(target, local_y);
+        let is_folder = matches!(selected_entry, Selection::Folder(_));
+        let (moved, description) = match (target, position) {
+            (Selection::Collection(collection_id), _) => (
+                self.move_entry_into(entry_id, collection_id, None),
+                if is_folder {
+                    "Folder moved to the collection."
+                } else {
+                    "Request moved to the collection."
+                },
+            ),
+            (Selection::Folder(folder_id), DropPosition::Inside) => {
+                let destination_collection =
+                    find_folder_location(&self.workspace, folder_id).map(|(id, _)| id);
+                match destination_collection {
+                    Some(collection_id) => (
+                        self.move_entry_into(entry_id, collection_id, Some(folder_id)),
+                        if is_folder {
+                            "Folder moved inside the folder."
+                        } else {
+                            "Request moved inside the folder."
+                        },
+                    ),
+                    None => (false, "The destination folder no longer exists."),
+                }
+            }
+            (Selection::Folder(folder_id), position) => (
+                self.workspace.move_entry_before_after(
+                    entry_id,
+                    folder_id,
+                    position == DropPosition::After,
+                ),
+                if is_folder {
+                    "Folder reordered."
+                } else {
+                    "Request reordered."
+                },
+            ),
+            (Selection::Request(request_id), position) => (
+                self.workspace.move_entry_before_after(
+                    entry_id,
+                    request_id,
+                    position == DropPosition::After,
+                ),
+                if is_folder {
+                    "Folder reordered."
+                } else {
+                    "Request reordered."
+                },
+            ),
+            _ => (false, "Drop the item on a request, folder, or collection."),
+        };
+        if moved {
+            self.select(selected_entry);
+            self.persist_workspace(description);
+        } else {
+            self.status = if is_folder && matches!(target, Selection::Folder(_)) {
+                "Could not move the folder there. A folder cannot be placed inside itself or its subfolders."
+                    .to_owned()
+            } else {
+                "The item is already there, or the destination is no longer available.".to_owned()
+            };
+        }
+    }
+
+    fn move_entry_into(
+        &mut self,
+        entry_id: Uuid,
+        collection_id: Uuid,
+        folder_id: Option<Uuid>,
+    ) -> bool {
+        if self.workspace.entry_parent(entry_id) == Some((collection_id, folder_id)) {
+            return false;
+        }
+        if self.workspace.find_folder(entry_id).is_some() {
+            self.workspace
+                .move_folder(entry_id, collection_id, folder_id)
+        } else {
+            self.workspace
+                .move_request(entry_id, collection_id, folder_id)
+        }
+    }
+
+    fn entry_label(&self, id: Uuid) -> String {
+        if let Some(request) = self.workspace.find_request(id) {
+            format!("{} {}", request.method, request.name)
+        } else if let Some(folder) = self.workspace.find_folder(id) {
+            folder.name.clone()
+        } else {
+            "item".to_owned()
         }
     }
 
     fn begin_request_shortcut(&mut self) {
         self.begin_request_shortcut_with_input(ShortcutInputKind::TextFile);
+    }
+
+    fn begin_request_shortcut_task(&mut self) -> Task<Message> {
+        self.begin_request_shortcut();
+        Task::none()
     }
 
     fn begin_request_shortcut_with_input(&mut self, input_kind: ShortcutInputKind) {
@@ -4125,10 +4526,11 @@ impl App {
             .preprocessing
             .iter()
             .any(|step| step.kind == "base64_encode");
-        self.shortcut_output_copy = action
-            .outputs
-            .iter()
-            .any(|output| output.kind == "copy_to_clipboard");
+        self.shortcut_output_copy = is_audio_input_kind(&action.input.kind)
+            || action
+                .outputs
+                .iter()
+                .any(|output| output.kind == "copy_to_clipboard");
         self.shortcut_output_notify = action.outputs.iter().any(|output| output.kind == "notify");
         self.shortcut_output_save = action
             .outputs
@@ -4236,7 +4638,8 @@ impl App {
             uppercase: self.shortcut_preprocess_uppercase,
             strip_html: self.shortcut_preprocess_strip_html,
             base64: self.shortcut_preprocess_base64,
-            copy: self.shortcut_output_copy,
+            copy: self.shortcut_output_copy
+                || is_audio_input_kind(self.shortcut_input_kind.provider_kind()),
             notify: self.shortcut_output_notify,
             save_path: &self.shortcut_output_save,
         });
@@ -4289,14 +4692,26 @@ impl App {
     }
 
     fn handle_run_action(&mut self, id: Uuid) -> Task<Message> {
-        if let Some(action) = self.actions.iter().find(|action| action.id == id).cloned()
-            && action_starts_hold_recording(&action)
+        let action = self.actions.iter().find(|action| action.id == id).cloned();
+        if let Some(action) = &action
+            && action_starts_hold_recording(action)
         {
-            return self.trigger_hold_recording(&action);
+            return self.trigger_hold_recording(action);
         }
-        let show = self.open_main_window();
         let run = self.run_request_shortcut(id);
-        Task::batch([show, run])
+        // Input capture kinds either open their own dedicated window
+        // (screenshot, audio, text/file) or run directly from the current
+        // selection/clipboard. Only shortcuts that need the main UI to show a
+        // result or an error should raise it.
+        let raises_main_window = action
+            .as_ref()
+            .is_none_or(|action| !shortcut_input_uses_own_surface(&action.input.kind));
+        if raises_main_window {
+            let show = self.open_main_window();
+            Task::batch([show, run])
+        } else {
+            run
+        }
     }
 
     fn notify_background(&self, title: &str, body: &str) {
@@ -5172,9 +5587,60 @@ impl App {
             return;
         };
         let url = format!("{base}/hooks/{}", webhook.id);
-        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(url)) {
+        match self.copy_text_to_system(&url) {
             Ok(()) => self.status = "Webhook URL copied.".to_owned(),
             Err(error) => self.status = format!("Could not copy webhook URL: {error}"),
+        }
+    }
+
+    fn copy_response_to_clipboard(&mut self) -> Task<Message> {
+        if self.response.is_empty() {
+            self.status = "There is no response to copy yet.".to_owned();
+            return Task::none();
+        }
+        let text = self.response.clone();
+        match self.copy_text_to_system(&text) {
+            Ok(()) => self.status = "Response copied to clipboard.".to_owned(),
+            Err(error) => self.status = format!("Could not copy the response: {error}"),
+        }
+        Task::none()
+    }
+
+    /// Writes text through the persistent clipboard owner. When the system
+    /// clipboard is disabled (tests/headless), records the value instead so
+    /// UI and output flows still report a successful copy.
+    fn copy_text_to_system(&mut self, text: &str) -> Result<(), String> {
+        if self.system_clipboard_enabled {
+            clipboard_writer::set_text(text)
+        } else {
+            self.clipboard_test_writes.push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    /// Executes a planned output list, keeping clipboard writes on the
+    /// persistent owner and capturing them in tests instead of touching the
+    /// desktop clipboard.
+    fn execute_output_plan(
+        &mut self,
+        plan: &[thandy_action_engine::OutputAction],
+    ) -> outputs::OutputReport {
+        if self.system_clipboard_enabled {
+            outputs::execute(plan, &self.data_dir)
+        } else {
+            let mut captured = Vec::new();
+            let report = outputs::execute_with(plan, &self.data_dir, |text| {
+                captured.push(text.to_owned());
+                Ok(())
+            });
+            self.clipboard_test_writes.extend(captured);
+            report
+        }
+    }
+
+    fn mark_audio_response_copied(&mut self, copied: bool) {
+        if let AudioFeedback::Response { copied: state, .. } = &mut self.audio_feedback {
+            *state = copied;
         }
     }
 
@@ -5463,6 +5929,102 @@ impl App {
         )
     }
 
+    fn screenshot_editor_window_active(&self, window_id: iced::window::Id) -> bool {
+        self.shortcut_input_window_id == Some(window_id)
+            && self.windows.get(&window_id) == Some(&WindowKind::ShortcutInput)
+            && self
+                .shortcut_input_action_id
+                .and_then(|id| self.actions.iter().find(|action| action.id == id))
+                .is_some_and(|action| action.input.kind == "screenshot")
+    }
+
+    fn handle_screenshot_editor_key(
+        &mut self,
+        key: iced::keyboard::Key,
+        physical_key: iced::keyboard::key::Physical,
+        modifiers: iced::keyboard::Modifiers,
+        _captured: bool,
+    ) -> Task<Message> {
+        use iced::keyboard::key::{Code, Named, Physical};
+        let command = modifiers.command() && !modifiers.alt();
+        if command {
+            match (
+                shortcut_key_label(&key, physical_key).as_deref(),
+                modifiers.shift(),
+            ) {
+                (Some("Z"), false) => {
+                    return self.update(Message::ScreenshotUndo);
+                }
+                (Some("Z"), true) | (Some("Y"), _) => {
+                    return self.update(Message::ScreenshotRedo);
+                }
+                (Some("C"), _) => {
+                    return self.update(Message::ScreenshotCopy);
+                }
+                (Some("S"), _) => {
+                    return self.update(Message::ScreenshotSave);
+                }
+                _ => {}
+            }
+            if key == iced::keyboard::Key::Named(Named::Enter) {
+                return self.update(Message::ShortcutInputSubmit);
+            }
+        }
+        if key == iced::keyboard::Key::Named(Named::Escape) {
+            if self.screenshot_drag.take().is_some() {
+                self.refresh_screenshot_handle_with_draft();
+                self.status = "Drawing canceled.".to_owned();
+                return Task::none();
+            }
+            return self.update(Message::ShortcutInputCancel);
+        }
+        if modifiers.control() || modifiers.alt() || modifiers.logo() {
+            return Task::none();
+        }
+        let tool = match physical_key {
+            Physical::Code(Code::Digit1) => Some(ScreenshotTool::Pen),
+            Physical::Code(Code::Digit2) => Some(ScreenshotTool::Highlighter),
+            Physical::Code(Code::Digit3) => Some(ScreenshotTool::Line),
+            Physical::Code(Code::Digit4) => Some(ScreenshotTool::Arrow),
+            Physical::Code(Code::Digit5) => Some(ScreenshotTool::Rectangle),
+            Physical::Code(Code::Digit6) => Some(ScreenshotTool::Ellipse),
+            Physical::Code(Code::KeyP) => Some(ScreenshotTool::Pen),
+            Physical::Code(Code::KeyH) => Some(ScreenshotTool::Highlighter),
+            Physical::Code(Code::KeyL) => Some(ScreenshotTool::Line),
+            Physical::Code(Code::KeyA) => Some(ScreenshotTool::Arrow),
+            Physical::Code(Code::KeyR) => Some(ScreenshotTool::Rectangle),
+            Physical::Code(Code::KeyE) => Some(ScreenshotTool::Ellipse),
+            _ => None,
+        };
+        if let Some(tool) = tool {
+            return self.update(Message::ScreenshotToolChanged(tool));
+        }
+        match physical_key {
+            Physical::Code(Code::BracketLeft) => {
+                if let Some(index) = SCREENSHOT_THICKNESSES
+                    .iter()
+                    .position(|(value, _)| *value == self.screenshot_thickness)
+                    .and_then(|index| index.checked_sub(1))
+                {
+                    self.screenshot_thickness = SCREENSHOT_THICKNESSES[index].0;
+                    self.status = format!("Stroke width set to {}px.", self.screenshot_thickness);
+                }
+            }
+            Physical::Code(Code::BracketRight) => {
+                if let Some(index) = SCREENSHOT_THICKNESSES
+                    .iter()
+                    .position(|(value, _)| *value == self.screenshot_thickness)
+                    .map(|index| (index + 1).min(SCREENSHOT_THICKNESSES.len() - 1))
+                {
+                    self.screenshot_thickness = SCREENSHOT_THICKNESSES[index].0;
+                    self.status = format!("Stroke width set to {}px.", self.screenshot_thickness);
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn handle_history_key(
         &mut self,
         key: iced::keyboard::Key,
@@ -5568,21 +6130,13 @@ impl App {
                 .iter()
                 .map(std::path::PathBuf::from)
                 .collect::<Vec<_>>();
-            arboard::Clipboard::new()
-                .and_then(|mut clipboard| clipboard.set().file_list(&paths))
-                .map_err(|error| error.to_string())
+            clipboard_writer::set_files(paths)
         } else if let Some(html) = &item.html {
             let html = html.clone();
             let text = item.text.clone();
-            arboard::Clipboard::new()
-                .and_then(|mut clipboard| {
-                    clipboard.set_html(html, (!text.is_empty()).then_some(text))
-                })
-                .map_err(|error| error.to_string())
+            clipboard_writer::set_html(html, (!text.is_empty()).then_some(text))
         } else {
-            arboard::Clipboard::new()
-                .and_then(|mut clipboard| clipboard.set_text(item.text.clone()))
-                .map_err(|error| error.to_string())
+            clipboard_writer::set_text(item.text.clone())
         };
         match result {
             Ok(()) => {
@@ -7499,18 +8053,23 @@ impl App {
         }
         for (index, command) in commands.iter().enumerate() {
             let selected = index == self.palette_selection;
+            let trailing: Element<'_, Message> = if !command.shortcut.is_empty() {
+                shortcut_key(command.shortcut)
+            } else if selected {
+                shortcut_key("↵")
+            } else {
+                text("").size(1).into()
+            };
             let item = row![
                 column![
-                    text(command.title).size(13).color(theme::text_color()),
-                    text(command.hint).size(11).color(theme::muted()),
+                    text(self.tr(command.title))
+                        .size(13)
+                        .color(theme::text_color()),
+                    text(self.tr(command.hint)).size(11).color(theme::muted()),
                 ]
                 .spacing(2),
                 iced::widget::Space::new().width(Length::Fill),
-                if selected {
-                    shortcut_key("↵")
-                } else {
-                    text("").size(1).into()
-                },
+                trailing,
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -9132,89 +9691,19 @@ impl App {
                             .interaction(iced::mouse::Interaction::Crosshair)
                             .into()
                     }
-                    None => container(text(self.tr("Screenshot preview unavailable")).color(theme::muted()))
-                        .height(Length::Fixed(260.0))
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill)
-                        .into(),
+                    None => container(
+                        text(self.tr("Screenshot preview unavailable")).color(theme::muted()),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into(),
                 };
 
-                let mut tool_row: Vec<Element<'_, Message>> = Vec::new();
-                for tool in ScreenshotTool::ALL {
-                    tool_row.push(
-                        button(tool.label())
-                            .style(if self.screenshot_tool == *tool {
-                                selected_button_style
-                            } else {
-                                neutral_button_style
-                            })
-                            .on_press(Message::ScreenshotToolChanged(*tool))
-                            .into(),
-                    );
-                }
-                let mut size_row: Vec<Element<'_, Message>> = Vec::new();
-                for (label, value) in [("Thin", 2_u32), ("Medium", 4), ("Thick", 8)] {
-                    size_row.push(
-                        button(label)
-                            .style(if self.screenshot_thickness == value {
-                                selected_button_style
-                            } else {
-                                neutral_button_style
-                            })
-                            .on_press(Message::ScreenshotThicknessChanged(value))
-                            .into(),
-                    );
-                }
-                let mut color_row: Vec<Element<'_, Message>> = Vec::new();
-                for rgba in SCREENSHOT_COLORS {
-                    let selected = self.screenshot_color == rgba;
-                    color_row.push(
-                        button("")
-                            .width(Length::Fixed(24.0))
-                            .height(Length::Fixed(24.0))
-                            .padding(0)
-                            .style(move |_theme, status| {
-                                let width = if selected
-                                    || status == iced::widget::button::Status::Hovered
-                                {
-                                    2.0
-                                } else {
-                                    1.0
-                                };
-                                iced::widget::button::Style {
-                                    background: Some(Background::Color(Color::from_rgba8(
-                                        rgba[0],
-                                        rgba[1],
-                                        rgba[2],
-                                        rgba[3] as f32 / 255.0,
-                                    ))),
-                                    border: Border::default().rounded(12).width(width).color(
-                                        if selected {
-                                            Color::WHITE
-                                        } else {
-                                            Color::from_rgba8(255, 255, 255, 0.30)
-                                        },
-                                    ),
-                                    ..iced::widget::button::Style::default()
-                                }
-                            })
-                            .on_press(Message::ScreenshotColorChanged(rgba))
-                            .into(),
-                    );
-                }
-
-                let can_undo = self
-                    .screenshot_editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.can_undo());
-                let can_redo = self
-                    .screenshot_editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.can_redo());
-
                 let preview_stage = container(annotator)
-                    .height(Length::Fixed(260.0))
                     .width(Length::Fill)
+                    .height(Length::Fill)
                     .padding(10)
                     .style(|_| container::Style {
                         background: Some(Background::Color(Color::from_rgba8(
@@ -9227,121 +9716,290 @@ impl App {
                         ..container::Style::default()
                     });
 
+                let can_undo = self
+                    .screenshot_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.can_undo());
+                let can_redo = self
+                    .screenshot_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.can_redo());
+
+                let mut tool_rows: Vec<Element<'_, Message>> = Vec::new();
+                for chunk in ScreenshotTool::ALL.chunks(3) {
+                    let mut buttons: Vec<Element<'_, Message>> = Vec::new();
+                    for tool in chunk {
+                        buttons.push(
+                            button(text(format!(
+                                "{} · {}",
+                                tool.shortcut(),
+                                self.tr(tool.label())
+                            ))
+                            .size(12))
+                                .style(if self.screenshot_tool == *tool {
+                                    selected_button_style
+                                } else {
+                                    neutral_button_style
+                                })
+                                .on_press(Message::ScreenshotToolChanged(*tool))
+                                .width(Length::Fill)
+                                .into(),
+                        );
+                    }
+                    tool_rows.push(row(buttons).spacing(6).into());
+                }
+
+                let mut size_row: Vec<Element<'_, Message>> = Vec::new();
+                for (value, label) in SCREENSHOT_THICKNESSES {
+                    size_row.push(
+                        button(text(self.tr(label)).size(12))
+                            .style(if self.screenshot_thickness == value {
+                                selected_button_style
+                            } else {
+                                neutral_button_style
+                            })
+                            .on_press(Message::ScreenshotThicknessChanged(value))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
+
+                let mut color_rows: Vec<Element<'_, Message>> = Vec::new();
+                for chunk in SCREENSHOT_COLORS.chunks(4) {
+                    let mut swatches: Vec<Element<'_, Message>> = Vec::new();
+                    for rgba in chunk {
+                        let rgba = *rgba;
+                        let selected = self.screenshot_color == rgba;
+                        swatches.push(
+                            button("")
+                                .width(Length::Fill)
+                                .height(Length::Fixed(24.0))
+                                .padding(0)
+                                .style(move |_theme, status| {
+                                    let width = if selected
+                                        || status == iced::widget::button::Status::Hovered
+                                    {
+                                        2.0
+                                    } else {
+                                        1.0
+                                    };
+                                    iced::widget::button::Style {
+                                        background: Some(Background::Color(Color::from_rgba8(
+                                            rgba[0],
+                                            rgba[1],
+                                            rgba[2],
+                                            rgba[3] as f32 / 255.0,
+                                        ))),
+                                        border: Border::default().rounded(8).width(width).color(
+                                            if selected {
+                                                Color::WHITE
+                                            } else {
+                                                Color::from_rgba8(255, 255, 255, 0.30)
+                                            },
+                                        ),
+                                        ..iced::widget::button::Style::default()
+                                    }
+                                })
+                                .on_press(Message::ScreenshotColorChanged(rgba))
+                                .into(),
+                        );
+                    }
+                    color_rows.push(row(swatches).spacing(6).into());
+                }
+
                 let canvas_section = editor_section(
-                    "CANVAS",
-                    row![
-                        labeled_control(
-                            "Background",
-                            iced::widget::pick_list(
-                                ScreenshotBackground::ALL,
-                                Some(self.shortcut_screenshot_background),
-                                Message::ScreenshotBackgroundChanged,
-                            )
-                            .text_size(12)
-                            .padding([7, 9])
-                            .style(method_pick_style)
-                            .menu_style(pick_menu_style),
-                        ),
-                        labeled_control(
-                            "Window header",
-                            iced::widget::pick_list(
-                                ScreenshotFrame::ALL,
-                                Some(self.shortcut_screenshot_frame),
-                                Message::ScreenshotFrameChanged,
-                            )
-                            .text_size(12)
-                            .padding([7, 9])
-                            .style(method_pick_style)
-                            .menu_style(pick_menu_style),
-                        ),
-                        iced::widget::Space::new().width(Length::Fill),
-                        text("Wrap the capture in a macOS, Windows or Linux title bar.")
+                    self.tr("CANVAS"),
+                    column![
+                        row![
+                            container(labeled_control(
+                                self.tr("Background"),
+                                iced::widget::pick_list(
+                                    ScreenshotBackground::ALL,
+                                    Some(self.shortcut_screenshot_background),
+                                    Message::ScreenshotBackgroundChanged,
+                                )
+                                .text_size(12)
+                                .padding([7, 9])
+                                .style(method_pick_style)
+                                .menu_style(pick_menu_style)
+                                .width(Length::Fill),
+                            ))
+                            .width(Length::Fill),
+                            container(labeled_control(
+                                self.tr("Window header"),
+                                iced::widget::pick_list(
+                                    ScreenshotFrame::ALL,
+                                    Some(self.shortcut_screenshot_frame),
+                                    Message::ScreenshotFrameChanged,
+                                )
+                                .text_size(12)
+                                .padding([7, 9])
+                                .style(method_pick_style)
+                                .menu_style(pick_menu_style)
+                                .width(Length::Fill),
+                            ))
+                            .width(Length::Fill),
+                        ]
+                        .spacing(8),
+                        text(self.tr("Wrap the capture in a macOS, Windows or Linux title bar."))
                             .size(11)
                             .color(theme::muted()),
                     ]
-                    .spacing(16)
-                    .align_y(Alignment::End),
+                    .spacing(8),
                 );
 
-                let tool_group = column![
-                    text(self.tr("Tool")).size(10).color(theme::muted()),
-                    row(tool_row).spacing(6).align_y(Alignment::Center),
-                ]
-                .spacing(4);
-                let size_group = column![
-                    text(self.tr("Stroke")).size(10).color(theme::muted()),
-                    row(size_row).spacing(6).align_y(Alignment::Center),
-                ]
-                .spacing(4);
-                let color_group = column![
-                    text(self.tr("Color")).size(10).color(theme::muted()),
-                    row(color_row).spacing(6).align_y(Alignment::Center),
-                ]
-                .spacing(4);
                 let draw_section = editor_section(
-                    "DRAW",
+                    self.tr("DRAW"),
                     column![
-                        row![
-                            tool_group,
-                            vertical_separator(),
-                            size_group,
-                            vertical_separator(),
-                            color_group,
-                            iced::widget::Space::new().width(Length::Fill),
+                        column![
+                            text(self.tr("Tool")).size(10).color(theme::muted()),
+                            column(tool_rows).spacing(6),
                         ]
-                        .spacing(16)
-                        .align_y(Alignment::Center),
-                        text("Pick a tool, then drag on the preview above to draw.")
+                        .spacing(4),
+                        column![
+                            text(self.tr("Stroke")).size(10).color(theme::muted()),
+                            row(size_row).spacing(6),
+                        ]
+                        .spacing(4),
+                        column![
+                            text(self.tr("Color")).size(10).color(theme::muted()),
+                            column(color_rows).spacing(5),
+                        ]
+                        .spacing(4),
+                        text(self.tr("Pick a tool, then drag on the preview on the left to draw. Marker uses a translucent wide stroke."))
                             .size(11)
                             .color(theme::muted()),
                     ]
                     .spacing(10),
                 );
 
+                let crop_row: Vec<Element<'_, Message>> = vec![
+                    button("1:1")
+                        .style(neutral_button_style)
+                        .on_press(Message::ScreenshotCropSquare)
+                        .into(),
+                    button("16:9")
+                        .style(neutral_button_style)
+                        .on_press(Message::ScreenshotCropWide)
+                        .into(),
+                    button("4:3")
+                        .style(neutral_button_style)
+                        .on_press(Message::ScreenshotCropStandard)
+                        .into(),
+                ];
+                let mut blur_buttons: Vec<Element<'_, Message>> = Vec::new();
+                for (strength, label) in SCREENSHOT_BLUR_STRENGTHS {
+                    blur_buttons.push(
+                        button(text(self.tr(label)).size(12))
+                            .style(if self.screenshot_blur_strength == strength {
+                                selected_button_style
+                            } else {
+                                neutral_button_style
+                            })
+                            .on_press(Message::ScreenshotBlurStrengthChanged(strength))
+                            .into(),
+                    );
+                }
+
                 let adjust_section = editor_section(
-                    "ADJUST",
+                    self.tr("ADJUST"),
                     column![
                         row![
                             button(self.tr("Undo"))
                                 .on_press_maybe(can_undo.then_some(Message::ScreenshotUndo)),
                             button(self.tr("Redo"))
                                 .on_press_maybe(can_redo.then_some(Message::ScreenshotRedo)),
-                            vertical_separator(),
-                            button(self.tr("Crop square")).on_press(Message::ScreenshotCropSquare),
-                            button(self.tr("Blur")).on_press(Message::ScreenshotBlur),
-                            button(self.tr("Clear drawings")).on_press(Message::ScreenshotClear),
+                            button(self.tr("Clear drawings"))
+                                .on_press(Message::ScreenshotClear),
                             iced::widget::Space::new().width(Length::Fill),
+                        ]
+                        .spacing(6)
+                        .wrap(),
+                        column![
+                            text(self.tr("Crop")).size(10).color(theme::muted()),
+                            row(crop_row).spacing(6),
+                        ]
+                        .spacing(4),
+                        column![
+                            text(self.tr("Blur")).size(10).color(theme::muted()),
+                            row![
+                                row(blur_buttons).spacing(6),
+                                button(self.tr("Blur")).on_press(Message::ScreenshotBlur),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(4),
+                        row![
+                            button(self.tr("Reset image")).on_press(Message::ScreenshotReset),
+                            iced::widget::Space::new().width(Length::Fill),
+                        ]
+                        .spacing(6),
+                        row![
                             button(self.tr("Copy to clipboard"))
                                 .style(primary_button_style)
                                 .on_press(Message::ScreenshotCopy),
                             button(self.tr("Save copy")).on_press(Message::ScreenshotSave),
                         ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        text("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded and copied to the clipboard.")
+                        .spacing(6),
+                        text(self.tr("The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded and copied to the clipboard."))
                             .size(11)
                             .color(theme::muted()),
                         text(if self.screenshot_clipboard_status.is_empty() {
-                            "The capture is copied to your clipboard automatically."
+                            self.tr("The capture is copied to your clipboard automatically.")
                         } else {
-                            &self.screenshot_clipboard_status
+                            self.screenshot_clipboard_status.as_str()
                         })
                         .size(11)
                         .color(theme::accent()),
+                        text(if self.status.is_empty() {
+                            self.tr("Ready.")
+                        } else {
+                            self.status.as_str()
+                        })
+                        .size(11)
+                        .color(theme::muted()),
                     ]
                     .spacing(10),
                 );
 
-                scrollable(
+                let shortcuts_section = editor_section(
+                    self.tr("SHORTCUTS"),
                     column![
-                        preview_stage,
+                        text(self.tr("Ctrl+Z undo · Ctrl+Shift+Z or Ctrl+Y redo"))
+                            .size(11)
+                            .color(theme::text_color()),
+                        text(self.tr("1–6 tools · Ctrl+C copy · Ctrl+S save · Esc close"))
+                            .size(11)
+                            .color(theme::text_color()),
+                        text(self.tr("Ctrl+Enter send · drag on the preview to draw"))
+                            .size(11)
+                            .color(theme::text_color()),
+                    ]
+                    .spacing(5),
+                );
+
+                let controls = scrollable(
+                    column![
                         canvas_section,
                         draw_section,
                         adjust_section,
+                        shortcuts_section,
                     ]
                     .spacing(12),
                 )
                 .height(Length::Fill)
+                .width(Length::Fill);
+
+                row![
+                    preview_stage,
+                    container(controls)
+                        .width(Length::Fixed(372.0))
+                        .height(Length::Fill),
+                ]
+                .spacing(12)
+                .height(Length::Fill)
+                .width(Length::Fill)
                 .into()
             }
             _ => column![
@@ -9365,6 +10023,7 @@ impl App {
                     .color(theme::muted()),
             ]
             .spacing(8)
+            .height(Length::Fill)
             .into(),
         };
         let content = column![
@@ -9388,9 +10047,11 @@ impl App {
                 .align_y(Alignment::Center),
             ]
             .spacing(10)
-            .padding(12),
+            .padding(12)
+            .height(Length::Fill),
         ]
-        .spacing(10);
+        .spacing(10)
+        .height(Length::Fill);
 
         container(content)
             .width(Length::Fill)
@@ -9444,34 +10105,64 @@ impl App {
         }
 
         let response = match &self.audio_feedback {
-            AudioFeedback::Response { status, body } => Some(editor_section(
-                "RESPONSE",
+            AudioFeedback::Response {
+                status,
+                body,
+                copied,
+            } => Some(editor_section(
+                self.tr("RESPONSE"),
                 column![
-                    text(if sent {
-                        format!("Audio sent · HTTP {status}")
-                    } else {
-                        format!("Upload failed · HTTP {status}")
-                    })
-                    .size(15)
-                    .color(if sent {
-                        theme::success()
-                    } else {
-                        theme::danger()
-                    }),
+                    row![
+                        text(if sent {
+                            format!("Audio sent · HTTP {status}")
+                        } else {
+                            format!("Upload failed · HTTP {status}")
+                        })
+                        .size(15)
+                        .color(if sent {
+                            theme::success()
+                        } else {
+                            theme::danger()
+                        }),
+                        iced::widget::Space::new().width(Length::Fill),
+                        text(if *copied {
+                            self.tr("Copied to clipboard")
+                        } else {
+                            self.tr("Not copied")
+                        })
+                        .size(11)
+                        .color(if *copied {
+                            theme::accent()
+                        } else {
+                            theme::danger()
+                        }),
+                    ]
+                    .align_y(Alignment::Center),
                     text(if body.trim().is_empty() {
-                        "The server returned no response body."
+                        self.tr("The server returned no response body.")
                     } else {
                         body
                     })
                     .size(13)
                     .color(theme::text_color()),
+                    text(if *copied {
+                        self.tr("API response copied to clipboard.")
+                    } else {
+                        self.tr("Could not copy the API response to the clipboard.")
+                    })
+                    .size(11)
+                    .color(if *copied {
+                        theme::accent()
+                    } else {
+                        theme::danger()
+                    }),
                 ]
                 .spacing(8),
             )),
             _ => None,
         };
         let capture = editor_section(
-            "MICROPHONE",
+            self.tr("MICROPHONE"),
             column![
                 text(if recording {
                     format!("Recording · {}", self.recording_elapsed)
@@ -9551,7 +10242,7 @@ impl App {
                     column![
                         response,
                         capture,
-                        editor_section("ATTACHMENTS", attachments),
+                        editor_section(self.tr("ATTACHMENTS"), attachments),
                     ]
                     .spacing(12)
                     .padding(iced::Padding {
@@ -10346,6 +11037,9 @@ impl App {
                     )
                     .width(Length::Fixed(190.0))
                 ),
+                button(self.tr("Copy")).on_press_maybe(
+                    (!self.response_status.is_empty()).then_some(Message::CopyResponse),
+                ),
                 button(if self.response_preview_is_hex() {
                     "Text"
                 } else {
@@ -10474,6 +11168,28 @@ impl App {
             "Filter collections and requests",
             &self.tree_filter,
         ));
+        if let Some(dragged_id) = self.dragging_entry {
+            let label = self.entry_label(dragged_id);
+            items = items.push(
+                container(
+                    column![
+                        text(format!("{} {label}", self.tr("Moving")))
+                            .size(11)
+                            .color(theme::accent()),
+                        text(self.tr("Drop above or below an item to reorder, or onto a folder to move inside."))
+                            .size(10)
+                            .color(theme::muted()),
+                        button(self.tr("Cancel"))
+                            .on_press(Message::CancelEntryDrag)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(5),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(context_menu_style),
+            );
+        }
         items = items.push(self.tree_button("Workspace variables", Selection::Workspace, 0));
         for collection in &self.workspace.collections {
             if !self.matches_tree_filter(&collection.name)
@@ -10485,7 +11201,7 @@ impl App {
                 continue;
             }
             items = items.push(self.tree_button(
-                &format!("▦  {}", collection.name),
+                format!("▦  {}", collection.name),
                 Selection::Collection(collection.id),
                 0,
             ));
@@ -10541,7 +11257,7 @@ impl App {
                         continue;
                     }
                     list = list.push(self.tree_button(
-                        &format!("▰  {}", folder.name),
+                        format!("▰  {}", folder.name),
                         Selection::Folder(folder.id),
                         depth,
                     ));
@@ -10563,19 +11279,31 @@ impl App {
 
     fn tree_button<'a>(
         &'a self,
-        label: &str,
+        label: impl Into<String>,
         selection: Selection,
         depth: usize,
     ) -> Element<'a, Message> {
-        let indent = "  ".repeat(depth + 1);
+        let label = label.into();
         let active = self.selection == selection;
+        let drag_handle: Element<'a, Message> = if let Selection::Folder(id) = selection {
+            mouse_area(text("⠿").size(13).color(theme::muted()))
+                .on_press(Message::StartEntryDrag(id))
+                .interaction(iced::mouse::Interaction::Grab)
+                .into()
+        } else {
+            iced::widget::Space::new().width(Length::Fixed(13.0)).into()
+        };
         let item = button(
-            text(format!(
-                "{indent}{}{}",
-                if active { "› " } else { "  " },
-                label
-            ))
-            .size(13),
+            row![
+                iced::widget::Space::new().width(Length::Fixed((depth.saturating_mul(12)) as f32)),
+                text(if active { "›" } else { "" })
+                    .size(15)
+                    .color(theme::accent()),
+                drag_handle,
+                text(label).size(13).color(theme::text_color()),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
         )
         .style(if active {
             selected_button_style
@@ -10620,7 +11348,7 @@ impl App {
         })
         .padding([3, 5]);
         let drag_handle = mouse_area(text("⠿").size(13).color(theme::muted()))
-            .on_press(Message::StartRequestDrag(request.id))
+            .on_press(Message::StartEntryDrag(request.id))
             .interaction(iced::mouse::Interaction::Grab);
         let item = button(
             row![
@@ -10653,16 +11381,39 @@ impl App {
         item: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let mut row = mouse_area(item).on_right_press(Message::OpenContextMenu(selection));
-        if matches!(selection, Selection::Collection(_) | Selection::Folder(_)) {
+        if self.dragging_entry.is_some()
+            && matches!(
+                selection,
+                Selection::Collection(_) | Selection::Folder(_) | Selection::Request(_)
+            )
+        {
             row = row
-                .on_release(Message::DropRequestOn(selection))
-                .interaction(if self.dragging_request.is_some() {
-                    iced::mouse::Interaction::Grabbing
-                } else {
-                    iced::mouse::Interaction::Pointer
-                });
+                .on_move(move |point| Message::DragHoverOn(selection, point.y))
+                .on_release(Message::DropEntryOn(selection))
+                .interaction(iced::mouse::Interaction::Grabbing);
+        } else if matches!(selection, Selection::Collection(_) | Selection::Folder(_)) {
+            row = row.interaction(iced::mouse::Interaction::Pointer);
         }
-        let row: Element<'_, Message> = row.into();
+        let mut row: Element<'_, Message> = row.into();
+        if self.dragging_entry.is_some()
+            && let Some((target, local_y)) = self.drag_hover_target
+            && target == selection
+        {
+            let position = drop_position_for(selection, local_y);
+            let background = match position {
+                DropPosition::Inside => theme::accent_dark(),
+                DropPosition::Before | DropPosition::After => theme::accent_surface(),
+            };
+            let border = theme::accent();
+            row = container(row)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(background)),
+                    border: Border::default().rounded(6).width(2).color(border),
+                    ..container::Style::default()
+                })
+                .into();
+        }
         if self.context_menu_target != Some(selection) {
             return row;
         }
@@ -11747,19 +12498,6 @@ fn editor_section<'a>(
         .into()
 }
 
-fn vertical_separator() -> Element<'static, Message> {
-    container(
-        iced::widget::Space::new()
-            .width(Length::Fixed(1.0))
-            .height(Length::Fixed(30.0)),
-    )
-    .style(|_| container::Style {
-        background: Some(Background::Color(theme::border())),
-        ..container::Style::default()
-    })
-    .into()
-}
-
 fn panel_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(theme::surface())),
@@ -12538,11 +13276,31 @@ fn shortcut_input_config(file_path: &str, hold_to_record: bool) -> serde_json::V
     })
 }
 
+fn is_audio_input_kind(kind: &str) -> bool {
+    matches!(kind, "audio_recording" | "audio")
+}
+
+/// Input kinds that open their own capture window or gather input directly
+/// without needing the main API Studio window.
+fn shortcut_input_uses_own_surface(kind: &str) -> bool {
+    matches!(
+        kind,
+        "screenshot"
+            | "audio_recording"
+            | "audio"
+            | "text_file"
+            | "api_request"
+            | "clipboard"
+            | "selected_text"
+            | "selected_file"
+    )
+}
+
 /// Audio shortcuts record in the background on key press by default. Older
 /// shortcuts saved before this option existed keep the same behavior, while an
 /// explicit `false` opens the audio window as before.
 fn action_hold_to_record(action: &ActionDefinition) -> bool {
-    matches!(action.input.kind.as_str(), "audio_recording" | "audio")
+    is_audio_input_kind(&action.input.kind)
         && action
             .input
             .config
@@ -12616,6 +13374,13 @@ fn screenshot_drag_shape(
             color,
             width: thickness,
         }),
+        ScreenshotTool::Highlighter if drag.points.len() >= 2 => {
+            Some(screenshot_editor::Shape::Stroke {
+                points: drag.points.clone(),
+                color: [color[0], color[1], color[2], 105],
+                width: thickness.saturating_mul(4).max(10),
+            })
+        }
         ScreenshotTool::Line if distance >= 2.0 => Some(screenshot_editor::Shape::Line {
             start: drag.start,
             end: drag.current,
@@ -12629,6 +13394,12 @@ fn screenshot_drag_shape(
             width: thickness,
         }),
         ScreenshotTool::Rectangle if distance >= 2.0 => Some(screenshot_editor::Shape::Rectangle {
+            start: drag.start,
+            end: drag.current,
+            color,
+            width: thickness,
+        }),
+        ScreenshotTool::Ellipse if distance >= 2.0 => Some(screenshot_editor::Shape::Ellipse {
             start: drag.start,
             end: drag.current,
             color,
@@ -13608,8 +14379,11 @@ enum Message {
     CopyRequestBody,
     OpenContextMenu(Selection),
     ContextAction(Selection, ContextAction),
-    StartRequestDrag(Uuid),
-    DropRequestOn(Selection),
+    StartEntryDrag(Uuid),
+    DragHoverOn(Selection, f32),
+    DropEntryOn(Selection),
+    CancelEntryDrag,
+    CancelStaleDrag(u64),
     RenameInputChanged(String),
     CommitRename,
     CreateRequestShortcut,
@@ -13751,6 +14525,7 @@ enum Message {
     PostmanExportFinished(Result<PathBuf, String>),
     ClearPostmanWarnings,
     RunRequest,
+    CopyResponse,
     CancelRun,
     RequestFinished(Result<ExecutionResult, String>),
     RunChain(Uuid, String),
@@ -13766,7 +14541,11 @@ enum Message {
     ScreenshotUndo,
     ScreenshotRedo,
     ScreenshotBlur,
+    ScreenshotBlurStrengthChanged(u32),
     ScreenshotCropSquare,
+    ScreenshotCropWide,
+    ScreenshotCropStandard,
+    ScreenshotReset,
     ScreenshotSave,
     ScreenshotCopy,
     PaletteToggle,
@@ -15503,5 +16282,748 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn send_key(
+        app: &mut App,
+        window: iced::window::Id,
+        key: iced::keyboard::Key,
+        code: iced::keyboard::key::Code,
+        modifiers: iced::keyboard::Modifiers,
+    ) {
+        let event = key_pressed(key, iced::keyboard::key::Physical::Code(code), modifiers);
+        let message = history_keyboard_event(event, iced::event::Status::Ignored, window)
+            .expect("key event produces a message");
+        let _ = app.update(message);
+    }
+
+    fn audio_shortcut_test_app(outputs: Vec<ProviderConfig>) -> (App, Uuid) {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcription");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request was not selected");
+        };
+        app.selected_request_mut().unwrap().url = "http://127.0.0.1/transcribe".to_owned();
+        let mut shortcut = ActionDefinition::new("Record audio");
+        shortcut.trigger = ProviderConfig::new("global_shortcut");
+        shortcut.input = ProviderConfig::new("audio_recording");
+        shortcut.outputs = outputs;
+        shortcut
+            .platform
+            .insert("request_id".to_owned(), json!(request_id));
+        let action_id = shortcut.id;
+        app.actions.push(shortcut);
+        app.shortcut_input_action_id = Some(action_id);
+        let window = iced::window::Id::unique();
+        app.shortcut_input_window_id = Some(window);
+        app.windows.insert(window, WindowKind::ShortcutInput);
+        app.shortcut_input_files
+            .push(PathBuf::from("recording.wav"));
+        (app, action_id)
+    }
+
+    fn finish_audio_upload(app: &mut App, action_id: Uuid, status: u16, body: serde_json::Value) {
+        let _ = app.submit_shortcut_input();
+        assert!(matches!(app.audio_feedback, AudioFeedback::Sending));
+        assert!(app.active_execution.is_some());
+        let result = ExecutionResult {
+            execution_id: Uuid::new_v4(),
+            action_id,
+            status,
+            headers: std::collections::BTreeMap::new(),
+            content_type: "application/json".to_owned(),
+            body: thandy_action_engine::ResponseBody::Json(body),
+            raw_body: None,
+        };
+        let _ = app.update(Message::RequestFinished(Ok(result)));
+    }
+
+    fn screenshot_editor_test_app() -> (App, iced::window::Id, PathBuf) {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Upload shot");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request was not selected");
+        };
+        let mut action = ActionDefinition::new("Annotate screenshot");
+        action.trigger = ProviderConfig::new("global_shortcut");
+        action.input = ProviderConfig::new("screenshot");
+        action
+            .platform
+            .insert("request_id".to_owned(), json!(request_id));
+        let action_id = action.id;
+        app.actions.push(action);
+        app.shortcut_input_action_id = Some(action_id);
+        let window = iced::window::Id::unique();
+        app.shortcut_input_window_id = Some(window);
+        app.windows.insert(window, WindowKind::ShortcutInput);
+        let directory = std::env::temp_dir().join(format!("thandy-editor-keys-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create temp dir");
+        let image = image::RgbaImage::from_pixel(200, 100, image::Rgba([30, 40, 50, 255]));
+        app.screenshot_editor = Some(screenshot_editor::ScreenshotEditor::from_image(image));
+        app.shortcut_screenshot_preview = Some(directory.join("preview.png"));
+        app.sync_screenshot_preview().expect("sync preview");
+        app.screenshot_canvas_size = iced::Size::new(400.0, 200.0);
+        (app, window, directory)
+    }
+
+    #[test]
+    fn audio_upload_copies_success_non_success_and_legacy_responses_once() {
+        // Legacy actions saved without an explicit copy output still copy.
+        let (mut app, action_id) = audio_shortcut_test_app(Vec::new());
+        finish_audio_upload(&mut app, action_id, 200, json!({"text": "hello"}));
+        assert_eq!(app.clipboard_test_writes.len(), 1);
+        assert!(app.clipboard_test_writes[0].contains("\"hello\""));
+        assert!(matches!(
+            &app.audio_feedback,
+            AudioFeedback::Response {
+                status: 200,
+                copied: true,
+                ..
+            }
+        ));
+        assert!(app.status.contains("copied to clipboard"));
+        assert!(app.audio_feedback.sent());
+
+        // Configured copy output is not duplicated by the audio safeguard.
+        let (mut app, action_id) = audio_shortcut_test_app(vec![
+            ProviderConfig::new("show_result"),
+            ProviderConfig::new("copy_to_clipboard"),
+        ]);
+        finish_audio_upload(&mut app, action_id, 201, json!("created"));
+        assert_eq!(app.clipboard_test_writes, vec!["created".to_owned()]);
+        assert!(matches!(
+            &app.audio_feedback,
+            AudioFeedback::Response {
+                status: 201,
+                copied: true,
+                ..
+            }
+        ));
+
+        // Error statuses still copy the server response to the clipboard.
+        let (mut app, action_id) = audio_shortcut_test_app(Vec::new());
+        finish_audio_upload(&mut app, action_id, 422, json!({"error": "unclear audio"}));
+        assert_eq!(app.clipboard_test_writes.len(), 1);
+        assert!(app.clipboard_test_writes[0].contains("unclear audio"));
+        assert!(matches!(
+            &app.audio_feedback,
+            AudioFeedback::Response {
+                status: 422,
+                copied: true,
+                ..
+            }
+        ));
+        assert!(!app.audio_feedback.sent());
+        assert!(app.status.contains("copied to clipboard"));
+        assert_eq!(app.execution_records[0].state, "FAILED");
+
+        // Audio actions that use a fixed recording file also copy the response
+        // even when the saved action has no explicit output list.
+        let (mut app, action_id) = audio_shortcut_test_app(Vec::new());
+        let fixed = std::env::temp_dir().join(format!("thandy-fixed-{}.wav", Uuid::new_v4()));
+        fs::write(&fixed, b"RIFF").expect("write fixed recording");
+        if let Some(action) = app.actions.iter_mut().find(|action| action.id == action_id) {
+            action.input.config = json!({"file_path": fixed.to_string_lossy()});
+        }
+        let _task = app.run_request_shortcut(action_id);
+        assert!(app.active_execution.is_some());
+        let result = ExecutionResult {
+            execution_id: Uuid::new_v4(),
+            action_id,
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            content_type: "text/plain".to_owned(),
+            body: thandy_action_engine::ResponseBody::Text("fixed audio reply".to_owned()),
+            raw_body: None,
+        };
+        let _ = app.update(Message::RequestFinished(Ok(result)));
+        assert_eq!(
+            app.clipboard_test_writes,
+            vec!["fixed audio reply".to_owned()]
+        );
+        let _ = fs::remove_file(fixed);
+    }
+
+    #[test]
+    fn audio_shortcut_form_keeps_clipboard_copy_enabled() {
+        let mut app = test_app();
+        app.begin_request_shortcut_with_input(ShortcutInputKind::AudioRecording);
+        assert!(app.shortcut_output_copy);
+        let _ = app.update(Message::ShortcutOutputCopyToggled(false));
+        assert!(
+            app.shortcut_output_copy,
+            "audio shortcuts must always copy the API response"
+        );
+        let _ = app.update(Message::ShortcutInputKindChanged(
+            ShortcutInputKind::TextFile,
+        ));
+        let _ = app.update(Message::ShortcutOutputCopyToggled(false));
+        assert!(!app.shortcut_output_copy);
+        let _ = app.update(Message::ShortcutInputKindChanged(
+            ShortcutInputKind::AudioRecording,
+        ));
+        assert!(app.shortcut_output_copy);
+    }
+
+    #[test]
+    fn background_hold_audio_response_is_copied_to_clipboard() {
+        // The existing hold-recording flow also copies through the test sink.
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Transcribe");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request selected");
+        };
+        app.selected_request_mut().unwrap().url = "http://127.0.0.1/transcribe".to_owned();
+        let mut action = ActionDefinition::new("Voice note");
+        action.trigger = ProviderConfig::new("global_shortcut");
+        action.input = ProviderConfig::new("audio_recording");
+        action
+            .platform
+            .insert("request_id".to_owned(), json!(request_id.to_string()));
+        let action_id = action.id;
+        app.actions.push(action);
+        let path = std::env::temp_dir().join(format!("thandy-hold-copy-{}.wav", Uuid::new_v4()));
+        fs::write(&path, b"RIFF").expect("write temporary recording");
+        app.hold_recording = Some(HoldRecording {
+            id: 11,
+            action_id,
+            phase: HoldPhase::Finalizing,
+            recorder: None,
+            last_trigger: Instant::now(),
+            saw_repeat: true,
+            repeat: hotkeys::KeyboardRepeat::default(),
+        });
+        let _task = app.finish_hold_recording(11, Ok(path.clone()));
+        let result = ExecutionResult {
+            execution_id: Uuid::new_v4(),
+            action_id,
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            content_type: "application/json".to_owned(),
+            body: thandy_action_engine::ResponseBody::Json(json!({"text": "done"})),
+            raw_body: None,
+        };
+        let _ = app.update(Message::RequestFinished(Ok(result)));
+        assert_eq!(app.clipboard_test_writes.len(), 1);
+        assert!(app.clipboard_test_writes[0].contains("done"));
+    }
+
+    #[test]
+    fn screenshot_shortcut_does_not_open_the_main_window() {
+        let mut app = test_app();
+        app.create_named_item(CreateKind::Request, "Analyze screenshot");
+        let Selection::Request(request_id) = app.selection else {
+            panic!("request was not selected");
+        };
+        let mut action = ActionDefinition::new("Capture screenshot");
+        action.trigger = ProviderConfig::new("global_shortcut");
+        action.input = ProviderConfig::new("screenshot");
+        action
+            .platform
+            .insert("request_id".to_owned(), json!(request_id));
+        let action_id = action.id;
+        app.actions.push(action);
+        assert!(app.main_window_id.is_none());
+        let _capture = app.handle_run_action(action_id);
+        assert!(
+            app.main_window_id.is_none(),
+            "launching a screenshot shortcut must not raise the main window"
+        );
+    }
+
+    #[test]
+    fn screenshot_editor_shortcuts_undo_redo_tools_and_cancel_drawing() {
+        use iced::keyboard::key::{Code, Named};
+        use iced::keyboard::{Key, Modifiers};
+
+        let (mut app, window, directory) = screenshot_editor_test_app();
+        let shape = screenshot_editor::Shape::Stroke {
+            points: vec![(10.0, 10.0), (40.0, 40.0)],
+            color: [255, 0, 0, 255],
+            width: 4,
+        };
+        app.screenshot_editor
+            .as_mut()
+            .expect("editor")
+            .add_shape(shape);
+        assert_eq!(app.screenshot_editor.as_ref().unwrap().shapes().len(), 1);
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("z".into()),
+            Code::KeyZ,
+            Modifiers::CTRL,
+        );
+        assert!(app.screenshot_editor.as_ref().unwrap().shapes().is_empty());
+        assert_eq!(app.status, "Last action undone.");
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("z".into()),
+            Code::KeyZ,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert_eq!(app.screenshot_editor.as_ref().unwrap().shapes().len(), 1);
+        assert_eq!(app.status, "Action restored.");
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("z".into()),
+            Code::KeyZ,
+            Modifiers::CTRL,
+        );
+        send_key(
+            &mut app,
+            window,
+            Key::Character("y".into()),
+            Code::KeyY,
+            Modifiers::CTRL,
+        );
+        assert_eq!(
+            app.screenshot_editor.as_ref().unwrap().shapes().len(),
+            1,
+            "Ctrl+Y redoes after undo"
+        );
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("2".into()),
+            Code::Digit2,
+            Modifiers::NONE,
+        );
+        assert_eq!(app.screenshot_tool, ScreenshotTool::Highlighter);
+        send_key(
+            &mut app,
+            window,
+            Key::Character("e".into()),
+            Code::KeyE,
+            Modifiers::NONE,
+        );
+        assert_eq!(app.screenshot_tool, ScreenshotTool::Ellipse);
+        send_key(
+            &mut app,
+            window,
+            Key::Character("p".into()),
+            Code::KeyP,
+            Modifiers::NONE,
+        );
+        assert_eq!(app.screenshot_tool, ScreenshotTool::Pen);
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("]".into()),
+            Code::BracketRight,
+            Modifiers::NONE,
+        );
+        assert_eq!(app.screenshot_thickness, 8);
+        send_key(
+            &mut app,
+            window,
+            Key::Character("]".into()),
+            Code::BracketRight,
+            Modifiers::NONE,
+        );
+        assert_eq!(app.screenshot_thickness, 14);
+        send_key(
+            &mut app,
+            window,
+            Key::Character("[".into()),
+            Code::BracketLeft,
+            Modifiers::NONE,
+        );
+        assert_eq!(app.screenshot_thickness, 8);
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("c".into()),
+            Code::KeyC,
+            Modifiers::CTRL,
+        );
+        assert!(app.status.contains("clipboard history"));
+
+        app.screenshot_pointer = Some(iced::Point::new(100.0, 100.0));
+        let _ = app.update(Message::ScreenshotPointerPressed);
+        assert!(app.screenshot_drag.is_some());
+        send_key(
+            &mut app,
+            window,
+            Key::Named(Named::Escape),
+            Code::Escape,
+            Modifiers::NONE,
+        );
+        assert!(app.screenshot_drag.is_none());
+        assert_eq!(app.status, "Drawing canceled.");
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn main_window_shortcuts_navigate_sections_dialogs_and_palette() {
+        use iced::keyboard::key::{Code, Named};
+        use iced::keyboard::{Key, Modifiers};
+
+        let mut app = test_app();
+        let window = iced::window::Id::unique();
+        app.main_window_id = Some(window);
+
+        for (code, character, expected) in [
+            (Code::Digit1, "1", AppSection::Api),
+            (Code::Digit2, "2", AppSection::Shortcuts),
+            (Code::Digit3, "3", AppSection::Webhooks),
+            (Code::Digit4, "4", AppSection::History),
+            (Code::Digit5, "5", AppSection::Mcp),
+            (Code::Digit6, "6", AppSection::Settings),
+        ] {
+            send_key(
+                &mut app,
+                window,
+                Key::Character(character.into()),
+                code,
+                Modifiers::CTRL,
+            );
+            assert_eq!(app.section, expected);
+        }
+
+        app.section = AppSection::Api;
+        send_key(
+            &mut app,
+            window,
+            Key::Character(",".into()),
+            Code::Comma,
+            Modifiers::CTRL,
+        );
+        assert_eq!(app.section, AppSection::Settings);
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("P".into()),
+            Code::KeyP,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert!(app.palette_open);
+        send_key(
+            &mut app,
+            window,
+            Key::Named(Named::Escape),
+            Code::Escape,
+            Modifiers::NONE,
+        );
+        assert!(!app.palette_open);
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("n".into()),
+            Code::KeyN,
+            Modifiers::CTRL,
+        );
+        assert_eq!(app.section, AppSection::Api);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Create(CreateKind::Request))
+        ));
+        app.dialog = None;
+
+        send_key(
+            &mut app,
+            window,
+            Key::Character("n".into()),
+            Code::KeyN,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert_eq!(app.section, AppSection::Shortcuts);
+        assert!(app.shortcut_form_open);
+
+        app.section = AppSection::Settings;
+        send_key(
+            &mut app,
+            window,
+            Key::Character("f".into()),
+            Code::KeyF,
+            Modifiers::CTRL,
+        );
+        assert_eq!(app.section, AppSection::Api);
+
+        app.response = "copied by shortcut".to_owned();
+        app.response_status = "HTTP 200".to_owned();
+        app.clipboard_test_writes.clear();
+        send_key(
+            &mut app,
+            window,
+            Key::Character("c".into()),
+            Code::KeyC,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert_eq!(
+            app.clipboard_test_writes,
+            vec!["copied by shortcut".to_owned()]
+        );
+        assert_eq!(app.status, "Response copied to clipboard.");
+
+        app.create_named_item(CreateKind::Request, "Run by shortcut");
+        app.selected_request_mut().unwrap().url = "http://127.0.0.1/run".to_owned();
+        send_key(
+            &mut app,
+            window,
+            Key::Named(Named::Enter),
+            Code::Enter,
+            Modifiers::CTRL,
+        );
+        assert!(app.active_execution.is_some());
+        assert_eq!(app.status, "Sending request…");
+        let _ = app.update(Message::RequestFinished(Err("stopped in test".into())));
+    }
+
+    #[test]
+    fn palette_commands_close_and_run_response_copy_and_new_items() {
+        use palette::PaletteAction;
+
+        let mut app = test_app();
+        for (action, expected) in [
+            (PaletteAction::OpenApi, AppSection::Api),
+            (PaletteAction::OpenShortcuts, AppSection::Shortcuts),
+            (PaletteAction::OpenWebhooks, AppSection::Webhooks),
+            (PaletteAction::OpenHistory, AppSection::History),
+            (PaletteAction::OpenMcp, AppSection::Mcp),
+            (PaletteAction::OpenSettings, AppSection::Settings),
+        ] {
+            app.palette_open = true;
+            let _ = app.update(Message::PaletteCommand(action));
+            assert!(!app.palette_open);
+            assert_eq!(app.section, expected);
+        }
+
+        app.section = AppSection::Settings;
+        app.palette_open = true;
+        let _ = app.update(Message::PaletteCommand(PaletteAction::FocusTreeFilter));
+        assert!(!app.palette_open);
+        assert_eq!(app.section, AppSection::Api);
+
+        app.palette_open = true;
+        let _ = app.update(Message::PaletteCommand(PaletteAction::NewRequest));
+        assert!(!app.palette_open);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Create(CreateKind::Request))
+        ));
+        app.dialog = None;
+
+        app.palette_open = true;
+        let _ = app.update(Message::PaletteCommand(PaletteAction::NewShortcut));
+        assert!(!app.palette_open);
+        assert!(app.shortcut_form_open);
+        assert_eq!(app.section, AppSection::Shortcuts);
+
+        app.response = "palette response".to_owned();
+        app.response_status = "HTTP 200".to_owned();
+        app.clipboard_test_writes.clear();
+        app.palette_open = true;
+        let _ = app.update(Message::PaletteCommand(PaletteAction::CopyResponse));
+        assert!(!app.palette_open);
+        assert_eq!(
+            app.clipboard_test_writes,
+            vec!["palette response".to_owned()]
+        );
+
+        app.create_named_item(CreateKind::Request, "Palette run");
+        app.selected_request_mut().unwrap().url = "http://127.0.0.1/palette".to_owned();
+        app.palette_open = true;
+        let _ = app.update(Message::PaletteCommand(PaletteAction::RunRequest));
+        assert!(!app.palette_open);
+        assert!(app.active_execution.is_some());
+        let _ = app.update(Message::RequestFinished(Err("stopped in test".into())));
+    }
+
+    #[test]
+    fn copy_response_without_response_explains_why_nothing_was_copied() {
+        let mut app = test_app();
+        app.clipboard_test_writes.clear();
+        let _ = app.update(Message::CopyResponse);
+        assert!(app.clipboard_test_writes.is_empty());
+        assert_eq!(app.status, "There is no response to copy yet.");
+    }
+
+    #[test]
+    fn tree_drop_positions_follow_row_zones() {
+        let collection = Selection::Collection(Uuid::new_v4());
+        let folder = Selection::Folder(Uuid::new_v4());
+        let request = Selection::Request(Uuid::new_v4());
+        assert_eq!(drop_position_for(collection, 0.0), DropPosition::Inside);
+        assert_eq!(drop_position_for(folder, 2.0), DropPosition::Before);
+        assert_eq!(drop_position_for(folder, 15.0), DropPosition::Inside);
+        assert_eq!(drop_position_for(folder, 28.0), DropPosition::After);
+        assert_eq!(drop_position_for(request, 10.0), DropPosition::Before);
+        assert_eq!(drop_position_for(request, 15.0), DropPosition::After);
+    }
+
+    #[test]
+    fn tree_drag_and_drop_reorders_and_moves_requests_and_folders() {
+        let mut app = test_app();
+        let collection_id = app.workspace.collections[0].id;
+        let (first, second, folder, nested, child_folder) = {
+            let collection = app
+                .workspace
+                .find_collection_mut(collection_id)
+                .expect("collection");
+            let first = collection.add_request(None, "First").expect("first");
+            let second = collection.add_request(None, "Second").expect("second");
+            let folder = collection.add_folder(None, "Folder").expect("folder");
+            let nested = collection
+                .add_request(Some(folder), "Nested")
+                .expect("nested");
+            let child_folder = collection
+                .add_folder(Some(folder), "Child")
+                .expect("child folder");
+            (first, second, folder, nested, child_folder)
+        };
+        let root_names = |app: &App| {
+            app.workspace
+                .find_collection(collection_id)
+                .expect("collection")
+                .entries
+                .iter()
+                .map(|entry| match entry {
+                    CollectionEntry::Folder(folder) => format!("folder:{}", folder.name),
+                    CollectionEntry::Request(request) => format!("request:{}", request.name),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Reorder a request before its sibling.
+        let _ = app.update(Message::StartEntryDrag(second));
+        assert_eq!(app.dragging_entry, Some(second));
+        let _ = app.update(Message::DragHoverOn(Selection::Request(first), 2.0));
+        assert!(app.status.contains("before First"));
+        let _ = app.update(Message::DropEntryOn(Selection::Request(first)));
+        assert!(app.dragging_entry.is_none());
+        assert_eq!(app.status, "Request reordered.");
+        assert_eq!(
+            root_names(&app),
+            ["request:Second", "request:First", "folder:Folder"]
+        );
+        assert_eq!(app.selection, Selection::Request(second));
+        assert_eq!(
+            app.storage
+                .borrow()
+                .get_setting::<ApiWorkspace>(WORKSPACE_SETTING)
+                .expect("read workspace"),
+            Some(app.workspace.clone())
+        );
+
+        // Reorder a folder before a request.
+        let _ = app.update(Message::StartEntryDrag(folder));
+        let _ = app.update(Message::DragHoverOn(Selection::Request(second), 2.0));
+        assert!(app.status.contains("before Second"));
+        let _ = app.update(Message::DropEntryOn(Selection::Request(second)));
+        assert_eq!(app.status, "Folder reordered.");
+        assert_eq!(
+            root_names(&app),
+            ["folder:Folder", "request:Second", "request:First"]
+        );
+
+        // Dropping above a request moves a nested request to that level.
+        let _ = app.update(Message::StartEntryDrag(nested));
+        let _ = app.update(Message::DragHoverOn(Selection::Request(first), 2.0));
+        let _ = app.update(Message::DropEntryOn(Selection::Request(first)));
+        assert_eq!(app.status, "Request reordered.");
+        assert_eq!(
+            root_names(&app),
+            [
+                "folder:Folder",
+                "request:Second",
+                "request:Nested",
+                "request:First"
+            ]
+        );
+
+        // Dropping in the middle of a folder moves a request inside it.
+        let _ = app.update(Message::StartEntryDrag(first));
+        let _ = app.update(Message::DragHoverOn(Selection::Folder(folder), 15.0));
+        assert!(app.status.contains("inside Folder"));
+        let _ = app.update(Message::DropEntryOn(Selection::Folder(folder)));
+        assert_eq!(app.status, "Request moved inside the folder.");
+        assert_eq!(
+            app.workspace.entry_parent(first),
+            Some((collection_id, Some(folder)))
+        );
+
+        // A folder cannot be dropped inside its own descendant.
+        let _ = app.update(Message::StartEntryDrag(folder));
+        let _ = app.update(Message::DragHoverOn(Selection::Folder(child_folder), 15.0));
+        let _ = app.update(Message::DropEntryOn(Selection::Folder(child_folder)));
+        assert!(app.status.contains("cannot be placed inside itself"));
+        assert_eq!(
+            app.workspace.entry_parent(folder),
+            Some((collection_id, None))
+        );
+
+        // Dropping onto a collection moves the entry back to its root.
+        let _ = app.update(Message::StartEntryDrag(first));
+        let _ = app.update(Message::DragHoverOn(
+            Selection::Collection(collection_id),
+            14.0,
+        ));
+        let _ = app.update(Message::DropEntryOn(Selection::Collection(collection_id)));
+        assert_eq!(app.status, "Request moved to the collection.");
+        assert_eq!(
+            app.workspace.entry_parent(first),
+            Some((collection_id, None))
+        );
+        assert_eq!(
+            root_names(&app),
+            [
+                "folder:Folder",
+                "request:Second",
+                "request:Nested",
+                "request:First"
+            ]
+        );
+
+        let _ = app.update(Message::StartEntryDrag(child_folder));
+        let _ = app.update(Message::DragHoverOn(
+            Selection::Collection(collection_id),
+            14.0,
+        ));
+        let _ = app.update(Message::DropEntryOn(Selection::Collection(collection_id)));
+        assert_eq!(app.status, "Folder moved to the collection.");
+        assert_eq!(
+            app.workspace.entry_parent(child_folder),
+            Some((collection_id, None))
+        );
+        assert_eq!(
+            root_names(&app),
+            [
+                "folder:Folder",
+                "request:Second",
+                "request:Nested",
+                "request:First",
+                "folder:Child"
+            ]
+        );
+
+        // Canceling and stale drag timers clear the drag state safely.
+        let _ = app.update(Message::StartEntryDrag(first));
+        let generation = app.drag_generation;
+        let _ = app.update(Message::DragHoverOn(Selection::Request(second), 2.0));
+        assert!(app.drag_hover_target.is_some());
+        let _ = app.update(Message::CancelStaleDrag(generation.wrapping_sub(1)));
+        assert_eq!(app.dragging_entry, Some(first));
+        let _ = app.update(Message::CancelStaleDrag(generation));
+        assert!(app.dragging_entry.is_none());
+        assert!(app.drag_hover_target.is_none());
+
+        let _ = app.update(Message::StartEntryDrag(first));
+        let _ = app.update(Message::DragHoverOn(Selection::Folder(folder), 15.0));
+        let _ = app.update(Message::CancelEntryDrag);
+        assert!(app.dragging_entry.is_none());
+        assert!(app.drag_hover_target.is_none());
+        assert_eq!(app.status, "Drag canceled.");
     }
 }

@@ -2,10 +2,15 @@
 pub enum PaletteAction {
     OpenApi,
     OpenShortcuts,
+    OpenWebhooks,
     OpenHistory,
+    OpenMcp,
     OpenSettings,
     NewRequest,
     NewShortcut,
+    RunRequest,
+    CopyResponse,
+    FocusTreeFilter,
     ClipboardHistory,
     ToggleClipboardPause,
     ClearClipboard,
@@ -21,6 +26,7 @@ pub struct Command {
     pub title: &'static str,
     pub hint: &'static str,
     pub keywords: &'static str,
+    pub shortcut: &'static str,
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -29,78 +35,126 @@ pub const COMMANDS: &[Command] = &[
         title: "Go to API Studio",
         hint: "Browse collections and send requests",
         keywords: "api requests collections workspace",
+        shortcut: "Ctrl+1",
     },
     Command {
         action: PaletteAction::OpenShortcuts,
         title: "Go to Shortcuts",
         hint: "Manage actions and global hotkeys",
         keywords: "actions hotkeys automations",
+        shortcut: "Ctrl+2",
+    },
+    Command {
+        action: PaletteAction::OpenWebhooks,
+        title: "Go to Webhooks",
+        hint: "Receive requests on local and public endpoints",
+        keywords: "hooks endpoint tunnel receive",
+        shortcut: "Ctrl+3",
     },
     Command {
         action: PaletteAction::OpenHistory,
         title: "Go to Execution History",
         hint: "Inspect completed and failed runs",
         keywords: "runs results logs history",
+        shortcut: "Ctrl+4",
+    },
+    Command {
+        action: PaletteAction::OpenMcp,
+        title: "Go to MCP Server",
+        hint: "Manage agent sessions, scopes and audit log",
+        keywords: "mcp agent model context protocol server",
+        shortcut: "Ctrl+5",
     },
     Command {
         action: PaletteAction::OpenSettings,
         title: "Go to Settings",
         hint: "Startup, clipboard, secrets and transfer",
         keywords: "preferences configuration",
+        shortcut: "Ctrl+6",
     },
     Command {
         action: PaletteAction::NewRequest,
         title: "New request",
         hint: "Create a request in the selected collection",
         keywords: "create add http",
+        shortcut: "Ctrl+N",
     },
     Command {
         action: PaletteAction::NewShortcut,
         title: "New shortcut",
         hint: "Create an action with an input and hotkey",
         keywords: "action automation create",
+        shortcut: "Ctrl+Shift+N",
+    },
+    Command {
+        action: PaletteAction::RunRequest,
+        title: "Run selected request",
+        hint: "Send the current request and show the response",
+        keywords: "send execute http",
+        shortcut: "Ctrl+Enter",
+    },
+    Command {
+        action: PaletteAction::CopyResponse,
+        title: "Copy response to clipboard",
+        hint: "Copy the visible response body",
+        keywords: "copy clipboard response output",
+        shortcut: "Ctrl+Shift+C",
+    },
+    Command {
+        action: PaletteAction::FocusTreeFilter,
+        title: "Focus request filter",
+        hint: "Jump to the search box in the Requests tree",
+        keywords: "search find filter tree requests",
+        shortcut: "Ctrl+F",
     },
     Command {
         action: PaletteAction::ClipboardHistory,
         title: "Open clipboard history",
         hint: "Search and restore copied text",
         keywords: "copy paste clipboard",
+        shortcut: "Ctrl+Alt+H",
     },
     Command {
         action: PaletteAction::ToggleClipboardPause,
         title: "Pause or resume clipboard monitoring",
         hint: "Stop recording copies temporarily",
         keywords: "privacy pause monitor",
+        shortcut: "",
     },
     Command {
         action: PaletteAction::ClearClipboard,
         title: "Clear recent clipboard items",
         hint: "Favorites are preserved",
         keywords: "delete cleanup clipboard",
+        shortcut: "",
     },
     Command {
         action: PaletteAction::ExportSelection,
         title: "Export encrypted selection",
         hint: "Save the current resource as a .thandy file",
         keywords: "backup transfer age",
+        shortcut: "",
     },
     Command {
         action: PaletteAction::ImportPostman,
         title: "Import Postman JSON",
         hint: "Bring in a Postman collection, environment or data dump",
         keywords: "postman collection environment import migrate json",
+        shortcut: "",
     },
     Command {
         action: PaletteAction::ExportPostman,
         title: "Export Postman JSON",
         hint: "Save the selected item as a Postman collection file",
         keywords: "postman collection export share json",
+        shortcut: "",
     },
     Command {
         action: PaletteAction::CancelRun,
         title: "Cancel running request",
         hint: "Abort the active HTTP execution",
         keywords: "stop abort http",
+        shortcut: "",
     },
 ];
 
@@ -210,5 +264,20 @@ mod tests {
         let results = filter_commands("privacy");
         assert_eq!(results[0].action, PaletteAction::ToggleClipboardPause);
         assert!(filter_commands("definitely-not-a-command").is_empty());
+    }
+
+    #[test]
+    fn shortcuts_are_exposed_for_quick_actions() {
+        let command = filter_commands("run selected")
+            .into_iter()
+            .find(|command| command.action == PaletteAction::RunRequest)
+            .expect("run command");
+        assert_eq!(command.shortcut, "Ctrl+Enter");
+        assert!(
+            COMMANDS
+                .iter()
+                .any(|command| command.action == PaletteAction::CopyResponse
+                    && command.shortcut == "Ctrl+Shift+C")
+        );
     }
 }

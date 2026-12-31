@@ -114,34 +114,105 @@ impl ApiWorkspace {
         target_collection_id: Uuid,
         target_folder_id: Option<Uuid>,
     ) -> bool {
+        if self.find_request(request_id).is_none() {
+            return false;
+        }
+        self.relocate_entry(request_id, target_collection_id, target_folder_id, None)
+    }
+
+    /// Moves a folder into a collection or another folder. Moving a folder
+    /// inside itself or one of its descendants is rejected so the tree stays
+    /// acyclic.
+    pub fn move_folder(
+        &mut self,
+        folder_id: Uuid,
+        target_collection_id: Uuid,
+        target_folder_id: Option<Uuid>,
+    ) -> bool {
+        if self.find_folder(folder_id).is_none() {
+            return false;
+        }
+        self.relocate_entry(folder_id, target_collection_id, target_folder_id, None)
+    }
+
+    /// Moves a request or folder immediately before or after another entry in
+    /// its current container. This is the reordering primitive used by the
+    /// tree drag-and-drop surface.
+    pub fn move_entry_before_after(
+        &mut self,
+        entry_id: Uuid,
+        anchor_id: Uuid,
+        after: bool,
+    ) -> bool {
+        if entry_id == anchor_id {
+            return false;
+        }
+        let Some((collection_id, parent_id)) = self.entry_parent(anchor_id) else {
+            return false;
+        };
+        self.relocate_entry(entry_id, collection_id, parent_id, Some((anchor_id, after)))
+    }
+
+    pub fn entry_parent(&self, id: Uuid) -> Option<(Uuid, Option<Uuid>)> {
+        for collection in &self.collections {
+            if let Some(parent) = find_entry_parent(&collection.entries, id, None) {
+                return Some((collection.id, parent));
+            }
+        }
+        None
+    }
+
+    fn relocate_entry(
+        &mut self,
+        entry_id: Uuid,
+        target_collection_id: Uuid,
+        target_folder_id: Option<Uuid>,
+        anchor: Option<(Uuid, bool)>,
+    ) -> bool {
+        let Some((source_collection_id, source_parent_id)) = self.entry_parent(entry_id) else {
+            return false;
+        };
         let Some(target_collection) = self.find_collection(target_collection_id) else {
             return false;
         };
         if target_folder_id.is_some_and(|id| target_collection.find_folder(id).is_none()) {
             return false;
         }
+        if let Some(folder) = self.find_folder(entry_id) {
+            if target_folder_id == Some(entry_id) {
+                return false;
+            }
+            if target_folder_id.is_some_and(|id| folder.find_folder(id).is_some()) {
+                return false;
+            }
+        }
+        if let Some((anchor_id, _)) = anchor {
+            if anchor_id == entry_id {
+                return false;
+            }
+            if self.entry_parent(anchor_id) != Some((target_collection_id, target_folder_id)) {
+                return false;
+            }
+        }
 
-        let request = self
-            .collections
-            .iter_mut()
-            .find_map(|collection| take_request(&mut collection.entries, request_id));
-        let Some(request) = request else {
+        let Some(entry) =
+            take_entry_from_container(self, source_collection_id, source_parent_id, entry_id)
+        else {
             return false;
         };
-
-        let Some(target_collection) = self.find_collection_mut(target_collection_id) else {
+        let Some(entries) = container_entries_mut(self, target_collection_id, target_folder_id)
+        else {
             return false;
         };
-        let entries = match target_folder_id {
-            Some(folder_id) => {
-                let Some(folder) = target_collection.find_folder_mut(folder_id) else {
+        match anchor {
+            Some((anchor_id, after)) => {
+                let Some(index) = entries.iter().position(|entry| entry.id() == anchor_id) else {
                     return false;
                 };
-                &mut folder.entries
+                entries.insert(if after { index + 1 } else { index }, entry);
             }
-            None => &mut target_collection.entries,
-        };
-        entries.push(CollectionEntry::Request(request));
+            None => entries.push(entry),
+        }
         true
     }
 }
@@ -342,6 +413,15 @@ impl ApiFolder {
 pub enum CollectionEntry {
     Folder(ApiFolder),
     Request(Box<ApiRequest>),
+}
+
+impl CollectionEntry {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Folder(folder) => folder.id,
+            Self::Request(request) => request.id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -602,20 +682,51 @@ fn remove_from_entries(entries: &mut Vec<CollectionEntry>, id: Uuid) -> bool {
     })
 }
 
-fn take_request(entries: &mut Vec<CollectionEntry>, id: Uuid) -> Option<Box<ApiRequest>> {
-    if let Some(index) = entries
-        .iter()
-        .position(|entry| matches!(entry, CollectionEntry::Request(request) if request.id == id))
-    {
-        let CollectionEntry::Request(request) = entries.remove(index) else {
-            unreachable!();
-        };
-        return Some(request);
+fn find_entry_parent(
+    entries: &[CollectionEntry],
+    id: Uuid,
+    parent: Option<Uuid>,
+) -> Option<Option<Uuid>> {
+    for entry in entries {
+        if entry.id() == id {
+            return Some(parent);
+        }
+        if let CollectionEntry::Folder(folder) = entry
+            && let Some(found) = find_entry_parent(&folder.entries, id, Some(folder.id))
+        {
+            return Some(found);
+        }
     }
-    entries.iter_mut().find_map(|entry| match entry {
-        CollectionEntry::Folder(folder) => take_request(&mut folder.entries, id),
-        CollectionEntry::Request(_) => None,
-    })
+    None
+}
+
+fn container_entries_mut(
+    workspace: &mut ApiWorkspace,
+    collection_id: Uuid,
+    parent_folder_id: Option<Uuid>,
+) -> Option<&mut Vec<CollectionEntry>> {
+    let collection = workspace
+        .collections
+        .iter_mut()
+        .find(|collection| collection.id == collection_id)?;
+    match parent_folder_id {
+        Some(folder_id) => {
+            let folder = collection.find_folder_mut(folder_id)?;
+            Some(&mut folder.entries)
+        }
+        None => Some(&mut collection.entries),
+    }
+}
+
+fn take_entry_from_container(
+    workspace: &mut ApiWorkspace,
+    collection_id: Uuid,
+    parent_folder_id: Option<Uuid>,
+    id: Uuid,
+) -> Option<CollectionEntry> {
+    let entries = container_entries_mut(workspace, collection_id, parent_folder_id)?;
+    let index = entries.iter().position(|entry| entry.id() == id)?;
+    Some(entries.remove(index))
 }
 
 fn default_enabled() -> bool {
@@ -706,5 +817,79 @@ mod tests {
         assert!(workspace.find_request(request_id).is_none());
         assert!(workspace.remove_entry(collection_id));
         assert!(workspace.collections.is_empty());
+    }
+
+    fn entry_names(entries: &[CollectionEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                CollectionEntry::Folder(folder) => format!("folder:{}", folder.name),
+                CollectionEntry::Request(request) => format!("request:{}", request.name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn requests_and_folders_can_be_reordered_and_moved_without_cycles() {
+        let mut workspace = ApiWorkspace::new("Workspace");
+        let collection_id = workspace.add_collection("APIs");
+        let collection = workspace
+            .find_collection_mut(collection_id)
+            .expect("collection");
+        let first = collection.add_request(None, "First").expect("first");
+        let second = collection.add_request(None, "Second").expect("second");
+        let folder_id = collection.add_folder(None, "Folder").expect("folder");
+        let nested = collection
+            .add_request(Some(folder_id), "Nested")
+            .expect("nested");
+
+        assert!(workspace.move_entry_before_after(second, first, false));
+        {
+            let collection = workspace
+                .find_collection(collection_id)
+                .expect("collection");
+            assert_eq!(
+                entry_names(&collection.entries)[..2],
+                ["request:Second", "request:First"]
+            );
+        }
+        assert!(workspace.move_entry_before_after(first, second, true));
+        {
+            let collection = workspace
+                .find_collection(collection_id)
+                .expect("collection");
+            assert_eq!(
+                entry_names(&collection.entries)[..2],
+                ["request:Second", "request:First"]
+            );
+        }
+        // Move the nested request to the collection root, before the folder.
+        assert!(workspace.move_entry_before_after(nested, folder_id, false));
+        let collection = workspace
+            .find_collection(collection_id)
+            .expect("collection");
+        assert_eq!(
+            entry_names(&collection.entries),
+            [
+                "request:Second",
+                "request:First",
+                "request:Nested",
+                "folder:Folder"
+            ]
+        );
+        // Moving a folder into itself or a descendant is rejected.
+        assert!(!workspace.move_folder(folder_id, collection_id, Some(folder_id)));
+        let subfolder = workspace
+            .find_collection_mut(collection_id)
+            .expect("collection")
+            .add_folder(Some(folder_id), "Sub")
+            .expect("subfolder");
+        assert!(!workspace.move_folder(folder_id, collection_id, Some(subfolder)));
+        // And a folder can be reordered relative to a sibling request.
+        assert!(workspace.move_entry_before_after(folder_id, second, false));
+        let collection = workspace
+            .find_collection(collection_id)
+            .expect("collection");
+        assert_eq!(entry_names(&collection.entries)[0], "folder:Folder");
     }
 }

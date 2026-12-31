@@ -76,8 +76,20 @@ pub fn catalogue_len() -> usize {
 // (English source, Brazilian Portuguese, Spanish), sorted by exact English
 // source text. Keep source capitalization and punctuation as shown in the UI.
 static CATALOGUE: &[(&str, &str, &str)] = &[
+    (
+        "1–6 tools · Ctrl+C copy · Ctrl+S save · Esc close",
+        "1–6 ferramentas · Ctrl+C copiar · Ctrl+S salvar · Esc fechar",
+        "1–6 herramientas · Ctrl+C copiar · Ctrl+S guardar · Esc cerrar",
+    ),
+    ("ADJUST", "AJUSTAR", "AJUSTAR"),
     ("API Studio", "Estúdio de APIs", "Estudio de API"),
+    (
+        "API response copied to clipboard.",
+        "Resposta da API copiada para a área de transferência.",
+        "Respuesta de la API copiada al portapapeles.",
+    ),
     ("AT A GLANCE", "VISÃO GERAL", "VISTA GENERAL"),
+    ("ATTACHMENTS", "ANEXOS", "ARCHIVOS ADJUNTOS"),
     (
         "Abort the active HTTP execution",
         "Interrompa a requisição HTTP em andamento",
@@ -100,6 +112,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ),
     ("Allowed values", "Valores permitidos", "Valores permitidos"),
     ("Appearance", "Aparência", "Apariencia"),
+    ("Arrow", "Seta", "Flecha"),
     ("Attachments", "Anexos", "Archivos adjuntos"),
     ("Audio recording", "Gravação de áudio", "Grabación de audio"),
     (
@@ -113,6 +126,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Fazer backup do banco de dados",
         "Hacer una copia de seguridad de la base de datos",
     ),
+    ("Background", "Fundo", "Fondo"),
     (
         "Base64 encode",
         "Codificar em Base64",
@@ -120,6 +134,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ),
     ("Blur", "Desfocar", "Desenfocar"),
     ("Body", "Corpo", "Cuerpo"),
+    ("Bold", "Marcado", "Marcado"),
     (
         "Bring in a Postman collection, environment or data dump",
         "Importe uma coleção, um ambiente ou um arquivo de dados do Postman",
@@ -129,6 +144,12 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Browse collections and send requests",
         "Explore coleções e envie requisições",
         "Explora colecciones y envía solicitudes",
+    ),
+    ("CANVAS", "TELA", "LIENZO"),
+    (
+        "CLIPBOARD HISTORY",
+        "HISTÓRICO DA ÁREA DE TRANSFERÊNCIA",
+        "HISTORIAL DEL PORTAPAPELES",
     ),
     ("COLLECTION", "COLEÇÃO", "COLECCIÓN"),
     ("COLLECTIONS", "COLEÇÕES", "COLECCIONES"),
@@ -165,6 +186,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Escolha quantas requisições recebidas o Thandy deve guardar no dispositivo.",
         "Elige cuántas solicitudes recibidas debe guardar Thandy en el dispositivo.",
     ),
+    ("Circle", "Círculo", "Círculo"),
     ("Clear", "Limpar", "Limpiar"),
     ("Clear drawings", "Apagar desenhos", "Borrar dibujos"),
     ("Clear history", "Limpar histórico", "Borrar historial"),
@@ -210,6 +232,11 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Textos, imagens PNG, arquivos e conteúdo HTML formatado que você copia são armazenados no dispositivo. Para sessões privadas, pause o monitoramento ou ative o filtro de tokens para texto.",
         "El texto, las imágenes PNG, los archivos y el contenido HTML con formato que copias se guardan en el dispositivo. Pausa la supervisión durante las sesiones privadas o activa el filtro de tokens para el texto.",
     ),
+    (
+        "Copied to clipboard",
+        "Copiado para a área de transferência",
+        "Copiado al portapapeles",
+    ),
     ("Copy", "Copiar", "Copiar"),
     ("Copy URL", "Copiar URL", "Copiar URL"),
     (
@@ -218,9 +245,19 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Copiar la respuesta al portapapeles",
     ),
     (
+        "Copy the visible response body",
+        "Copiar o corpo visível da resposta",
+        "Copiar el cuerpo visible de la respuesta",
+    ),
+    (
         "Copy to clipboard",
         "Copiar para a área de transferência",
         "Copiar al portapapeles",
+    ),
+    (
+        "Could not copy the API response to the clipboard.",
+        "Não foi possível copiar a resposta da API para a área de transferência.",
+        "No se pudo copiar la respuesta de la API al portapapeles.",
     ),
     (
         "Create a request in the selected collection",
@@ -234,15 +271,32 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ),
     ("Create shortcut", "Criar atalho", "Crear atajo"),
     ("Create webhook", "Criar webhook", "Crear webhook"),
+    ("Crop", "Recortar", "Recortar"),
     (
         "Crop square",
         "Recortar em formato quadrado",
         "Recortar en formato cuadrado",
     ),
+    (
+        "Ctrl+Enter send · drag on the preview to draw",
+        "Ctrl+Enter enviar · arraste na prévia para desenhar",
+        "Ctrl+Enter enviar · arrastra en la vista previa para dibujar",
+    ),
+    (
+        "Ctrl+Z undo · Ctrl+Shift+Z or Ctrl+Y redo",
+        "Ctrl+Z desfazer · Ctrl+Shift+Z ou Ctrl+Y refazer",
+        "Ctrl+Z deshacer · Ctrl+Shift+Z o Ctrl+Y rehacer",
+    ),
+    ("DRAW", "DESENHAR", "DIBUJAR"),
     ("Dark theme", "Tema escuro", "Tema oscuro"),
     ("Delete", "Excluir", "Eliminar"),
     ("Dismiss", "Dispensar", "Cerrar"),
     ("Done", "Concluído", "Listo"),
+    (
+        "Drop above or below an item to reorder, or onto a folder to move inside.",
+        "Solte acima ou abaixo de um item para reordenar, ou sobre uma pasta para mover para dentro.",
+        "Suelta encima o debajo de un elemento para reordenar, o sobre una carpeta para mover dentro.",
+    ),
     ("Duplicate", "Duplicar", "Duplicar"),
     ("ENDPOINTS", "PONTOS DE ACESSO", "PUNTOS DE ACCESO"),
     ("ENVIRONMENT", "AMBIENTE", "ENTORNO"),
@@ -336,6 +390,11 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Arquivo fixo (opcional)",
         "Archivo fijo (opcional)",
     ),
+    (
+        "Focus request filter",
+        "Focar filtro de requisições",
+        "Enfocar filtro de solicitudes",
+    ),
     ("Folder created.", "Pasta criada.", "Carpeta creada."),
     (
         "Folder settings",
@@ -363,11 +422,17 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Ir al historial de ejecuciones",
     ),
     (
+        "Go to MCP Server",
+        "Ir para o servidor MCP",
+        "Ir al servidor MCP",
+    ),
+    (
         "Go to Settings",
         "Ir para as configurações",
         "Ir a la configuración",
     ),
     ("Go to Shortcuts", "Ir para atalhos", "Ir a los atajos"),
+    ("Go to Webhooks", "Ir para Webhooks", "Ir a Webhooks"),
     ("Headers", "Cabeçalhos", "Encabezados"),
     ("History", "Histórico", "Historial"),
     (
@@ -408,6 +473,11 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Campo JSON que se mostrará y copiará (opcional)",
     ),
     (
+        "Jump to the search box in the Requests tree",
+        "Ir para a caixa de pesquisa da árvore de requisições",
+        "Ir al cuadro de búsqueda del árbol de solicitudes",
+    ),
+    (
         "Keyboard shortcuts",
         "Atalhos de teclado",
         "Atajos de teclado",
@@ -415,6 +485,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ("Language", "Idioma", "Idioma"),
     ("Light", "Claro", "Claro"),
     ("Light theme", "Tema claro", "Tema claro"),
+    ("Line", "Linha", "Línea"),
     (
         "Local database",
         "Banco de dados local",
@@ -432,13 +503,22 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ),
     ("MCP", "MCP", "MCP"),
     ("MCP Server", "Servidor MCP", "Servidor MCP"),
+    ("MICROPHONE", "MICROFONE", "MICRÓFONO"),
     ("MY SHORTCUTS", "MEUS ATALHOS", "MIS ATAJOS"),
     (
         "Manage actions and global hotkeys",
         "Gerencie ações e atalhos globais",
         "Gestiona acciones y atajos globales",
     ),
+    (
+        "Manage agent sessions, scopes and audit log",
+        "Gerencie sessões de agentes, escopos e registro de auditoria",
+        "Administra sesiones de agentes, permisos y registro de auditoría",
+    ),
+    ("Marker", "Marcador", "Marcador"),
+    ("Medium", "Médio", "Medio"),
     ("Minify", "Minificar", "Minificar"),
+    ("Moving", "Movendo", "Moviendo"),
     (
         "Multipart form-data",
         "Formulário de múltiplas partes",
@@ -493,6 +573,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Aún no hay variables en este ámbito",
     ),
     ("None", "Nenhum", "Ninguno"),
+    ("Not copied", "Não copiado", "No copiado"),
     ("Not now", "Agora não", "Ahora no"),
     ("Notify", "Notificar", "Notificar"),
     (
@@ -511,6 +592,12 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Pause ou retome o monitoramento da área de transferência",
         "Pausa o reanuda la supervisión del portapapeles",
     ),
+    ("Pen", "Caneta", "Pluma"),
+    (
+        "Pick a tool, then drag on the preview on the left to draw. Marker uses a translucent wide stroke.",
+        "Escolha uma ferramenta e arraste na prévia à esquerda para desenhar. O marcador usa um traço largo translúcido.",
+        "Elige una herramienta y arrastra sobre la vista previa de la izquierda para dibujar. El marcador usa un trazo ancho translúcido.",
+    ),
     ("Postman", "Postman", "Postman"),
     (
         "Press your shortcut…",
@@ -526,10 +613,16 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Arquivo como corpo da requisição",
         "Archivo como cuerpo de la solicitud",
     ),
+    ("Ready.", "Pronto.", "Listo."),
     (
         "Reapply global shortcuts",
         "Reaplicar atalhos globais",
         "Volver a aplicar los atajos globales",
+    ),
+    (
+        "Receive requests on local and public endpoints",
+        "Receba requisições em endpoints locais e públicos",
+        "Recibe solicitudes en endpoints locales y públicos",
     ),
     ("Recent copies", "Cópias recentes", "Copias recientes"),
     (
@@ -576,6 +669,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "As requisições enviadas para esta URL aparecerão aqui.",
         "Las solicitudes enviadas a esta URL aparecerán aquí.",
     ),
+    ("Reset image", "Redefinir imagem", "Restablecer imagen"),
     ("Response", "Resposta", "Respuesta"),
     (
         "Response appears here",
@@ -589,12 +683,18 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ),
     ("Revoke", "Revogar", "Revocar"),
     ("Run request", "Executar requisição", "Ejecutar solicitud"),
+    (
+        "Run selected request",
+        "Executar requisição selecionada",
+        "Ejecutar solicitud seleccionada",
+    ),
     ("SAVED SHORTCUT", "ATALHO SALVO", "ATAJO GUARDADO"),
     (
         "SCREENSHOT EDITOR",
         "EDITOR DE CAPTURA DE TELA",
         "EDITOR DE CAPTURAS DE PANTALLA",
     ),
+    ("SHORTCUTS", "ATALHOS", "ATAJOS"),
     ("Save copy", "Salvar cópia", "Guardar copia"),
     ("Save name", "Salvar nome", "Guardar nombre"),
     ("Save secret", "Salvar segredo", "Guardar secreto"),
@@ -641,6 +741,11 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Envía una solicitud para consultar el estado, los encabezados y el cuerpo de la respuesta.",
     ),
     ("Send audio", "Enviar áudio", "Enviar audio"),
+    (
+        "Send the current request and show the response",
+        "Enviar a requisição atual e mostrar a resposta",
+        "Enviar la solicitud actual y mostrar la respuesta",
+    ),
     ("Sending…", "Enviando…", "Enviando…"),
     ("Sessions", "Sessões", "Sesiones"),
     ("Settings", "Configurações", "Configuración"),
@@ -656,6 +761,8 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Ignorar valores que parecem tokens",
         "Omitir valores que parezcan tokens",
     ),
+    ("Soft", "Suave", "Suave"),
+    ("Square", "Quadrado", "Cuadrado"),
     (
         "Start Thandy when I sign in",
         "Iniciar o Thandy ao entrar no sistema",
@@ -691,6 +798,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ),
     ("Strip HTML", "Remover HTML", "Quitar HTML"),
     ("Stroke", "Traço", "Trazo"),
+    ("Strong", "Forte", "Intenso"),
     (
         "Switch to Body to inspect the raw content.",
         "Abra a aba Corpo para ver o conteúdo bruto.",
@@ -703,11 +811,28 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
     ),
     ("Thandy", "Thandy", "Thandy"),
     (
+        "The capture is copied to your clipboard automatically.",
+        "A captura é copiada automaticamente para a área de transferência.",
+        "La captura se copia automáticamente al portapapeles.",
+    ),
+    (
         "The encrypted vault could not be opened.",
         "Não foi possível abrir o cofre criptografado.",
         "No se pudo abrir la bóveda cifrada.",
     ),
+    (
+        "The original capture stays untouched. Background, crop and drawings are rendered into the copy that gets uploaded and copied to the clipboard.",
+        "A captura original permanece intacta. Fundo, recorte e desenhos são renderizados na cópia que é enviada e copiada para a área de transferência.",
+        "La captura original permanece intacta. El fondo, el recorte y los dibujos se renderizan en la copia que se envía y se copia al portapapeles.",
+    ),
+    (
+        "The server returned no response body.",
+        "O servidor não retornou corpo de resposta.",
+        "El servidor no devolvió cuerpo de respuesta.",
+    ),
     ("Theme", "Tema", "Tema"),
+    ("Thick", "Grosso", "Grueso"),
+    ("Thin", "Fino", "Fino"),
     (
         "This request sends no body.",
         "Esta requisição não envia um corpo.",
@@ -771,6 +896,7 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Historial de webhooks",
     ),
     ("Webhooks", "Webhooks", "Webhooks"),
+    ("Window header", "Barra da janela", "Barra de la ventana"),
     (
         "Workspace created.",
         "Espaço de trabalho criado.",
@@ -780,6 +906,11 @@ static CATALOGUE: &[(&str, &str, &str)] = &[
         "Workspace settings",
         "Configurações do espaço de trabalho",
         "Configuración del espacio de trabajo",
+    ),
+    (
+        "Wrap the capture in a macOS, Windows or Linux title bar.",
+        "Envolva a captura em uma barra de título do macOS, Windows ou Linux.",
+        "Envuelve la captura en una barra de título de macOS, Windows o Linux.",
     ),
     (
         "Write a consistent SQLite backup to the Thandy data folder.",

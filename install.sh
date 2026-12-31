@@ -427,6 +427,59 @@ install_system_deps() {
     fi
 }
 
+build_environment_fingerprint() {
+    local cc_command="${CC:-${HOST_CC:-cc}}"
+    local cc_version=""
+    local rust_version=""
+    local cargo_version=""
+    local -a cc_words=()
+    read -r -a cc_words <<<"$cc_command"
+    if [[ ${#cc_words[@]} -gt 0 ]]; then
+        cc_version="$("${cc_words[@]}" --version 2>/dev/null | head -n1 || true)"
+    fi
+    rust_version="$(rustc "${CARGO_TOOLCHAIN[@]}" -vV 2>/dev/null || true)"
+    cargo_version="$(cargo "${CARGO_TOOLCHAIN[@]}" --version 2>/dev/null || true)"
+    {
+        printf 'rustc=%s\n' "$rust_version"
+        printf 'cargo=%s\n' "$cargo_version"
+        printf 'cc_command=%s\n' "$cc_command"
+        printf 'cc_version=%s\n' "$cc_version"
+        env | LC_ALL=C grep -E '^(CC|CXX|CPP|AR|RANLIB|CFLAGS|CXXFLAGS|CPPFLAGS|HOST_CC|HOST_CXX|HOST_CFLAGS|HOST_CXXFLAGS|TARGET_CC|TARGET_CFLAGS|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|AWS_LC_SYS_[A-Z0-9_]+)=' |
+            LC_ALL=C sort || true
+    } | hash_stdin
+}
+
+prepare_release_target() {
+    local fingerprint current resolved_target
+    resolved_target="$(
+        cd "$SOURCE_DIR" || exit 1
+        mkdir -p "$TARGET_DIR" || exit 1
+        cd "$TARGET_DIR" || exit 1
+        pwd
+    )" || die "could not prepare Cargo target directory: $TARGET_DIR"
+    TARGET_DIR="$resolved_target"
+    TARGET_ENV_STAMP="$TARGET_DIR/.thandy-build-env"
+    fingerprint="$(build_environment_fingerprint)"
+    current=""
+    if [[ -f "$TARGET_ENV_STAMP" ]]; then
+        current="$(cat "$TARGET_ENV_STAMP" 2>/dev/null || true)"
+    fi
+    [[ "$current" == "$fingerprint" ]] && return 0
+    if [[ -e "$TARGET_ENV_STAMP" ]]; then
+        say "Build toolchain changed; cleaning cached release artifacts"
+    elif [[ -d "$TARGET_DIR/release" ]]; then
+        say "Cached release artifacts predate toolchain tracking; cleaning them"
+    fi
+    if [[ -d "$TARGET_DIR/release" ]]; then
+        (
+            cd "$SOURCE_DIR"
+            CARGO_TARGET_DIR="$TARGET_DIR" \
+                cargo "${CARGO_TOOLCHAIN[@]}" clean --release
+        ) >/dev/null 2>&1 || rm -rf "$TARGET_DIR/release"
+    fi
+    printf '%s\n' "$fingerprint" >"$TARGET_ENV_STAMP"
+}
+
 check_build_dependencies() {
     local missing=()
     command -v cc >/dev/null 2>&1 || missing+=("cc")
@@ -590,8 +643,8 @@ else
     fi
 
     VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$SOURCE_DIR/Cargo.toml" | head -n1)"
+    prepare_release_target
     say "Building Thandy $VERSION in release mode"
-    mkdir -p "$TARGET_DIR"
     (
         cd "$SOURCE_DIR"
         CARGO_TARGET_DIR="$TARGET_DIR" CARGO_TERM_COLOR=always \
